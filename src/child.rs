@@ -304,7 +304,7 @@ mod windows_job {
             );
             assert_ne!(ok, 0);
             (info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0)
-                .then(|| info.Anonymous.CpuRate / 100)
+                .then_some(info.Anonymous.CpuRate / 100)
         }
     }
 
