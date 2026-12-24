@@ -918,6 +918,29 @@ pub struct AppConfig {
     pub retry_policy_v2: Option<RetryPolicyV2>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain_policy: Option<ToolchainPolicy>,
+    #[serde(default)]
+    pub air_guard: AirGuardConfig,
+}
+
+/// What the service leaves to playout while Aether is on air (`air_guard.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AirGuardConfig {
+    pub enabled: bool,
+    /// Share of the whole CPU for all FFmpeg children together.
+    pub cpu_percent: u32,
+    /// The same when Aether says playout itself is short of time.
+    pub cpu_percent_tight: u32,
+}
+
+impl Default for AirGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cpu_percent: 40,
+            cpu_percent_tight: 20,
+        }
+    }
 }
 
 fn default_initialized() -> bool {
@@ -960,6 +983,7 @@ impl Default for AppConfig {
             storage_policy: None,
             retry_policy_v2: None,
             toolchain_policy: None,
+            air_guard: AirGuardConfig::default(),
         }
     }
 }
@@ -1114,6 +1138,7 @@ impl AppConfig {
                 ],
             ),
             ("logging", &["level", "log_file", "retain_days"]),
+            ("air_guard", &["enabled", "cpu_percent", "cpu_percent_tight"]),
             (
                 "audio_policy",
                 &[
@@ -1509,6 +1534,16 @@ impl AppConfig {
                     "{} '{}' is not a valid FFmpeg quantity (e.g. 15M, 320k, 5000000)",
                     label, value
                 ));
+            }
+        }
+
+        for (key, percent) in [
+            ("cpu_percent", self.air_guard.cpu_percent),
+            ("cpu_percent_tight", self.air_guard.cpu_percent_tight),
+        ] {
+            // Under 5% the longest timeouts would have to become hours.
+            if !(5..=100).contains(&percent) {
+                return Err(format!("air_guard.{key} must be between 5 and 100"));
             }
         }
 

@@ -112,6 +112,17 @@ export interface ServiceStatusPayload {
   restart_required: boolean
   /** Why the ingest is not running although it was asked to. */
   start_error?: string | null
+  air_guard?: AirGuardStatus
+}
+
+/** The limit while Aether is on air on the same computer. */
+export interface AirGuardStatus {
+  mode: 'normal' | 'guarded'
+  /** Aether said "on air" and has not been heard for 15 s. */
+  contact_lost: boolean
+  cpu_percent: number | null
+  /** `refused`: Windows did not take the CPU share. */
+  cpu_limit: 'applied' | 'refused' | null
 }
 
 /** One line of the log ring, keyed by the server's monotonic cursor. */
@@ -996,6 +1007,10 @@ export function useEventStream() {
     sseConnection.addEventListener('resync', (e) => {
       try { handleSSEEvent('resync', JSON.parse(e.data)) } catch { handleSSEEvent('resync', {}) }
     })
+    // Aether went on or off air.
+    sseConnection.addEventListener('air_guard', () => {
+      void fetchServiceStatus()
+    })
     // Another tab (or this one) dismissed job records.
     sseConnection.addEventListener('job_removed', (e) => {
       try { handleSSEEvent('job_removed', JSON.parse(e.data)) } catch { /* nothing to remove */ }
@@ -1101,6 +1116,12 @@ export function useEventStream() {
       serviceRunning.value = true
       await fetchAll()
     }
+    await fetchServiceStatus()
+    return r
+  }
+
+  async function releaseAirGuard() {
+    const r = await apiPost<{ success: boolean; error?: string }>('/host-hint/release')
     await fetchServiceStatus()
     return r
   }
@@ -1212,6 +1233,7 @@ export function useEventStream() {
     refreshAsset,
     startService,
     stopService,
+    releaseAirGuard,
     waitForStopped,
     downloadFFmpeg,
     clearLogs,

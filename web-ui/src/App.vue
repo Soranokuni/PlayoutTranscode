@@ -36,6 +36,19 @@
       <span>{{ serviceStatus.start_error }}</span>
     </div>
 
+    <div v-if="airGuard?.mode === 'guarded'" class="restart-banner" role="status">
+      <span class="restart-glyph" aria-hidden="true">⚠</span>
+      <span>{{ airGuardText }}</span>
+      <button
+        v-if="airGuard.contact_lost"
+        class="btn restart-btn"
+        :disabled="serviceBusy"
+        @click="onFullSpeed"
+      >
+        Full speed
+      </button>
+    </div>
+
     <nav class="tab-bar" role="tablist" aria-label="Sections" @keydown="onTabKeydown">
       <button
         v-for="t in tabs"
@@ -404,7 +417,7 @@ const activeTab = ref('dashboard')
 const {
   jobs, assets, watchfolder, stats, config, toolchain,
   serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs, health,
-  fetchConfig, putConfig, startService, stopService, waitForStopped, downloadFFmpeg,
+  fetchConfig, putConfig, startService, stopService, releaseAirGuard, waitForStopped, downloadFFmpeg,
   setLogPolling, clearLogs, retryJob, cancelJob, retryAllFailed, dismissJob, dismissFinishedJobs,
   trashAsset, purgeAsset, clearAssetVerdict,
   fetchServiceStatus, refreshAsset,
@@ -547,6 +560,33 @@ const runningCount = computed(
 const failedCount = computed(
   () => Array.from(jobs.value.values()).filter((j) => j.state === 'Failed').length,
 )
+
+const airGuard = computed(() => serviceStatus.value?.air_guard)
+const airGuardText = computed(() => {
+  const g = airGuard.value
+  const limit = g?.cpu_limit === 'refused'
+    ? 'one file at a time with fewer threads (Windows did not accept the CPU limit)'
+    : `one file at a time, up to ${g?.cpu_percent ?? 0}% of the CPU`
+  return g?.contact_lost
+    ? `Aether was on air and has stopped answering. The limit stays: ${limit}. If nothing is on air, press Full speed.`
+    : `Aether is on air: ${limit}.`
+})
+
+async function onFullSpeed() {
+  if (serviceBusy.value) return
+  serviceBusy.value = true
+  try {
+    const r = await releaseAirGuard()
+    if (r && !r.success) {
+      ingestPanelRef.value?.showRetryMsg(
+        r.error === 'aether_is_on_air' ? 'Aether is on air again, so the limit stays' : r.error || 'Failed',
+        false,
+      )
+    }
+  } finally {
+    serviceBusy.value = false
+  }
+}
 
 function askStop() {
   const n = runningCount.value

@@ -1872,6 +1872,7 @@ fn process_file_inner(
             // measured in media time, so a slow encode is not a stalled one.
             let mut last_media_ms = -1_i64;
             let mut last_advance = std::time::Instant::now();
+            let mut waited = crate::child::Patience::default();
             while hb_stop_rx
                 .recv_timeout(std::time::Duration::from_millis(2000))
                 .is_err()
@@ -1892,6 +1893,7 @@ fn process_file_inner(
                     if live.current_time_ms != last_media_ms {
                         last_media_ms = live.current_time_ms;
                         last_advance = std::time::Instant::now();
+                        waited = crate::child::Patience::default();
                     }
                     // Past the end of the media ffmpeg is relocating the moov
                     // atom for faststart, which reports no progress at all and
@@ -1903,7 +1905,7 @@ fn process_file_inner(
                     } else {
                         ENCODE_STARTUP_TIMEOUT
                     };
-                    if !finalizing && last_advance.elapsed() >= limit {
+                    if waited.spent() >= limit && !finalizing {
                         tracing::error!(
                             "FFmpeg for job {} made no progress for {}s; killing it",
                             hb_jid,

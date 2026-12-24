@@ -515,6 +515,85 @@ async fn an_ingest_whose_folders_come_late_starts_by_itself() {
     assert!(claimed, "the folder is claimed before anything is published into it");
 }
 
+/// The on-air limit of a service that was restarted while Aether was on air,
+/// and what the hints leave in the audit log.
+#[tokio::test]
+async fn the_on_air_limit_survives_a_restart_of_the_service() {
+    use serde_json::json;
+    let dir = temp_dir("on-air");
+    let port = free_port();
+    let config = write_config(&dir, port, "127.0.0.1", TOKEN);
+    let start = || {
+        service(&dir, &config)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn service")
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let call = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let request = client
+            .request(method.parse().unwrap(), format!("{base}{path}"))
+            .header("X-Api-Token", TOKEN)
+            .json(&body);
+        async move {
+            // The service may still be starting.
+            for _ in 0..200 {
+                if let Ok(r) = request.try_clone().unwrap().send().await {
+                    let status = r.status().as_u16();
+                    return (status, r.json::<serde_json::Value>().await.unwrap_or_default());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the service did not answer");
+        }
+    };
+
+    let mut child = start();
+    let before = call("GET", "/api/health", json!(null)).await.1["air_guard"].clone();
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.push(call("PUT", "/api/v2/host-hint", json!({"on_air": true, "headroom": "tight"})).await);
+    }
+    let live = call("POST", "/api/v2/host-hint/release", json!({})).await;
+    // The save goes on behind the answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Killed, as in a crash or a power cut: nothing is saved on the way out.
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let mut child = start();
+    let after = call("GET", "/api/health", json!(null)).await.1["air_guard"].clone();
+    let released = call("POST", "/api/v2/host-hint/release", json!({})).await;
+    let end = call("GET", "/api/v2/host-hint", json!(null)).await.1;
+    let bad = call("PUT", "/api/v2/host-hint", json!({"headroom": "ok"})).await.0;
+    let _ = child.kill();
+    let _ = child.wait();
+    let audit: String = std::fs::read_dir(dir.join("data").join("logs"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("audit.log"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!((&before["mode"], &before["on_air"]), (&json!("normal"), &json!(null)));
+    for a in answers {
+        assert_eq!(a, (200, json!({"applied": true, "mode": "guarded", "reason": null})));
+    }
+    assert_eq!((live.0, &live.1["error"]), (409, &json!("aether_is_on_air")));
+    assert_eq!(after["mode"], "guarded", "{after}");
+    assert_eq!(after["cpu_percent"], 20);
+    assert_eq!(after["contact_lost"], true);
+    assert_eq!(after["cpu_limit"], if cfg!(windows) { "applied" } else { "refused" });
+    assert_eq!((released.0, &released.1["air_guard"]["mode"]), (200, &json!("normal")));
+    assert_eq!(end["on_air"], false);
+    assert_eq!(bad, 422);
+    // Three hints, one change, one line.
+    assert_eq!(audit.matches("on_air=true").count(), 1, "{audit}");
+    assert_eq!(audit.matches("/host-hint/release").count(), 2, "{audit}");
+}
+
 /// The second door: anything that starts the listener without `run_service`.
 #[tokio::test]
 async fn the_server_itself_refuses_an_open_bind_without_a_token() {

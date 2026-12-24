@@ -105,3 +105,28 @@ async fn a_failed_start_keeps_its_reason_until_it_is_fixed() {
     assert_eq!(reason(s.get_json("/api/service/status").await), before);
     assert!(s.get_json("/api/health").await["ingest_error"].is_string());
 }
+
+/// The settings of the on-air limit are used the moment they are saved, and
+/// nobody is told to restart processing for them.
+#[tokio::test]
+async fn the_on_air_settings_work_without_a_restart() {
+    use serde_json::json;
+    let s = common::spawn_test_server().await;
+    let put = |v: serde_json::Value| s.put_json_confirmed("/api/config", json!({ "air_guard": v }));
+
+    assert_eq!(s.get_json("/api/config").await["air_guard"]["cpu_percent"], 40);
+    assert_eq!(put(json!({"cpu_percent": 4})).await.status(), 422);
+    assert_eq!(put(json!({"cpu_percent": 101})).await.status(), 422);
+
+    s.service_handle.air_guard.hint(
+        playout_transcode::air_guard::HostHint { on_air: true, headroom: None },
+        true,
+    );
+    assert_eq!(put(json!({"cpu_percent": 55})).await.status(), 200);
+    let guard = s.get_json("/api/service/status").await["air_guard"].clone();
+    assert_eq!((&guard["mode"], &guard["cpu_percent"]), (&json!("guarded"), &json!(55)));
+
+    assert_eq!(put(json!({"enabled": false})).await.status(), 200);
+    let guard = s.get_json("/api/v2/health").await["air_guard"].clone();
+    assert_eq!((&guard["mode"], &guard["enabled"]), (&json!("normal"), &json!(false)));
+}

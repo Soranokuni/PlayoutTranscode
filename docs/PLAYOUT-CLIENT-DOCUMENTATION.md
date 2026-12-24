@@ -889,6 +889,25 @@ sections are optional, so partial files are normal.
 it is running but nothing is being transcoded" is answered instantly by that
 field, and not at all by the health endpoint.
 
+### 9.6a Telling the service that playout is on air
+
+```
+PUT /api/v2/host-hint   { "on_air": true, "headroom": "ok" | "tight" }     (headroom optional)
+-> 200 { "applied": true, "mode": "guarded" | "normal", "reason": null | "different_host" | "disabled" }
+```
+
+Send it every 5 s and at each change, with `on_air: false` too. While on air the service runs one job
+at a time and holds all its FFmpeg processes, the running ones included, to a share of the CPU (40%,
+20% with `tight`). It kills nothing.
+
+- An Aether that never sends it leaves everything as it was.
+- After 15 s without a hint the limit **stays**. It ends with `on_air: false`, or with the operator's
+  "Full speed" button (`POST /api/v2/host-hint/release`, which answers `409 aether_is_on_air` while
+  hints keep coming). It also survives a restart of the service.
+- `different_host`: the request came from another computer, so nothing changes in either direction.
+  The service decides from the address of the connection.
+- SSE event `air_guard` at each change, with the object that `/api/v2/health` has under `air_guard`.
+
 ### 9.7 Disk preflight is sized from the job
 
 The preflight was a flat 500 MB for every job. A two-hour feature at 15 Mbit/s

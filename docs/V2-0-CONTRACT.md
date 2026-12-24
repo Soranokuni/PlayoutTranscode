@@ -66,6 +66,12 @@ Route definitions: `src/server.rs:52-84`. `PUT /trim` and `PUT /rating` (correct
   "toolchain_ready": true, "service_running": false, "ingest_error": null, "uptime_ms": 12345 }
 ```
 
+`air_guard` (additive, also in `/api/service/status` and `GET /api/v2/host-hint`) says what the on-air
+limit does: `{"enabled": bool, "mode": "normal" | "guarded", "on_air": bool | null, "headroom": "ok" |
+"tight" | null, "contact_lost": bool, "cpu_percent": int | null, "cpu_limit": "applied" | "refused" |
+null}`. `on_air` is null until a hint has ever come; `refused` means Windows did not take the CPU
+share, and one job at a time with fewer threads is what is left.
+
 `ingest_error` is a short sentence when the ingest should be running and did not start, else `null`.
 Health needs no token, so it names no folder: the full reason, with what to change, is `start_error`
 in `/api/service/status`, in the log and at the top of the web UI. `status` stays `ok`; it means the

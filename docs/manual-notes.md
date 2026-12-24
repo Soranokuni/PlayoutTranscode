@@ -29,6 +29,12 @@ written from this list.
   only another name (junction, short name) for a system folder is refused too.
 - The checksum of the ffmpeg download (`download_sha256`) can be changed only in `config.toml`, like
   the ffmpeg paths.
+- While Aether is on air on the same PC, the service holds back by itself: one file at a time and at
+  most 40% of the CPU (20% when Aether says playout is short of time). It holds for the encode that is
+  already running too, and nothing is stopped. An amber line at the top of the web UI says so. If
+  Aether goes away without saying it is off air (a crash), the limit stays, also after a restart of
+  the service, until Aether comes back or somebody presses **Full speed** there. Settings:
+  `[air_guard]` in `config.toml`. An older Aether does not report, and nothing changes for it.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

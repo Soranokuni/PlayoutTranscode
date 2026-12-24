@@ -137,6 +137,21 @@ pub fn transcode_file(
     audio_policy: &crate::config::AudioPolicy,
     measured_loudness: Option<&crate::probe::MeasuredLoudness>,
 ) -> EncodeResult {
+    // While Aether is on air. The operator's own thread count stands, unless it
+    // is the only limit left because Windows refused the CPU share.
+    let mut limited = None;
+    if let Some(limit) = crate::child::thread_limit() {
+        if config.encoding.ffmpeg_threads == 0 || crate::child::cpu_share_refused() {
+            let mut c = config.clone();
+            c.encoding.ffmpeg_threads = c
+                .encoding
+                .effective_threads_per_encode(c.ingestion.max_concurrency)
+                .min(limit);
+            limited = Some(c);
+        }
+    }
+    let config = limited.as_ref().unwrap_or(config);
+
     let profile = EncodingProfile::by_id(profile_id);
     let mut args = match profile.build_ffmpeg_args_with_audio(
         config,

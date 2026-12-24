@@ -17,10 +17,15 @@
 //!   or a service stop during a two-minute loudness pass waited it out.
 //!   [`output_with_timeout`] also polls the calling thread's
 //!   [`interrupt_scope`], which the processor sets for the duration of a job.
+//!
+//! The same job object carries the CPU share the children get while Aether is
+//! on air ([`limit_children`]), which reaches the ones already running.
 
+use crate::air_guard::Limits;
 use std::cell::RefCell;
 use std::io::Read;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +66,89 @@ pub fn interrupted() -> bool {
     INTERRUPT.with(|slot| slot.borrow().as_ref().map(|f| f()).unwrap_or(false))
 }
 
+/// CPU share of all children together, in percent. 100 is no limit.
+static CPU_SHARE: AtomicU32 = AtomicU32::new(100);
+/// Threads each child is told to use at most. 0 is no limit.
+static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static SHARE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Hold every child, running or still to come, to `limits`; `None` lifts them.
+///
+/// The CPU share is a kernel limit on the job object and works at once. The
+/// thread limit is for the next child, and is what is left when the system
+/// refuses the share.
+pub fn limit_children(limits: Option<Limits>) -> Result<(), String> {
+    // Before the share is set and whatever comes of it: a timeout that is too
+    // patient costs a little time, one that is too short kills a good encode.
+    CPU_SHARE.store(limits.map_or(100, |l| l.cpu_percent), Ordering::SeqCst);
+    THREAD_LIMIT.store(limits.map_or(0, |l| l.threads), Ordering::SeqCst);
+    let share = limits.map(|l| l.cpu_percent).filter(|p| *p < 100);
+    #[cfg(windows)]
+    let set = windows_job::set_cpu_share(share);
+    #[cfg(not(windows))]
+    let set = if share.is_some() {
+        Err("only Windows can limit the CPU share".to_string())
+    } else {
+        Ok(())
+    };
+    SHARE_REFUSED.store(set.is_err(), Ordering::SeqCst);
+    set
+}
+
+/// The threads a child may use now, if there is a limit.
+pub fn thread_limit() -> Option<usize> {
+    Some(THREAD_LIMIT.load(Ordering::SeqCst)).filter(|n| *n > 0)
+}
+
+/// Whether the thread limit is all there is, because the CPU share was refused.
+pub fn cpu_share_refused() -> bool {
+    SHARE_REFUSED.load(Ordering::SeqCst)
+}
+
+/// FFmpeg options that keep an analysis pass within the thread limit. They go
+/// before `-i`. Empty without a limit, and the result is the same either way.
+pub fn analysis_thread_args() -> Vec<String> {
+    thread_limit().map_or_else(Vec::new, |n| {
+        let n = n.to_string();
+        ["-filter_threads", &n, "-filter_complex_threads", &n, "-threads", &n]
+            .map(String::from)
+            .to_vec()
+    })
+}
+
+/// Time that counts against a timeout.
+///
+/// A child that gets a fifth of the CPU takes up to five times as long for the
+/// same work, and is not stuck for it. So a second counts as the share the
+/// children had during it, also when that changes while the child runs.
+pub struct Patience {
+    spent: Duration,
+    seen: Instant,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            spent: Duration::ZERO,
+            seen: Instant::now(),
+        }
+    }
+}
+
+impl Patience {
+    /// Ask at short intervals: what passed since the last time counts at the
+    /// share there is now.
+    pub fn spent(&mut self) -> Duration {
+        self.spent_at(Instant::now(), CPU_SHARE.load(Ordering::SeqCst))
+    }
+
+    fn spent_at(&mut self, now: Instant, share: u32) -> Duration {
+        self.spent += now.saturating_duration_since(self.seen) * share.min(100) / 100;
+        self.seen = now;
+        self.spent
+    }
+}
+
 /// Why [`output_with_timeout`] gave up on a child.
 pub const TIMED_OUT: &str = "timed out";
 pub const INTERRUPTED: &str = "interrupted";
@@ -84,14 +172,14 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Res
     let stderr = child.stderr.take().map(drain);
 
     let started = Instant::now();
-    let deadline = started + timeout;
+    let mut patience = Patience::default();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         let why = if interrupted() {
             Some((std::io::ErrorKind::Interrupted, INTERRUPTED))
-        } else if Instant::now() >= deadline {
+        } else if patience.spent() >= timeout {
             Some((std::io::ErrorKind::TimedOut, TIMED_OUT))
         } else {
             None
@@ -137,8 +225,10 @@ mod windows_job {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
@@ -168,6 +258,54 @@ mod windows_job {
             }
             Some(handle as isize)
         })
+    }
+
+    /// Cap the children at `percent` of the whole machine, or lift the cap.
+    ///
+    /// A hard cap and not a weight: a weight only matters when the CPU is
+    /// full, and playout is late before that.
+    pub fn set_cpu_share(percent: Option<u32>) -> Result<(), String> {
+        let Some(job) = job() else {
+            return Err("there is no job object".into());
+        };
+        let ok = unsafe {
+            let mut info: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
+            if let Some(percent) = percent {
+                info.ControlFlags =
+                    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+                // In hundredths of a percent.
+                info.Anonymous.CpuRate = percent * 100;
+            }
+            SetInformationJobObject(
+                job as _,
+                JobObjectCpuRateControlInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+
+    /// The cap the kernel has on the children now.
+    #[cfg(test)]
+    pub fn cpu_share() -> Option<u32> {
+        use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+        unsafe {
+            let mut info: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
+            let ok = QueryInformationJobObject(
+                job().unwrap() as _,
+                JobObjectCpuRateControlInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(ok, 0);
+            (info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0)
+                .then(|| info.Anonymous.CpuRate / 100)
+        }
     }
 
     pub fn assign(child: &std::process::Child) {
@@ -218,6 +356,42 @@ mod tests {
         let err = output_with_timeout(&mut sleeper(30), Duration::from_secs(60)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// At 20% of the CPU the 120 s probe and stall limits last ten minutes, and
+    /// a limit that comes or goes in the middle counts from that moment.
+    #[test]
+    fn a_child_with_less_cpu_gets_more_time() {
+        let t0 = Instant::now();
+        let mut p = Patience { spent: Duration::ZERO, seen: t0 };
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert_eq!(p.spent_at(at(60), 100), Duration::from_secs(60));
+        assert_eq!(p.spent_at(at(260), 20), Duration::from_secs(100));
+        assert_eq!(p.spent_at(at(280), 100), Duration::from_secs(120));
+    }
+
+    /// One test for the limits, because they belong to the whole process.
+    #[test]
+    fn the_limits_reach_the_children_and_come_off_again() {
+        // Running before the limit comes, and still running after it.
+        let mut running = sleeper(30).spawn().unwrap();
+        adopt(&running);
+        let set = limit_children(Some(Limits { cpu_percent: 20, threads: 3 }));
+        assert_eq!(set.is_err(), cfg!(not(windows)), "{set:?}");
+        assert_eq!(cpu_share_refused(), set.is_err());
+        assert_eq!(thread_limit(), Some(3));
+        assert!(analysis_thread_args().ends_with(&["-threads".into(), "3".into()]));
+        #[cfg(windows)]
+        assert_eq!(windows_job::cpu_share(), Some(20));
+        assert!(running.try_wait().unwrap().is_none(), "nothing is killed");
+
+        limit_children(None).unwrap();
+        assert!(thread_limit().is_none() && analysis_thread_args().is_empty());
+        #[cfg(windows)]
+        assert_eq!(windows_job::cpu_share(), None);
+        assert!(running.try_wait().unwrap().is_none());
+        let _ = running.kill();
+        let _ = running.wait();
     }
 
     #[test]

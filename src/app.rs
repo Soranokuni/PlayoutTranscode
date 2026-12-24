@@ -158,6 +158,15 @@ pub async fn run_service(
     let pool = Arc::new(pool);
     tracing::info!("Asset database ready");
 
+    // Before anything can spawn FFmpeg: this PC may be on air right now, with
+    // the service restarting under it.
+    service_handle.air_guard.configure(&app_config.air_guard);
+    match db::meta_get(&pool, db::META_AIR_GUARD).await {
+        Ok(Some(saved)) => service_handle.air_guard.restore(&saved),
+        Ok(None) => {}
+        Err(e) => tracing::error!("Could not read the saved on-air state: {}", e),
+    }
+
     let (_, toolchain_status) = bootstrap::audit_toolchain();
     tracing::info!("FFmpeg: {:?}", toolchain_status.ffmpeg_version);
 

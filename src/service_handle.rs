@@ -1,3 +1,4 @@
+use crate::air_guard::{AirGuard, Slots};
 use crate::bootstrap::{self, ToolPaths};
 use crate::config::{self, AppConfig};
 use crate::db;
@@ -185,11 +186,16 @@ pub struct ServiceHandle {
     pub download_status: Arc<Mutex<Option<String>>>,
     pub log_lines: Arc<Mutex<std::collections::VecDeque<LogLine>>>,
     pub active_pids: ActivePids,
+    pub slots: Slots,
+    pub air_guard: AirGuard,
 }
 
 impl ServiceHandle {
     pub fn new() -> Self {
+        let slots = Slots::default();
         Self {
+            air_guard: AirGuard::new(slots.clone(), Box::new(crate::child::limit_children)),
+            slots,
             run_state: Arc::new(Mutex::new(RunState::default())),
             worker: Arc::new(StdMutex::new(None)),
             worker_exit: Arc::new(Mutex::new(Arc::new(WorkerExit::default()))),
@@ -814,7 +820,7 @@ pub fn start_processing_loop(
             if let Ok(mut slot) = handle_for_thread.retry_tx.lock() {
                 *slot = Some(retry_tx);
             }
-            let sem = Arc::new(tokio::sync::Semaphore::new(cfg.ingestion.max_concurrency));
+            handle_for_thread.slots.set_max(cfg.ingestion.max_concurrency);
 
             let excl_ext = cfg.ingestion.exclude_extensions.clone();
             let incl_ext = cfg.ingestion.include_extensions.clone();
@@ -847,14 +853,14 @@ pub fn start_processing_loop(
                             continue;
                         }
                         let existing = existing.map(|j| j.id);
-                        dispatch_one(&tools, &cfg, &jobs, &target, &sem, &pool, &active_pids, path, existing, &gate, generation);
+                        dispatch_one(&tools, &cfg, &jobs, &target, &pool, &active_pids, path, existing, &gate, generation);
                     }
                     Some(retry) = retry_rx.recv() => {
                         handle_for_thread.add_log(
                             "info",
                             &format!("Manual retry submitted for {}", retry.path.display()),
                         );
-                        dispatch_one(&tools, &cfg, &jobs, &target, &sem, &pool, &active_pids, retry.path, retry.job_id, &gate, generation);
+                        dispatch_one(&tools, &cfg, &jobs, &target, &pool, &active_pids, retry.path, retry.job_id, &gate, generation);
                     }
                     cmd = cmd_rx.recv() => {
                         if let Some(ServiceCmd::Stop) = cmd {
@@ -918,7 +924,6 @@ fn dispatch_one(
     cfg: &config::AppConfig,
     jobs: &JobQueue,
     target: &std::path::Path,
-    sem: &Arc<tokio::sync::Semaphore>,
     pool: &SqlitePool,
     active_pids: &ActivePids,
     path: std::path::PathBuf,
@@ -934,7 +939,6 @@ fn dispatch_one(
     let c = cfg.clone();
     let jq = jobs.clone();
     let tg = target.to_path_buf();
-    let s = sem.clone();
     let p = pool.clone();
     let apids = active_pids.clone();
     let gate = gate.clone();
@@ -944,7 +948,7 @@ fn dispatch_one(
     // slot, so everything queued behind a running encode was invisible and
     // could not be cancelled. It is shown now, as soon as it has to wait; the
     // processor adopts the record like any other.
-    let ready_permit = s.clone().try_acquire_owned().ok();
+    let ready_permit = gate.slots.try_acquire();
     let mut forget_on_exit = None;
     if ready_permit.is_none() && existing.is_none() {
         let job = crate::jobs::JobRecord::new(&path.to_string_lossy(), "pending");
@@ -965,9 +969,9 @@ fn dispatch_one(
         // Wait for an available concurrency slot without blocking the main event loop
         let permit = match ready_permit {
             Some(p) => p,
-            None => match s.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
+            None => match gate.slots.acquire().await {
+                Some(p) => p,
+                None => return,
             },
         };
 

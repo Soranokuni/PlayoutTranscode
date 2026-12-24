@@ -315,6 +315,15 @@ log_file = "transcode.log"
 # Rotated files older than this are deleted at startup. 0 disables pruning.
 retain_days = 14
 
+[air_guard]
+# While Aether is on air on this computer (it says so by itself), one job runs
+# at a time and all FFmpeg processes together get this share of the CPU. The
+# second number is for when Aether reports that playout is short of time.
+# Without an Aether that reports, nothing is limited.
+enabled = true
+cpu_percent = 40
+cpu_percent_tight = 20
+
 # ---------------------------------------------------------------------------
 # Optional policy sections. Absent from a fresh config.toml; add them only to
 # override the defaults shown.
