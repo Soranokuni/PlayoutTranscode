@@ -251,7 +251,8 @@ async fn a_token_in_the_url_never_reaches_the_log() {
     for (name, text) in [("log files", &log), ("console", &console)] {
         assert!(text.contains("/api/v2/events"), "{name}: requests are still traced");
         assert!(!text.contains(TOKEN), "{name}: the token was logged");
-        assert!(!text.contains("token="), "{name}: a query string was logged");
+        // With the "?": mio traces its own "token=Token(1)" on Linux.
+        assert!(!text.contains("?token="), "{name}: a query string was logged");
     }
 }
 
