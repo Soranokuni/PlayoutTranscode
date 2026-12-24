@@ -795,11 +795,16 @@ struct AuditRecord {
 
 impl Drop for AuditRecord {
     fn drop(&mut self) {
-        // 499 is what nginx logs for the same thing. The number stays a number.
         let status = self.status.unwrap_or_else(|| {
+            // 499 is what nginx logs for a client that hung up.
+            let (status, cause) = if std::thread::panicking() {
+                (500, "handler_panicked")
+            } else {
+                (499, "client_left_before_the_answer")
+            };
             self.detail
-                .push("client_left_before_the_answer: may be done, in part or not at all".into());
-            499
+                .push(format!("{cause}: may be done, in part or not at all"));
+            status
         });
         let detail = self.detail.join(" ");
         // `op`, `path`, `remote_addr` and `status` are documented; the rest is
@@ -4463,6 +4468,26 @@ mod tests {
         let response = response.expect("answered in time").unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(lines.is_empty(), "it never reached a route: {lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_panicked_is_not_blamed_on_the_client() {
+        use tower::ServiceExt;
+        async fn broken() {
+            panic!("expected by this test")
+        }
+        let app = Router::new()
+            .route("/api/x", axum::routing::put(broken))
+            .layer(axum::middleware::from_fn(audit_changes));
+        let req = change("application/json", "".into());
+        // `spawn_local` keeps the panic, and the log subscriber, on this thread.
+        let local = tokio::task::LocalSet::new();
+        let (joined, lines) =
+            audited(local.run_until(tokio::task::spawn_local(app.oneshot(req)))).await;
+        assert!(joined.unwrap_err().is_panic());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, 500);
+        assert!(lines[0].1.starts_with("handler_panicked"), "{lines:?}");
     }
 
     #[tokio::test]
