@@ -246,6 +246,7 @@ pub async fn run_service(
                 service_handle: sh,
                 web_ui_dir,
                 pool: server_pool,
+                config_path,
             },
             async move { server_shutdown.wait().await },
         )

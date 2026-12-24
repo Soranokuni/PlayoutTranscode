@@ -313,3 +313,60 @@ fn the_built_in_defaults_validate() {
         panic!("the config a fresh install writes must be valid: {}", e);
     }
 }
+
+fn web_ui_source(file: &str) -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("web-ui/src")
+            .join(file),
+    )
+    .unwrap_or_else(|e| panic!("{file}: {e}"))
+}
+
+#[test]
+fn the_settings_form_falls_back_to_the_service_defaults() {
+    // The form started SD at 5M/6M while the service uses 8M/12M, so a save
+    // made before the config had loaded lowered the bitrate of every SD clip.
+    let form = web_ui_source("App.vue");
+    let d = AppConfig::default();
+    for (field, loaded, value) in [
+        ("editMaxrateAB", "cfg.profiles.a.maxrate", &d.profile_a.maxrate),
+        ("editBufsizeAB", "cfg.profiles.a.bufsize", &d.profile_a.bufsize),
+        ("editMaxrateC", "cfg.profiles.c.maxrate", &d.profile_c.maxrate),
+        ("editBufsizeC", "cfg.profiles.c.bufsize", &d.profile_c.bufsize),
+    ] {
+        for line in [
+            format!("const {field} = ref('{value}')"),
+            format!("{field}.value = {loaded} || '{value}'"),
+        ] {
+            assert!(form.contains(&line), "App.vue must contain: {line}");
+        }
+    }
+}
+
+#[test]
+fn the_web_ui_shows_job_progress_as_the_percentage_it_already_is() {
+    // Jobs carry 0-100 everywhere. The database page multiplied it again and
+    // showed a finished job as 10000%.
+    let page = web_ui_source("components/DbViewer.vue");
+    assert!(page.contains("j.progress"));
+    assert!(!page.contains("progress * 100"));
+}
+
+#[test]
+fn a_setting_without_effect_is_not_offered_but_still_loads() {
+    assert!(
+        !web_ui_source("App.vue").contains("editRetryPolicy"),
+        "ingestion.retry_policy is read by nothing, so the form must not offer it"
+    );
+
+    let old = readme_config_block()
+        .replace("retry_policy = \"once\"", "retry_policy = \"always\"")
+        .replace("preserve_subclips_on_purge = true", "preserve_subclips_on_purge = false");
+    let raw: toml::Value = toml::from_str(&old).expect("valid TOML");
+    assert!(AppConfig::unknown_keys(&raw).is_empty());
+    let parsed: AppConfig = toml::from_str(&old).expect("an old config still opens");
+    let saved = toml::to_string_pretty(&parsed).expect("serialises");
+    assert!(saved.contains("retry_policy = \"always\""), "kept as written");
+    assert!(saved.contains("preserve_subclips_on_purge = false"), "kept as written");
+}

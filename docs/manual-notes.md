@@ -19,6 +19,11 @@ written from this list.
 - The ffmpeg and ffprobe paths can be changed only in `config.toml` on the service's PC. Stop the
   service, edit the file, start the service. A change made by hand while it runs is lost if somebody
   saves settings from the web UI.
+- Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
+- The "Retry policy" choice left the settings page: it never did anything. How often a failed encode
+  is tried again is "Max attempts". A `config.toml` that still has the old key opens as before.
+- When the service is started with `--config <file>`, settings saved from the web UI now go to that
+  file. They used to go to `config.toml` in the data folder, and were gone at the next start.
 - A web UI tab that has no token, or a wrong one, now stops asking the service and waits for you to
   enter it.
 - A web page from another site can no longer change anything in the service. Reload web UI tabs that

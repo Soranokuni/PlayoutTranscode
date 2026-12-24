@@ -130,6 +130,15 @@
                 </button>
               </td>
               <td class="text-right">
+                <button
+                  v-if="a.deleted_at"
+                  class="btn btn-xs"
+                  :disabled="restoringUuid !== null"
+                  :title="`Put it back in ${a.original_virtual_folder || '/'}`"
+                  @click="restoreAsset(a.uuid)"
+                >
+                  {{ restoringUuid === a.uuid ? '...' : 'Restore' }}
+                </button>
                 <button class="btn btn-xs" @click="inspectAsset(a.uuid)">Inspect</button>
               </td>
             </tr>
@@ -233,9 +242,9 @@
                 <div class="state-progress-cell">
                   <span :class="['badge', jobStateBadgeClass(j.state)]">{{ j.state }}</span>
                   <div class="mini-progress-track">
-                    <div class="mini-progress-fill" :style="{ width: `${Math.round(j.progress * 100)}%` }"></div>
+                    <div class="mini-progress-fill" :style="{ width: `${Math.round(j.progress)}%` }"></div>
                   </div>
-                  <span class="mono font-xs">{{ Math.round(j.progress * 100) }}%</span>
+                  <span class="mono font-xs">{{ Math.round(j.progress) }}%</span>
                 </div>
               </td>
               <td class="font-sm">
@@ -941,6 +950,30 @@ async function regenerateSidecar(uuid: string) {
   }
 }
 
+const restoringUuid = ref<string | null>(null)
+
+/** Take an asset out of the recycle bin, back to the folder it came from. */
+async function restoreAsset(uuid: string) {
+  restoringUuid.value = uuid
+  try {
+    const res = await apiFetch(`/api/v2/assets/${encodeURIComponent(uuid)}/restore`, { method: 'POST' })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      throw new Error(err.error || `HTTP ${res.status}`)
+    }
+    // The last row of the last page is gone, so that page no longer exists.
+    if (assetFilter.value === 'trashed' && assetsPage.value.items.length === 1) {
+      assetOffset.value = Math.max(0, assetOffset.value - assetLimit.value)
+    }
+    await Promise.all([fetchAssets(), fetchOverview()])
+  } catch (err) {
+    console.error('Failed to restore asset:', err)
+    showError(`Could not restore the asset: ${err instanceof Error ? err.message : err}`)
+  } finally {
+    restoringUuid.value = null
+  }
+}
+
 async function inspectJob(id: string) {
   try {
     const res = await apiFetch(`/api/v2/db/jobs/${encodeURIComponent(id)}`)
@@ -1643,6 +1676,10 @@ onUnmounted(() => {
 
 .text-right {
   text-align: right;
+}
+
+.text-right .btn + .btn {
+  margin-left: 6px;
 }
 
 .text-center {

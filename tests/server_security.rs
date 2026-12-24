@@ -290,3 +290,48 @@ async fn valid_config_patch_is_applied() {
     assert_eq!(after["encoding"]["preset"], "veryfast");
     assert_eq!(after["ingestion"]["max_concurrency"], 3);
 }
+
+/// The save went to `<data_dir>/config.toml` even when the service was started
+/// with `--config` elsewhere: it looked saved, and was gone at the next start.
+#[tokio::test]
+async fn a_config_change_is_saved_to_the_file_the_service_was_started_with() {
+    let s = common::spawn_test_server().await;
+    let r = s
+        .put_json_confirmed("/api/config", json!({ "encoding": { "tune": "animation" } }))
+        .await;
+    assert_eq!(r.status(), 200);
+
+    let saved = std::fs::read_to_string(&s.config_path).expect("saved to the loaded file");
+    assert!(saved.contains("tune = \"animation\""), "{saved}");
+}
+
+/// Two saves at once: each one read the settings, changed its own and wrote
+/// the whole file, so the slower one undid the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_config_changes_do_not_undo_each_other() {
+    let s = common::spawn_test_server().await;
+    for round in 0..15u32 {
+        let (crf, polls, attempts) = (15 + round, 2 + round % 7, 1 + round % 9);
+        let (a, b, c) = tokio::join!(
+            s.put_json_confirmed("/api/config", json!({ "profile_a": { "crf": crf } })),
+            s.put_json_confirmed(
+                "/api/config",
+                json!({ "ingestion": { "stable_polls_min": polls } })
+            ),
+            s.put_json_confirmed("/api/config", json!({ "ingestion": { "max_attempts": attempts } })),
+        );
+        assert_eq!([a.status(), b.status(), c.status()], [200, 200, 200], "round {round}");
+
+        let saved = std::fs::read_to_string(&s.config_path).expect("saved config");
+        let saved: playout_transcode::config::AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            (
+                saved.profile_a.crf,
+                saved.ingestion.stable_polls_min,
+                saved.ingestion.max_attempts
+            ),
+            (crf as _, polls, attempts),
+            "round {round}"
+        );
+    }
+}

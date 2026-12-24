@@ -269,10 +269,6 @@
             <div class="form-row">
               <label for="f-stable-polls">Stable polls</label>
               <input id="f-stable-polls" type="number" min="1" max="20" v-model.number="editStablePolls" class="input" style="width:70px" />
-              <label style="margin-left:16px" for="f-retry-policy">Retry policy</label>
-              <select id="f-retry-policy" v-model="editRetryPolicy">
-                <option v-for="r in RETRY_POLICIES" :key="r" :value="r">{{ r }}</option>
-              </select>
             </div>
             <div class="form-row">
               <label class="checkbox-label">
@@ -391,7 +387,6 @@ const DbViewer = defineAsyncComponent(() => import('./components/DbViewer.vue'))
 const PRESETS = ['ultrafast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow']
 const AUDIO_CODECS = ['aac', 'pcm_s16le', 'libmp3lame']
 const TUNES = ['film', 'grain', 'animation', 'none']
-const RETRY_POLICIES = ['never', 'once', 'always']
 
 const tabs = [
   { id: 'dashboard', label: 'Dashboard' },
@@ -451,13 +446,12 @@ const editCrfB = ref(21)
 const editCrfC = ref(18)
 const editMaxrateAB = ref('20M')
 const editBufsizeAB = ref('30M')
-const editMaxrateC = ref('5M')
-const editBufsizeC = ref('6M')
+const editMaxrateC = ref('8M')
+const editBufsizeC = ref('12M')
 const editConcurrency = ref(2)
 const editPollSecs = ref('10')
 const editSettleSecs = ref('5')
 const editStablePolls = ref(2)
-const editRetryPolicy = ref('once')
 const editThreads = ref(0)
 const editCpuCores = ref(0)
 const editAutoRetryOnStart = ref(true)
@@ -707,13 +701,12 @@ function populateFromConfig(cfg: ConfigPayload) {
   editCrfC.value = cfg.profiles.c.crf
   editMaxrateAB.value = cfg.profiles.a.maxrate || '20M'
   editBufsizeAB.value = cfg.profiles.a.bufsize || '30M'
-  editMaxrateC.value = cfg.profiles.c.maxrate || '5M'
-  editBufsizeC.value = cfg.profiles.c.bufsize || '6M'
+  editMaxrateC.value = cfg.profiles.c.maxrate || '8M'
+  editBufsizeC.value = cfg.profiles.c.bufsize || '12M'
   editConcurrency.value = cfg.ingestion.max_concurrency
   editPollSecs.value = String(cfg.ingestion.poll_secs)
   editSettleSecs.value = String(cfg.ingestion.settle_secs)
   editStablePolls.value = cfg.ingestion.stable_polls_min
-  editRetryPolicy.value = cfg.ingestion.retry_policy
   editThreads.value = cfg.encoding.ffmpeg_threads
   editCpuCores.value = cfg.encoding.cpu_cores ?? 0
   editAutoRetryOnStart.value = cfg.ingestion.auto_retry_on_start ?? true
@@ -749,7 +742,7 @@ function editSnapshot(): string {
     editCrfA.value, editCrfB.value, editCrfC.value,
     editMaxrateAB.value, editBufsizeAB.value, editMaxrateC.value, editBufsizeC.value,
     editConcurrency.value, editPollSecs.value, editSettleSecs.value, editStablePolls.value,
-    editRetryPolicy.value, editThreads.value, editCpuCores.value,
+    editThreads.value, editCpuCores.value,
     editAutoRetryOnStart.value, editMaxAttempts.value, editRetryDelayMs.value,
     editCleanSourceAfterSuccess.value,
     editAudioMode.value, editAudioTargetLufs.value, editAudioTruePeak.value,
@@ -828,7 +821,6 @@ async function saveConfig() {
         poll_secs: Number(editPollSecs.value) || 10,
         max_concurrency: editConcurrency.value,
         stable_polls_min: editStablePolls.value,
-        retry_policy: editRetryPolicy.value,
         auto_retry_on_start: editAutoRetryOnStart.value,
         max_attempts: editMaxAttempts.value,
         retry_delay_ms: editRetryDelayMs.value,

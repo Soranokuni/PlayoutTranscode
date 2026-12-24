@@ -18,7 +18,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | Route | Method | Request | Response |
 |---|---|---|---|
 | `/api/health` | GET | — | `HealthPayload` (see §3) |
-| `/api/jobs` | GET | — | `JobRecord[]` (all states, newest first) |
+| `/api/jobs` | GET | optional `?limit=&offset=` | `JobRecord[]` (all states, newest first). Whole list without the parameters; the total is always in `X-Total-Count`. The four lists below take the same parameters |
 | `/api/jobs/active` | GET | — | `JobRecord[]` (state `Processing`) |
 | `/api/jobs/completed` | GET | — | `JobRecord[]` (state `Completed`, newest `finished_at` first) |
 | `/api/jobs/failed` | GET | — | `JobRecord[]` (state `Failed`) |

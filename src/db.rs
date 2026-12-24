@@ -2354,11 +2354,31 @@ pub async fn restore_folder(
 
 /// List all assets in Recycle Bin (deleted_at IS NOT NULL).
 pub async fn list_recycle_bin(pool: &SqlitePool) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    Ok(recycle_bin_page(pool, None, 0).await?.assets)
+}
+
+/// Part of the recycle bin, newest first. No `limit` means all of it.
+pub async fn recycle_bin_page(
+    pool: &SqlitePool,
+    limit: Option<i64>,
+    offset: i64,
+) -> Result<AssetPage, sqlx::Error> {
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_assets WHERE deleted_at IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
     let sql = format!(
-        "SELECT {} FROM media_assets WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, uuid",
+        "SELECT {} FROM media_assets WHERE deleted_at IS NOT NULL \
+         ORDER BY deleted_at DESC, uuid LIMIT ?1 OFFSET ?2",
         SELECT_COLS
     );
-    sqlx::query_as::<_, MediaAsset>(&sql).fetch_all(pool).await
+    let assets = sqlx::query_as::<_, MediaAsset>(&sql)
+        // SQLite reads a negative limit as "no limit".
+        .bind(limit.unwrap_or(-1))
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok(AssetPage { assets, total })
 }
 
 /// Validate path for safe physical deletion.
