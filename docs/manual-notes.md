@@ -19,6 +19,9 @@ written from this list.
 - The ffmpeg and ffprobe paths can be changed only in `config.toml` on the service's PC. Stop the
   service, edit the file, start the service. A change made by hand while it runs is lost if somebody
   saves settings from the web UI.
+- When the ingest cannot start with the service (a folder that is missing, or inside the program's
+  own folder, or FFmpeg not there), an orange line at the top of the web UI and an error in the log
+  say why and what to change. It used to stay stopped without a word.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

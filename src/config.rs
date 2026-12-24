@@ -195,8 +195,8 @@ fn validate_media_root(label: &str, raw: &str) -> Result<String, String> {
         };
         if hit {
             return Err(format!(
-                "{} must not be a system, program or profile directory ('{}')",
-                label, raw
+                "{label} '{raw}' is not allowed: '{root}' belongs to Windows, to this program or \
+                 to a user profile. Choose a folder outside it"
             ));
         }
     }

@@ -85,3 +85,23 @@ async fn a_start_that_cannot_run_reports_a_status_code_and_not_a_bare_200() {
     assert_eq!(status["state"], "stopped");
     assert_eq!(status["generation"], 0);
 }
+
+/// Start is refused for want of FFmpeg, and saving something unrelated does not
+/// bring FFmpeg: the reason has to outlive the save.
+#[tokio::test]
+async fn a_failed_start_keeps_its_reason_until_it_is_fixed() {
+    let s = common::spawn_test_server().await;
+    let r = s.post_json("/api/service/start", serde_json::json!({})).await;
+    assert_eq!(r.status(), 503, "this harness has no FFmpeg");
+
+    let reason = |v: serde_json::Value| v["start_error"].as_str().unwrap_or("").to_string();
+    let before = reason(s.get_json("/api/service/status").await);
+    assert!(before.contains("FFmpeg"), "{before:?}");
+
+    let r = s
+        .put_json_confirmed("/api/config", serde_json::json!({"profile_a": {"crf": 20}}))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(reason(s.get_json("/api/service/status").await), before);
+    assert!(s.get_json("/api/health").await["ingest_error"].is_string());
+}

@@ -13,7 +13,7 @@ use crate::{
 };
 
 use anyhow::Result;
-use service_handle::ServiceHandle;
+use service_handle::{ServiceHandle, StartBlock};
 use std::sync::Arc;
 
 /// A stop request that can be raised from anywhere, including a non-Tokio
@@ -185,7 +185,6 @@ pub async fn run_service(
         job_queue.populate(existing_jobs);
     }
 
-    let watch_root = PathBuf::from(&app_config.paths.watch_folder);
     let target_root = PathBuf::from(&app_config.paths.target_folder);
     let _ = std::fs::create_dir_all(&target_root);
 
@@ -234,6 +233,7 @@ pub async fn run_service(
     let server_shutdown = shutdown.clone();
 
     let web_ui_dir = resolve_web_ui_dir(&exe_dir);
+    let server_config_path = config_path.clone();
 
     let mut server_task = tokio::spawn(async move {
         server::run_server_with_shutdown(
@@ -246,7 +246,7 @@ pub async fn run_service(
                 service_handle: sh,
                 web_ui_dir,
                 pool: server_pool,
-                config_path,
+                config_path: server_config_path,
             },
             async move { server_shutdown.wait().await },
         )
@@ -362,28 +362,34 @@ pub async fn run_service(
         }
     });
 
-    if config_initialized
-        && !watch_root.to_string_lossy().is_empty()
-        && !target_root.to_string_lossy().is_empty()
-        && app_config.validate().is_ok()
-    {
+    // Every way out of here that leaves the ingest stopped says so. The listener
+    // is up and health is green by now, so silence looks like a working service.
+    if !config_initialized {
+        tracing::info!("Ingest is not running: the setup in the web UI has not been completed");
+    } else if let Err(reason) = app_config.validate() {
+        service_handle.record_start_failure(
+            StartBlock::Settings,
+            &ingest_refusal(&reason, &config_path),
+        );
+    } else {
         service_handle.add_log("info", "Auto-starting service with configured watch folder");
-        if let Ok(tools) = bootstrap::ensure_toolchain() {
-            let registry_id = db::registry_id(&pool)
-                .await
-                .map_err(|e| anyhow::anyhow!("Could not read this registry's identity: {}", e))?;
-            if let Err(e) = service_handle::start_processing_loop(
-                &service_handle,
-                &app_config,
-                &job_queue,
-                &tools,
-                pool.clone(),
-                &registry_id,
-            ) {
-                service_handle.add_log("error", &format!("Auto-start refused: {}", e));
+        match bootstrap::ensure_toolchain() {
+            Ok(tools) => {
+                let registry_id = db::registry_id(&pool).await.map_err(|e| {
+                    anyhow::anyhow!("Could not read this registry's identity: {}", e)
+                })?;
+                if let Err(e) = service_handle::start_processing_loop(
+                    &service_handle,
+                    &app_config,
+                    &job_queue,
+                    &tools,
+                    pool.clone(),
+                    &registry_id,
+                ) {
+                    service_handle.record_start_failure(StartBlock::Other, &e);
+                }
             }
-        } else {
-            service_handle.add_log("warn", "FFmpeg not found. Download from the web UI.");
+            Err(e) => service_handle.record_start_failure(StartBlock::Toolchain, &e),
         }
     }
 
@@ -535,6 +541,15 @@ fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
          open Command Prompt as administrator, run: \"{exe}\" gen-token --config \"{path}\" and \
          enter the token it prints in Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
          bind_address = \"127.0.0.1\" under [server]."
+    )
+}
+
+/// Why the ingest did not start with the service, and where to change it.
+fn ingest_refusal(reason: &str, config_path: &std::path::Path) -> String {
+    format!(
+        "{reason}. Change it in the web UI, Configuration, and press Start, \
+         or in {} and restart the service.",
+        config_path.display()
     )
 }
 

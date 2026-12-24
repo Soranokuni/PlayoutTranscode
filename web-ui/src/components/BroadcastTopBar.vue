@@ -156,7 +156,8 @@ const linkTitle = computed(() =>
 )
 
 function toolShortVer(v: string) {
-  return v ? v.split(' ').pop() || v : ''
+  // "ffmpeg version 9.0.2-essentials_build-... Copyright (c) ... developers"
+  return v.match(/version (\S+)/)?.[1] ?? v
 }
 
 const uptimeText = computed(() => {

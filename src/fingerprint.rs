@@ -133,8 +133,8 @@ mod tests {
     #[test]
     fn test_fingerprint_stability() {
         let dir = std::env::temp_dir();
-        let path1 = dir.join("fp_test_1.bin");
-        let path2 = dir.join("fp_test_2.bin");
+        let path1 = dir.join(format!("fp_test_1_{}.bin", std::process::id()));
+        let path2 = dir.join(format!("fp_test_2_{}.bin", std::process::id()));
 
         {
             let mut f = File::create(&path1).unwrap();
@@ -159,8 +159,8 @@ mod tests {
     #[test]
     fn test_fingerprint_differs_on_content_change() {
         let dir = std::env::temp_dir();
-        let path_a = dir.join("fp_diff_a.bin");
-        let path_b = dir.join("fp_diff_b.bin");
+        let path_a = dir.join(format!("fp_diff_a_{}.bin", std::process::id()));
+        let path_b = dir.join(format!("fp_diff_b_{}.bin", std::process::id()));
 
         {
             let mut f = File::create(&path_a).unwrap();

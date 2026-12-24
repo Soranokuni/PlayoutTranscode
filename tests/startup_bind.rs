@@ -364,6 +364,87 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
     assert_eq!(lines[3]["message"], "destructive operation");
 }
 
+/// A folder the service refuses used to stop the ingest without a word: health
+/// was green, the web UI said "stopped", and the log had nothing.
+#[tokio::test]
+async fn a_folder_that_stops_the_ingest_is_named_in_the_log_and_the_api() {
+    // The rule compares spellings, and the service has the long one of its data
+    // folder. The temp folder of a CI runner is a short one (`RUNNER~1`).
+    let dir = temp_dir("refused-folder").canonicalize().unwrap();
+    let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
+    let port = free_port();
+    let config = write_config(&dir, port, "127.0.0.1", TOKEN);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("initialized = false", "initialized = true")
+            .replace("/target\"", "/data/out\""),
+    )
+    .unwrap();
+    let mut child = service(&dir, &config)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn service");
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let get = |path: &'static str| {
+        let request = client
+            .get(format!("{base}{path}"))
+            .header("X-Api-Token", TOKEN);
+        async move {
+            match request.send().await {
+                Ok(r) => r.json::<serde_json::Value>().await.unwrap_or_default(),
+                Err(_) => serde_json::Value::Null,
+            }
+        }
+    };
+    let mut status = serde_json::Value::Null;
+    for _ in 0..200 {
+        status = get("/api/service/status").await;
+        if status["start_error"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let health = get("/api/health").await;
+    let health_v2 = get("/api/v2/health").await;
+    let logs = get("/api/logs").await.to_string();
+
+    // Saving settings that are accepted takes the message away.
+    let saved = client
+        .put(format!("{base}/api/config"))
+        .header("X-Api-Token", TOKEN)
+        .header("X-Aether-Client", "web-ui")
+        .header("X-Confirm-Destructive", "yes")
+        .json(&serde_json::json!({"paths": {"target_folder": dir.join("target")}}))
+        .send()
+        .await
+        .map(|r| r.status().as_u16());
+    let after = get("/api/service/status").await;
+    let log = log_text(&dir).replace("\\\\", "\\");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let reason = status["start_error"].as_str().expect("a reason");
+    for text in [reason, &log, &logs] {
+        for needle in ["target_folder", "/data/out", "outside", "Configuration", "station.toml"] {
+            assert!(text.contains(needle), "missing {needle:?} in: {text}");
+        }
+    }
+    assert!(log.contains("\"level\":\"ERROR\""), "{log}");
+    for h in [&health, &health_v2] {
+        assert_eq!(h["status"], "ok", "the light in Aether means reachable");
+        assert_eq!(h["service_running"], false);
+        // Health answers without a token, so it must not carry a path.
+        let short = h["ingest_error"].as_str().expect("health says so too");
+        assert!(!short.contains("/data/out"), "{short}");
+    }
+    assert_eq!(saved.unwrap(), 200);
+    assert!(after["start_error"].is_null(), "{after}");
+}
+
 /// The second door: anything that starts the listener without `run_service`.
 #[tokio::test]
 async fn the_server_itself_refuses_an_open_bind_without_a_token() {

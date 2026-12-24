@@ -110,6 +110,8 @@ export interface ServiceStatusPayload {
   state: 'running' | 'starting' | 'stopping' | 'stopped' | string
   generation: number
   restart_required: boolean
+  /** Why the ingest is not running although it was asked to. */
+  start_error?: string | null
 }
 
 /** One line of the log ring, keyed by the server's monotonic cursor. */

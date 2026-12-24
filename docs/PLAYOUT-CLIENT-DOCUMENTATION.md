@@ -862,8 +862,12 @@ processing loop is running. The two are separate, and
 `GET /api/service/status` is what distinguishes them:
 
 ```json
-{ "running": true, "state": "running", "generation": 1, "restart_required": false }
+{ "running": true, "state": "running", "generation": 1, "restart_required": false, "start_error": null }
 ```
+
+From 4.0.0, `start_error` says why the ingest is not running although it was asked to (for example a
+folder inside the program's own folder), with what to change, and `ingest_error` in `/api/health` is
+not `null` at the same time. Both are additive.
 
 This mattered because of a bug now fixed: a `config.toml` missing an optional
 section (`[server]` or `[encoding]`) failed validation, and the auto-start path

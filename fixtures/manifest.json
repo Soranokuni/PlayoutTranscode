@@ -27,7 +27,7 @@
     {
       "name": "audio_only.mp3",
       "class": "audio_only",
-      "description": "Stereo MP3 audio source (44.1 kHz, 2ch) without video stream",
+      "description": "Stereo MP3 audio source (44.1 kHz, 2ch) without video stream. The watcher does not pick up .mp3 files, so it leaves no asset behind",
       "expected_probe": {
         "has_video": false,
         "has_audio": true,
@@ -38,7 +38,7 @@
       },
       "expected_classification": {
         "profile": "None",
-        "expected_status": "error",
+        "expected_status": "ignored",
         "expected_mezzanine_ok": false
       }
     },
@@ -93,20 +93,24 @@
     {
       "name": "vfr_source.mp4",
       "class": "vfr_source",
-      "description": "Variable frame rate video source normalized to 25/1 CFR by V1 transcoder",
+      "description": "Variable frame rate video source, 24.16 fps on average. Rates other than 25 are spread over 50 fields, so it comes out as 1080i50",
       "expected_probe": {
         "has_video": true,
         "has_audio": true,
         "duration_ms": 5000,
         "width": 1920,
         "height": 1080,
+        "fps_num": 30,
+        "fps_den": 1,
+        "avg_fps_num": 3600,
+        "avg_fps_den": 149,
         "video_codec": "h264",
         "audio_codec": "aac",
         "sample_rate": 48000,
         "channels": 2
       },
       "expected_classification": {
-        "profile": "ProfileA",
+        "profile": "ProfileB",
         "expected_status": "ready",
         "expected_mezzanine_ok": true
       }

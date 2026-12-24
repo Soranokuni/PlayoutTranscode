@@ -314,6 +314,15 @@ fn the_built_in_defaults_validate() {
     }
 }
 
+#[test]
+fn the_top_bar_does_not_take_the_ffmpeg_version_from_the_end_of_the_line() {
+    // `ffmpeg version 9.0.2-... Copyright (c) 2000-2026 the FFmpeg developers`
+    // was shown as "developers".
+    let bar = web_ui_source("components/BroadcastTopBar.vue");
+    assert!(!bar.contains(".pop()"));
+    assert!(bar.contains(r"/version (\S+)/"));
+}
+
 fn web_ui_source(file: &str) -> String {
     std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
