@@ -175,7 +175,9 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
 
     // `port` here is the port the service is actually reachable on, which is
     // what the CORS allow-list and the Host guard compare against.
-    let app = server::build_router(port, "127.0.0.1", deps);
+    // The bind address is the configured one, so a test can ask for the rules
+    // of a network bind while the socket itself stays on loopback.
+    let app = server::build_router(port, &config.server.bind_address, deps);
 
     // Same make-service as production, so `ConnectInfo` is populated and the
     // audit middleware records a real peer address rather than "unknown".

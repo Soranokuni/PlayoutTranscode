@@ -63,6 +63,9 @@ function setAuthRequired(required: boolean) {
  */
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers ?? {})
+  // The server refuses a change from a browser without this. Another site's
+  // page cannot add it: it needs a CORS preflight that only our origins pass.
+  headers.set('X-Aether-Client', 'web-ui')
   if (token) headers.set('X-Api-Token', token)
   const res = await fetch(path, { ...init, headers })
   if (res.status === 401) setAuthRequired(true)

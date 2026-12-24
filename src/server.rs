@@ -236,15 +236,15 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/db/schema", get(get_db_schema_handler))
         .route("/db/backup", post(post_db_backup));
 
-    let (allowed_origins, api_token) = {
+    let (allowed_origins, api_token, hosts) = {
         let cfg = state.config.lock();
         (
             allowed_origin_list(port, &cfg.server.allowed_origins),
             Arc::new(cfg.server.api_token.clone()),
+            Arc::new(HostRules::new(port, bind_address, &cfg.server.allowed_hosts)),
         )
     };
     let cors = build_cors(&allowed_origins);
-    let loopback_only = crate::config::is_loopback_bind(bind_address);
 
     if api_token.is_empty() {
         tracing::info!("API token not set; loopback-only mode");
@@ -271,7 +271,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         ));
 
     // Layers run outermost-last, so a request is seen by: concurrency limit,
-    // tracing, Host guard, CORS, token, confirmation, then the route.
+    // tracing, Host guard, CORS, client header, token, confirmation, then the
+    // route.
     Router::new()
         .merge(events)
         .merge(timed)
@@ -280,9 +281,10 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .layer(axum::middleware::from_fn(move |req, next| {
             require_token(api_token.clone(), req, next)
         }))
+        .layer(axum::middleware::from_fn(require_client_header))
         .layer(cors)
         .layer(axum::middleware::from_fn(move |req, next| {
-            host_guard(loopback_only, port, req, next)
+            host_guard(hosts.clone(), req, next)
         }))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
@@ -892,17 +894,67 @@ fn build_cors(origins: &[String]) -> CorsLayer {
             header::CONTENT_TYPE,
             header::HeaderName::from_static("x-api-token"),
             header::HeaderName::from_static("x-confirm-destructive"),
+            header::HeaderName::from_static(CLIENT_HEADER),
         ])
 }
 
-/// True when `host` (a `Host` header value) names this machine on `port`.
-fn is_local_host_header(host: &str, port: u16) -> bool {
+/// Header our own browser client puts on every request.
+const CLIENT_HEADER: &str = "x-aether-client";
+
+/// Refuse a change that a browser sent on behalf of some other page (PLAN §4.3).
+///
+/// With no token set, any page the operator has open could POST to loopback: a
+/// form or a `no-cors` fetch needs no preflight. A custom header does need one,
+/// and CORS grants it only to our own origins, so its presence proves where the
+/// request came from.
+///
+/// Only requests that carry `Origin` or `Sec-Fetch-Site` are asked, because
+/// only browsers send those. Aether and scripts pass as before. Never decide
+/// this from `User-Agent`: PowerShell calls itself Mozilla.
+async fn require_client_header(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::Method;
+    let headers = req.headers();
+    let read_only = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    let from_browser =
+        headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site");
+    let named = headers
+        .get(CLIENT_HEADER)
+        .is_some_and(|v| !v.as_bytes().trim_ascii().is_empty());
+    if read_only || !from_browser || named {
+        return next.run(req).await;
+    }
+    tracing::warn!(
+        "rejected {} {} from a browser without the X-Aether-Client header",
+        req.method(),
+        req.uri().path()
+    );
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "client_header_required",
+            "message": "A web page may change things here only with the X-Aether-Client header. \
+                        If this is the PlayoutTranscode page itself, reload it.",
+        })),
+    )
+        .into_response()
+}
+
+/// The host name in a `Host` header value and its port, if it has one.
+///
+/// `None` when the value is not a well-formed host. IPv6 literals come back
+/// without their brackets.
+fn split_host_header(host: &str) -> Option<(&str, Option<u16>)> {
     let host = host.trim();
-    // Split off the port, taking IPv6 literals (`[::1]:4353`) into account.
-    let (name, port_part) = if let Some(rest) = host.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((inner, tail)) => (inner, tail.strip_prefix(':')),
-            None => return false,
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let (inner, tail) = rest.split_once(']')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        match tail.strip_prefix(':') {
+            Some(p) => (inner, Some(p)),
+            None if tail.is_empty() => (inner, None),
+            None => return None,
         }
     } else {
         match host.rsplit_once(':') {
@@ -910,44 +962,164 @@ fn is_local_host_header(host: &str, port: u16) -> bool {
             None => (host, None),
         }
     };
-    if let Some(p) = port_part {
-        if p.parse::<u16>() != Ok(port) {
-            return false;
-        }
-    }
-    if name.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    name.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    let port = match port {
+        Some(p) => Some(p.parse::<u16>().ok()?),
+        None => None,
+    };
+    Some((name, port))
 }
 
-/// Reject DNS-rebinding against a loopback-bound service.
+/// Case and a trailing dot do not make a different host name.
+fn normalize_host_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// A computer name as clients send it in `Host`.
 ///
-/// An attacker-controlled name that resolves to 127.0.0.1 would otherwise let a
-/// web page reach the API as a same-origin request, bypassing CORS entirely.
-async fn host_guard(
-    loopback_only: bool,
+/// Windows allows a Greek computer name, but on the wire it is the `xn--` form,
+/// and comparing the two would make the service refuse its own name.
+fn host_name_on_the_wire(name: &str) -> String {
+    let name = normalize_host_name(name);
+    if name.is_ascii() {
+        return name;
+    }
+    reqwest::Url::parse(&format!("http://{name}/"))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or(name)
+}
+
+/// Which `Host` headers the service answers to.
+struct HostRules {
     port: u16,
+    loopback_only: bool,
+    /// Normalised: `server.allowed_hosts`, plus this computer's own names when
+    /// the service is on the network.
+    names: Vec<String>,
+}
+
+impl HostRules {
+    fn new(port: u16, bind_address: &str, allowed_hosts: &[String]) -> Self {
+        let loopback_only = crate::config::is_loopback_bind(bind_address);
+        let mut names: Vec<String> = allowed_hosts
+            .iter()
+            .map(|h| normalize_host_name(h.trim()))
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !loopback_only {
+            names.extend(own_host_names());
+        }
+        Self {
+            port,
+            loopback_only,
+            names,
+        }
+    }
+
+    fn accepts(&self, host: &str) -> bool {
+        let Some((name, port)) = split_host_header(host) else {
+            return false;
+        };
+        let name = normalize_host_name(name);
+        // A listed name may sit behind a proxy or a forwarded port, so its port
+        // is not compared.
+        if self.names.contains(&name) {
+            return true;
+        }
+        let ip = name.parse::<std::net::IpAddr>().ok();
+        let loopback = name == "localhost" || ip.is_some_and(|ip| ip.is_loopback());
+        if self.loopback_only {
+            loopback && port.is_none_or(|p| p == self.port)
+        } else {
+            // An address cannot be rebound: only a name is looked up in a DNS
+            // somebody else controls.
+            loopback || ip.is_some()
+        }
+    }
+}
+
+/// The names other computers know this one by, normalised.
+///
+/// The NetBIOS name (cut at 15 characters), the DNS host name, that name under
+/// `.local` (mDNS, never answered by public DNS) and the domain-qualified one.
+pub fn own_host_names() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        let name = host_name_on_the_wire(name.trim());
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            ComputerNameDnsFullyQualified, ComputerNameDnsHostname, ComputerNameNetBIOS,
+            GetComputerNameExW,
+        };
+        for kind in [
+            ComputerNameNetBIOS,
+            ComputerNameDnsHostname,
+            ComputerNameDnsFullyQualified,
+        ] {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            // SAFETY: `len` announces the buffer's real size; on success it
+            // comes back as the length written, without the NUL.
+            if unsafe { GetComputerNameExW(kind, buf.as_mut_ptr(), &mut len) } != 0 {
+                let name = String::from_utf16_lossy(&buf[..len as usize]);
+                if kind == ComputerNameDnsHostname && !name.is_empty() {
+                    add(format!("{name}.local"));
+                }
+                add(name);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            add(format!("{}.local", name.trim()));
+            add(name);
+        }
+    }
+    out
+}
+
+/// Reject DNS rebinding.
+///
+/// An attacker-controlled name that resolves to this computer would otherwise
+/// let a web page reach the API as a same-origin request, bypassing CORS and
+/// the client header entirely. Loopback binds had this check; a service on the
+/// network, which is easier to reach that way, did not.
+async fn host_guard(
+    rules: Arc<HostRules>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if loopback_only {
-        let host = req
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !host.is_empty() && !is_local_host_header(host, port) {
-            tracing::warn!("rejected request with unexpected Host header: {}", host);
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                [(header::CONTENT_TYPE, "application/json")],
-                br#"{"error":"misdirected_request"}"#.to_vec(),
-            )
-                .into_response();
-        }
+    // No header at all is not a browser. One that cannot be read as text is
+    // refused like any other unknown name.
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .unwrap_or_default();
+    if !host.is_empty() && !rules.accepts(&host) {
+        tracing::warn!(
+            "rejected a request for host {:?}; add the name to server.allowed_hosts if it is yours",
+            host
+        );
+        let name = split_host_header(&host).map_or(host.as_str(), |(name, _)| name);
+        return (
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(serde_json::json!({
+                "error": "misdirected_request",
+                "message": format!(
+                    "This service does not answer to the name '{name}'. Use the computer's IP \
+                     address, or add the name to allowed_hosts under [server] in config.toml and \
+                     restart the service."
+                ),
+            })),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -1548,6 +1720,7 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "web_port": config.server.web_port,
             "bind_address": config.server.bind_address,
             "allowed_origins": config.server.allowed_origins,
+            "allowed_hosts": config.server.allowed_hosts,
             // Never echo the token itself.
             "api_token_set": !config.server.api_token.is_empty(),
         },
@@ -4223,18 +4396,26 @@ mod tests {
     }
 
     #[test]
-    fn host_header_guard_accepts_only_loopback_names() {
-        assert!(is_local_host_header("127.0.0.1:4353", 4353));
-        assert!(is_local_host_header("localhost:4353", 4353));
-        assert!(is_local_host_header("LOCALHOST", 4353));
-        assert!(is_local_host_header("[::1]:4353", 4353));
-        assert!(is_local_host_header("127.0.0.1", 4353));
+    fn a_greek_computer_name_is_compared_as_clients_send_it() {
+        assert_eq!(host_name_on_the_wire("MEDIA-PC."), "media-pc");
+        let wire = host_name_on_the_wire("Εκπομπή");
+        assert!(wire.starts_with("xn--") && wire.is_ascii(), "{wire}");
+    }
 
-        assert!(!is_local_host_header("evil.example", 4353));
-        assert!(!is_local_host_header("evil.localtest.me:4353", 4353));
-        assert!(!is_local_host_header("127.0.0.1:9999", 4353));
-        assert!(!is_local_host_header("192.168.1.10:4353", 4353));
-        assert!(!is_local_host_header("[::1:4353", 4353));
+    #[test]
+    fn host_header_guard_accepts_only_loopback_names() {
+        let rules = HostRules::new(4353, "127.0.0.1", &[]);
+        assert!(rules.accepts("127.0.0.1:4353"));
+        assert!(rules.accepts("localhost:4353"));
+        assert!(rules.accepts("LOCALHOST"));
+        assert!(rules.accepts("[::1]:4353"));
+        assert!(rules.accepts("127.0.0.1"));
+
+        assert!(!rules.accepts("evil.example"));
+        assert!(!rules.accepts("evil.localtest.me:4353"));
+        assert!(!rules.accepts("127.0.0.1:9999"));
+        assert!(!rules.accepts("192.168.1.10:4353"));
+        assert!(!rules.accepts("[::1:4353"));
     }
 
     #[test]

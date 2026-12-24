@@ -10,6 +10,11 @@ written from this list.
   longer starts. The log and the Windows Event Log (Application) say why. Either run
   `PlayoutTranscode gen-token` and enter the token in Aether and in the web UI, or set
   `bind_address = "127.0.0.1"` when everything is on one PC.
+- When the service is on the network, it answers to its IP address and to the PC's own name. If
+  Aether or a browser reaches it by another name and gets error 421, add that name to
+  `allowed_hosts` under `[server]` in `config.toml` and restart the service.
+- A web page from another site can no longer change anything in the service. Reload web UI tabs that
+  were open during the upgrade.
 - Scripts that put the API token in the URL (`?token=`) stop working, except for the event stream:
   send it in the `X-Api-Token` header. The token is never written to the log.
 
