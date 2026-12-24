@@ -320,6 +320,8 @@ retain_days = 14
 
 [toolchain_policy]
 # ffmpeg_path and ffprobe_path can be changed only here, never through the API.
+# Stop the service, edit, start it: it reads this file at startup, and a save
+# from the web UI writes the whole file back as the running service knows it.
 # Absolute paths to the toolchain. Leave unset to search <data_dir>/bin, then
 # <exe_dir>/bin, then <exe_dir>/Requirements/ffmpeg/bin. PATH is deliberately
 # NOT searched: a writable directory earlier in PATH would let a local user
@@ -406,7 +408,9 @@ The audit log is the record of every API call that changes something, with the
 method, path, caller address, resulting status and the values that were set.
 Destructive ones (purge, trash, empty recycle bin, retry-all, config write,
 service stop) are `WARN` and say `destructive operation`; the rest are `INFO` and
-say `change`. It does not depend on `logging.level`, and it never holds the token:
+say `change`. A `status` of `499` means the caller hung up before the answer, so
+the change may or may not have been made. It does not depend on `logging.level`,
+and it never holds the token:
 
 ```json
 {"timestamp":"2026-09-16T18:21:41.252824Z","level":"WARN","fields":{"message":"destructive operation","op":"DELETE","path":"/api/recycle-bin/purge","remote_addr":"127.0.0.1:58051","status":200,"client":"web-ui","detail":""},"target":"audit"}

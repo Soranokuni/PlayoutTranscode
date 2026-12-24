@@ -767,6 +767,73 @@ fn audit_pair(key: &str, value: &serde_json::Value) -> String {
     }
 }
 
+/// Same rule as axum's `Json`, so that no body it accepts goes unnoticed.
+fn is_json_body(headers: &header::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .and_then(|v| v.strip_prefix("application/").map(str::to_string))
+        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+}
+
+/// One audit line, written when it goes out of scope.
+///
+/// On drop, because hyper drops the whole request when the client hangs up. A
+/// trim may be in the registry by then, with only its sidecar still to write,
+/// and the change must not go unrecorded for want of somebody to answer.
+struct AuditRecord {
+    method: axum::http::Method,
+    path: String,
+    remote: String,
+    client: String,
+    detail: Vec<String>,
+    destructive: bool,
+    /// `None` until there is a response.
+    status: Option<u16>,
+}
+
+impl Drop for AuditRecord {
+    fn drop(&mut self) {
+        // 499 is what nginx logs for the same thing. The number stays a number.
+        let status = self.status.unwrap_or_else(|| {
+            self.detail
+                .push("client_left_before_the_answer: may be done, in part or not at all".into());
+            499
+        });
+        let detail = self.detail.join(" ");
+        // `op`, `path`, `remote_addr` and `status` are documented; the rest is
+        // new.
+        macro_rules! record {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    target: "audit",
+                    op = %self.method,
+                    path = %self.path,
+                    remote_addr = %self.remote,
+                    status,
+                    client = %self.client,
+                    detail = %detail,
+                    $message
+                )
+            };
+        }
+        if self.destructive {
+            record!(warn, "destructive operation");
+        } else {
+            record!(info, "change");
+        }
+    }
+}
+
+/// Longest wait for the body of a change. The body is read before the request
+/// gets to `TimeoutLayer`, which would otherwise have been the limit.
+const BODY_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    REQUEST_TIMEOUT
+};
+
 /// Write one line on the `audit` target for every change that reached a route.
 ///
 /// Only destructive operations were recorded, so "who moved this trim" had no
@@ -805,59 +872,45 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
 
     // JSON bodies only: they are small and capped, and a future upload must not
     // be held in memory for the sake of a log line.
-    let is_json = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
-    let req = if is_json {
+    let req = if is_json_body(req.headers()) {
         let (parts, body) = req.into_parts();
-        let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        let read = axum::body::to_bytes(body, MAX_BODY_BYTES);
+        let bytes = match tokio::time::timeout(BODY_TIMEOUT, read).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
         };
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
-            detail.extend(
+        match serde_json::from_slice(&bytes) {
+            Ok(serde_json::Value::Object(map)) => detail.extend(
                 AUDIT_FIELDS
                     .iter()
                     .filter_map(|k| Some((k, map.get(*k)?)))
                     .filter(|(_, v)| !v.is_object() && !v.is_array() && !v.is_null())
                     .map(|(k, v)| audit_pair(k, v)),
-            );
+            ),
+            Ok(serde_json::Value::Null) => {}
+            _ if bytes.is_empty() => {}
+            _ => detail.push("body_not_shown".into()),
         }
         axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))
     } else {
         req
     };
 
+    let mut record = AuditRecord {
+        method,
+        path,
+        remote,
+        client,
+        detail,
+        destructive,
+        status: None,
+    };
     let response = next.run(req).await;
-
     if let Some(AuditDetail(d)) = response.extensions().get() {
-        detail.push(d.clone());
+        record.detail.push(d.clone());
     }
-    let detail = detail.join(" ");
-    let status = response.status().as_u16();
-    // `op`, `path`, `remote_addr` and `status` are documented; the rest is new.
-    macro_rules! record {
-        ($level:ident, $message:literal) => {
-            tracing::$level!(
-                target: "audit",
-                op = %method,
-                path = %path,
-                remote_addr = %remote,
-                status,
-                client = %client,
-                detail = %detail,
-                $message
-            )
-        };
-    }
-    if destructive {
-        record!(warn, "destructive operation");
-    } else {
-        record!(info, "change");
-    }
-
+    record.status = Some(response.status().as_u16());
     response
 }
 
@@ -4322,6 +4375,112 @@ async fn get_db_schema_handler(State(state): State<ServerState>) -> impl IntoRes
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// Audit lines written while `run` runs, as `(status, detail)`.
+    async fn audited<F: std::future::Future>(run: F) -> (F::Output, Vec<(u64, String)>) {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = {
+            let _scope = tracing::subscriber::set_default(subscriber);
+            run.await
+        };
+        let text = String::from_utf8(sink.0.lock().clone()).unwrap();
+        let lines = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|l| l["target"] == "audit")
+            .map(|l| {
+                let f = &l["fields"];
+                (f["status"].as_u64().unwrap(), f["detail"].as_str().unwrap().to_string())
+            })
+            .collect();
+        (out, lines)
+    }
+
+    fn audited_router(work: std::time::Duration) -> Router {
+        Router::new()
+            .route(
+                "/api/x",
+                axum::routing::put(move || async move {
+                    tokio::time::sleep(work).await;
+                    StatusCode::OK
+                }),
+            )
+            .layer(axum::middleware::from_fn(audit_changes))
+    }
+
+    fn change(content_type: &str, body: axum::body::Body) -> axum::extract::Request {
+        axum::http::Request::put("/api/x")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(body)
+            .unwrap()
+    }
+
+    /// hyper drops the request when the client hangs up. The change may have
+    /// been made by then, so the line may not depend on an answer.
+    #[tokio::test]
+    async fn a_change_whose_client_went_away_is_still_audited() {
+        use tower::ServiceExt;
+        let app = audited_router(std::time::Duration::from_secs(60));
+        let req = change("application/json", r#"{"trim_in_ms": 40}"#.into());
+        let (_, lines) = audited(async {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), app.oneshot(req)).await;
+        })
+        .await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, 499);
+        assert!(lines[0].1.starts_with("trim_in_ms=40 "), "{lines:?}");
+    }
+
+    /// The body is read outside `TimeoutLayer`, so it needs its own limit.
+    #[tokio::test]
+    async fn a_body_that_never_arrives_does_not_hold_the_request_open() {
+        use tower::ServiceExt;
+        let app = audited_router(std::time::Duration::ZERO);
+        let stalled = axum::body::Body::from_stream(tokio_stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >());
+        let (response, lines) = audited(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.oneshot(change("application/json", stalled)),
+        ))
+        .await;
+        let response = response.expect("answered in time").unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(lines.is_empty(), "it never reached a route: {lines:?}");
+    }
+
+    #[tokio::test]
+    async fn every_body_the_handlers_accept_leaves_a_trace_in_the_audit_line() {
+        use tower::ServiceExt;
+        for (content_type, body, detail) in [
+            ("application/json; charset=utf-8", r#"{"rating": "K"}"#, r#"rating="K""#),
+            ("application/vnd.x+json", r#"{"rating": "K"}"#, r#"rating="K""#),
+            ("Application/JSON", r#"{"rating": "K"}"#, r#"rating="K""#),
+            // serde takes a struct as an array too.
+            ("application/json", "[40,80]", "body_not_shown"),
+            ("application/json", "", ""),
+        ] {
+            let app = audited_router(std::time::Duration::ZERO);
+            let (_, lines) = audited(app.oneshot(change(content_type, body.into()))).await;
+            assert_eq!(lines, [(200, detail.to_string())], "{content_type} {body}");
+        }
+    }
 
     fn root() -> &'static Path {
         Path::new(if cfg!(windows) {
