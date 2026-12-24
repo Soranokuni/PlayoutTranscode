@@ -445,6 +445,76 @@ async fn a_folder_that_stops_the_ingest_is_named_in_the_log_and_the_api() {
     assert!(after["start_error"].is_null(), "{after}");
 }
 
+/// After a power cut the PC is up before the NAS. The service has to come up
+/// anyway, say what it is waiting for, and carry on by itself.
+#[tokio::test]
+async fn an_ingest_whose_folders_come_late_starts_by_itself() {
+    let dir = temp_dir("late-folders");
+    let port = free_port();
+    let config = write_config(&dir, port, "127.0.0.1", TOKEN);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("initialized = false", "initialized = true")).unwrap();
+    std::fs::remove_dir(dir.join("watch")).unwrap();
+    // A file in its place: the target folder can be neither made nor read.
+    std::fs::write(dir.join("target"), b"").unwrap();
+    let mut child = service(&dir, &config)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn service");
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let status = || async {
+        let r = client
+            .get(format!("http://127.0.0.1:{port}/api/service/status"))
+            .header("X-Api-Token", TOKEN)
+            .send()
+            .await;
+        match r {
+            Ok(r) => r.json::<serde_json::Value>().await.unwrap_or_default(),
+            Err(_) => serde_json::Value::Null,
+        }
+    };
+    let mut seen = Vec::new();
+    let mut last = serde_json::Value::Null;
+    for (folder, make) in [("watch", 0), ("target", 1), ("", 2)] {
+        for _ in 0..400 {
+            last = status().await;
+            let error = last["start_error"].as_str().unwrap_or_default();
+            let there = match make {
+                0 => error.contains("Watch folder"),
+                1 => error.contains("Target folder"),
+                // Without FFmpeg on this machine that is the next thing it
+                // names, and by then it is past the folders.
+                _ => last["running"] == true || error.contains("FFmpeg"),
+            };
+            if there {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        seen.push(last.clone());
+        match make {
+            0 => std::fs::create_dir_all(dir.join(folder)).unwrap(),
+            1 => std::fs::remove_file(dir.join(folder)).unwrap(),
+            _ => {}
+        }
+    }
+    let claimed = dir.join("target").join(".playouttranscode-registry.json").exists();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (s, name) in seen.iter().zip(["Watch folder", "Target folder"]) {
+        assert_eq!(s["waiting_for_folder"], true, "{s}");
+        let error = s["start_error"].as_str().unwrap();
+        for needle in [name, "by itself", "station.toml"] {
+            assert!(error.contains(needle), "missing {needle:?} in {error}");
+        }
+    }
+    assert_eq!(last["waiting_for_folder"], false, "{last}");
+    assert!(claimed, "the folder is claimed before anything is published into it");
+}
+
 /// The second door: anything that starts the listener without `run_service`.
 #[tokio::test]
 async fn the_server_itself_refuses_an_open_bind_without_a_token() {

@@ -41,11 +41,15 @@ pub enum ClaimError {
         ours: String,
         theirs: Box<RegistryMarker>,
     },
-    /// The marker is there but unreadable, or the folder cannot be written.
+    /// The marker is there but is not one we understand.
     ///
     /// Refusing here too is deliberate. An unreadable marker means *something*
     /// claimed this folder and we cannot tell whether it was us.
     Io { path: PathBuf, message: String },
+    /// The folder itself does not answer or cannot be written: a NAS that is
+    /// still starting, a disk that is not mounted. Nothing is known about whose
+    /// it is, so nothing may be published, but asking again can help.
+    Unreachable { path: PathBuf, message: String },
 }
 
 impl std::fmt::Display for ClaimError {
@@ -71,7 +75,7 @@ impl std::fmt::Display for ClaimError {
                 ours,
                 crate::paths::data_dir().display(),
             ),
-            ClaimError::Io { path, message } => write!(
+            ClaimError::Io { path, message } | ClaimError::Unreachable { path, message } => write!(
                 f,
                 "Cannot establish ownership of the media folder '{}': {}",
                 path.display(),
@@ -91,7 +95,7 @@ pub fn claim(target_root: &Path, registry_id: &str) -> Result<RegistryMarker, Cl
     let marker_path = target_root.join(MARKER_FILE_NAME);
 
     if let Err(e) = std::fs::create_dir_all(target_root) {
-        return Err(ClaimError::Io {
+        return Err(ClaimError::Unreachable {
             path: target_root.to_path_buf(),
             message: e.to_string(),
         });
@@ -129,7 +133,7 @@ pub fn claim(target_root: &Path, registry_id: &str) -> Result<RegistryMarker, Cl
             );
             Ok(marker)
         }
-        Err(e) => Err(ClaimError::Io {
+        Err(e) => Err(ClaimError::Unreachable {
             path: marker_path,
             message: e.to_string(),
         }),
@@ -150,18 +154,18 @@ pub fn is_claimed_by(target_root: &Path, registry_id: &str) -> bool {
 }
 
 fn write_marker(marker_path: &Path, marker: &RegistryMarker) -> Result<(), ClaimError> {
-    let json = serde_json::to_string_pretty(marker).map_err(|e| ClaimError::Io {
+    let json = serde_json::to_string_pretty(marker).map_err(|e| ClaimError::Unreachable {
         path: marker_path.to_path_buf(),
         message: e.to_string(),
     })?;
     let tmp = marker_path.with_extension("tmp");
-    std::fs::write(&tmp, &json).map_err(|e| ClaimError::Io {
+    std::fs::write(&tmp, &json).map_err(|e| ClaimError::Unreachable {
         path: tmp.clone(),
         message: e.to_string(),
     })?;
     std::fs::rename(&tmp, marker_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        ClaimError::Io {
+        ClaimError::Unreachable {
             path: marker_path.to_path_buf(),
             message: e.to_string(),
         }

@@ -60,7 +60,7 @@ async fn fixture(tag: &str) -> (TempTree, ServerDeps) {
 
     let deps = ServerDeps {
         jobs: JobQueue::new(event_tx, Some(pool.clone())),
-        config,
+        config: Arc::new(parking_lot::Mutex::new(config)),
         toolchain_status: ToolchainStatus {
             ffmpeg_found: true,
             ffprobe_found: true,

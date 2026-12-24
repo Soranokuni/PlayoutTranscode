@@ -1,0 +1,481 @@
+//! Starting the ingest, and waiting for the folders it needs.
+//!
+//! After a power cut the playout PC is up before the NAS. The watch folder is
+//! then "missing" for a minute or two, and a start that gives up at that moment
+//! leaves the station without ingest until somebody notices. So a folder that
+//! does not answer is not a refusal: the service says what it is waiting for,
+//! keeps looking, and starts by itself.
+//!
+//! The start with the service, `POST /service/start` and the wait all go
+//! through [`IngestStarter::try_start`], so none of them can check less than
+//! the others.
+//!
+//! Everything here blocks (SMB, process spawns): call it from a thread or from
+//! `spawn_blocking`.
+
+use crate::config::AppConfig;
+use crate::jobs::{JobPhase, JobQueue};
+use crate::media_root::{self, ClaimError};
+use crate::service_handle::{self, ServiceHandle, StartBlock, StartHooks};
+use crate::{bootstrap, db, identity, processor};
+use parking_lot::Mutex;
+use sqlx::SqlitePool;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How soon the folders are looked at again, growing up to [`WAIT_MAX`].
+const WAIT_FIRST: Duration = Duration::from_secs(5);
+const WAIT_MAX: Duration = Duration::from_secs(30);
+
+/// How long the service start waits for the folders before it carries on
+/// without them. An SMB server that is off holds a single call for 20 s and
+/// more, and the API must not be missing for that long.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Why a start did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub block: StartBlock,
+    pub reason: String,
+}
+
+impl Refusal {
+    fn new(block: StartBlock, reason: impl Into<String>) -> Self {
+        Self {
+            block,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Startup work that was left for later because its folder did not answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deferred {
+    /// Row migrations and backfills, which wait for the target folder's claim.
+    pub target: bool,
+    /// Failing the recovered jobs whose source is gone. With the watch folder
+    /// away, every source looks gone.
+    pub watch: bool,
+}
+
+/// What the folders looked like when the service started.
+pub struct StartupFolders {
+    pub watch_ready: bool,
+    /// `None`: the target folder did not answer in time.
+    pub target: Option<Result<media_root::RegistryMarker, ClaimError>>,
+}
+
+/// Look at both folders, each on its own thread so that one that hangs hides
+/// nothing about the other.
+///
+/// Plain threads and not `spawn_blocking`: a Tokio runtime waits for its
+/// blocking tasks when it goes away, and a stop would then wait for the network.
+pub async fn look_at_folders(config: &AppConfig, registry_id: &str) -> StartupFolders {
+    let (watch_tx, watch_rx) = tokio::sync::oneshot::channel();
+    let (target_tx, target_rx) = tokio::sync::oneshot::channel();
+    let watch = PathBuf::from(config.paths.watch_folder.trim());
+    let target = PathBuf::from(config.paths.target_folder.trim());
+    let id = registry_id.to_string();
+    std::thread::spawn(move || {
+        let _ = watch_tx.send(watch.is_dir());
+    });
+    // An empty path is the working directory, which nobody asked us to claim.
+    if !target.as_os_str().is_empty() {
+        std::thread::spawn(move || {
+            let _ = target_tx.send(media_root::claim(&target, &id));
+        });
+    }
+    let deadline = tokio::time::Instant::now() + PROBE_LIMIT;
+    StartupFolders {
+        watch_ready: matches!(
+            tokio::time::timeout_at(deadline, watch_rx).await,
+            Ok(Ok(true))
+        ),
+        target: tokio::time::timeout_at(deadline, target_rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+    }
+}
+
+#[derive(Clone)]
+pub struct IngestStarter {
+    pub handle: ServiceHandle,
+    /// The configuration the API edits, so a folder corrected while the service
+    /// waits is the one it looks at next.
+    pub config: Arc<Mutex<AppConfig>>,
+    pub config_path: PathBuf,
+    pub jobs: JobQueue,
+    pub pool: Arc<SqlitePool>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl IngestStarter {
+    /// Start with the service. Returns at once; the outcome is in the service
+    /// handle.
+    pub fn start_with_service(&self) {
+        self.keep_trying(Duration::ZERO);
+    }
+
+    /// Start because the operator asked. A folder that does not answer is
+    /// reported as the reason, and the service keeps looking for it.
+    pub fn start_now(&self) -> Result<(), Refusal> {
+        let outcome = self.try_start(None);
+        if let Err(refusal) = &outcome {
+            self.handle
+                .record_start_failure(refusal.block, &refusal.reason);
+            if refusal.block == StartBlock::Folder {
+                self.keep_trying(WAIT_FIRST);
+            }
+        }
+        outcome
+    }
+
+    /// Try until it starts, until something other than a folder refuses it, or
+    /// until a stop ends the wait. One such thread at a time.
+    fn keep_trying(&self, first_delay: Duration) {
+        let Some(token) = self.handle.begin_wait() else {
+            return;
+        };
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let mut delay = first_delay;
+            let mut said: Option<String> = None;
+            while this.handle.wait_continues_after(token, delay) {
+                match this.try_start(Some(token)) {
+                    Ok(()) => {
+                        if said.is_some() || !first_delay.is_zero() {
+                            tracing::info!("The folders answer again; the ingest started by itself");
+                        }
+                        return;
+                    }
+                    Err(refusal) => {
+                        let waiting = refusal.block == StartBlock::Folder;
+                        // Once per reason, not once per try.
+                        if this.handle.is_waiting(token) && said.as_ref() != Some(&refusal.reason) {
+                            this.handle
+                                .record_start_failure(refusal.block, &refusal.reason);
+                            said = Some(refusal.reason);
+                        }
+                        if !waiting {
+                            this.handle.end_wait(token);
+                            return;
+                        }
+                    }
+                }
+                delay = if delay.is_zero() {
+                    WAIT_FIRST
+                } else {
+                    (delay * 2).min(WAIT_MAX)
+                };
+            }
+        });
+    }
+
+    /// Check everything a start needs, in order, and start.
+    fn try_start(&self, wait: Option<u64>) -> Result<(), Refusal> {
+        let config = self.config.lock().clone();
+        config
+            .check_settings()
+            .map_err(|e| Refusal::new(StartBlock::Settings, self.how_to_change(&e)))?;
+        config
+            .check_watch_folder()
+            .map_err(|e| Refusal::new(StartBlock::Folder, self.how_it_goes_on(&e)))?;
+
+        let registry_id = self
+            .runtime
+            .block_on(db::registry_id(&self.pool))
+            .map_err(|e| {
+                Refusal::new(
+                    StartBlock::Other,
+                    format!("Could not read this registry's identity: {e}"),
+                )
+            })?;
+        match media_root::claim(Path::new(config.paths.target_folder.trim()), &registry_id) {
+            Ok(_) => {}
+            Err(e @ ClaimError::Unreachable { .. }) => {
+                return Err(Refusal::new(
+                    StartBlock::Folder,
+                    self.how_it_goes_on(&format!(
+                        "Target folder cannot be used: {}",
+                        e.to_string().trim_end_matches('.')
+                    )),
+                ))
+            }
+            Err(e) => return Err(Refusal::new(StartBlock::Other, e.to_string())),
+        }
+
+        let tools = bootstrap::ensure_toolchain()
+            .map_err(|e| Refusal::new(StartBlock::Toolchain, e))?;
+        service_handle::start_processing_loop(
+            &self.handle,
+            &config,
+            &self.jobs,
+            &tools,
+            self.pool.clone(),
+            &registry_id,
+            StartHooks {
+                wait,
+                prepare: &|| self.do_deferred(&config),
+            },
+        )
+        .map_err(|e| Refusal::new(StartBlock::Other, e))
+    }
+
+    /// The part of the service start that had to wait for a folder. Runs once
+    /// the folder is ours and before the first file is looked at.
+    fn do_deferred(&self, config: &AppConfig) -> Result<(), String> {
+        let deferred = self.handle.deferred();
+        if deferred.target {
+            self.runtime
+                .block_on(db::run_data_migrations(
+                    &self.pool,
+                    &crate::paths::database_path(),
+                ))
+                .map_err(|e| format!("Registry data migration failed: {e}"))?;
+            spawn_target_backfills(
+                &self.pool,
+                &self.runtime,
+                Path::new(config.paths.target_folder.trim()),
+            );
+        }
+        if deferred.watch {
+            let gone: Vec<String> = self
+                .jobs
+                .pending()
+                .into_iter()
+                .filter(|j| !Path::new(&j.input_path).exists())
+                .map(|j| j.id)
+                .collect();
+            for id in &gone {
+                let _ = self
+                    .jobs
+                    .transition(id, JobPhase::Failed, Some("Failed".into()), |j| {
+                        j.error = Some("Source file no longer exists".into());
+                        j.error_category = Some("source_missing_on_recovery".into());
+                    });
+            }
+            if !gone.is_empty() {
+                tracing::warn!(
+                    "{} pending job(s) failed, source file no longer exists",
+                    gone.len()
+                );
+            }
+        }
+        self.handle.set_deferred(Deferred::default());
+        Ok(())
+    }
+
+    fn how_to_change(&self, reason: &str) -> String {
+        format!(
+            "{reason}. Change it in the web UI, Configuration, and press Start, \
+             or in {} and restart the service.",
+            self.config_path.display()
+        )
+    }
+
+    fn how_it_goes_on(&self, reason: &str) -> String {
+        format!(
+            "{reason}. The service keeps looking and starts the ingest by itself as soon as the \
+             folder answers. If the folder has changed, correct it in the web UI, Configuration, \
+             or in {} and restart the service.",
+            self.config_path.display()
+        )
+    }
+}
+
+/// Catch-up work on what is already published, off the runtime. Only once the
+/// target folder is known to be ours and reachable.
+///
+/// Detached OS threads rather than `spawn_blocking`, because dropping the Tokio
+/// runtime waits for blocking tasks to finish. All of it is idempotent and
+/// writes atomically, so being cut short by a shutdown only means the next
+/// start redoes it.
+pub fn spawn_target_backfills(
+    pool: &Arc<SqlitePool>,
+    runtime: &tokio::runtime::Handle,
+    target_root: &Path,
+) {
+    // One-time move of sidecars written beside their media by earlier versions
+    // into the canonical `<target>/sidecars/` directory (T3-5). Idempotent, so
+    // it costs one directory listing per start after the first -- but that
+    // listing is a `WalkDir` over `<target>/videos`, which on an SMB target is
+    // not free, and it is blocking work that has no business on the runtime.
+    let sidecar_root = target_root.join("videos");
+    std::thread::spawn(move || {
+        let report = identity::migrate_legacy_sidecars(&sidecar_root);
+        if report.moved > 0 || report.failed > 0 {
+            tracing::info!(
+                "Sidecar migration: {} moved, {} already current, {} failed",
+                report.moved,
+                report.already_current,
+                report.failed
+            );
+        }
+    });
+
+    // T-1c. Correct the keyframes on every asset ingested before the parser
+    // was fixed. Every one of them is wrong: the keyframe at pts 0 was dropped,
+    // so `keyframe_safe_start_ms` is one GOP too late, and PlayOut used it as a
+    // floor on the IN point and cut the head off every clip.
+    //
+    // Each file is an ffprobe, and on the packet scan that is ~0.1 s apiece, so
+    // 35 assets is a few seconds -- but it is blocking work with no business on
+    // the runtime, and a large library must not hold up the listener.
+    {
+        let pool = pool.clone();
+        let runtime = runtime.clone();
+        std::thread::spawn(move || match bootstrap::ensure_toolchain() {
+            Ok(tools) => {
+                processor::backfill_keyframe_offsets(&pool, &runtime, &tools.ffprobe);
+            }
+            Err(e) => tracing::warn!(
+                "Keyframe backfill deferred to the next start: no ffprobe yet ({})",
+                e
+            ),
+        });
+    }
+
+    // C-13. Rows published before the asset payload carried the QC report and
+    // loudness get them from their sidecars.
+    {
+        let pool = pool.clone();
+        let runtime = runtime.clone();
+        std::thread::spawn(move || {
+            processor::backfill_qc_from_sidecars(&pool, &runtime);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::{JobRecord, JobState};
+    use crate::service_handle::{stop_processing, ServiceState};
+
+    struct Fixture {
+        starter: IngestStarter,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            stop_processing(&self.starter.handle);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    async fn fixture() -> Fixture {
+        let root = std::env::temp_dir().join(format!("pt_start_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+        let mut config = AppConfig::default();
+        config.paths.watch_folder = root.join("watch").to_string_lossy().to_string();
+        config.paths.target_folder = root.join("target").to_string_lossy().to_string();
+        let starter = IngestStarter {
+            handle: ServiceHandle::new(),
+            config: Arc::new(Mutex::new(config)),
+            config_path: root.join("config.toml"),
+            jobs: JobQueue::new_in_memory(tx),
+            pool: Arc::new(db::init_pool(&root.join("t.db")).await.unwrap()),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        Fixture { starter, root }
+    }
+
+    async fn start_now(f: &Fixture) -> Result<(), Refusal> {
+        let starter = f.starter.clone();
+        tokio::task::spawn_blocking(move || starter.start_now())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_folder_is_waited_for_and_a_stop_ends_the_wait() {
+        let f = fixture().await;
+        let handle = &f.starter.handle;
+
+        let refusal = start_now(&f).await.unwrap_err();
+        assert_eq!(refusal.block, StartBlock::Folder);
+        assert!(refusal.reason.contains("by itself"), "{}", refusal.reason);
+        assert!(handle.is_waiting_for_folder());
+        assert!(handle.begin_wait().is_none(), "one wait at a time");
+        assert!(!f.root.join("target").exists(), "nothing is claimed meanwhile");
+
+        stop_processing(handle);
+        assert!(!handle.is_waiting_for_folder());
+        assert_eq!(handle.start_error(), None, "no promise is left behind");
+        // The start the wait was about to make loses to the stop.
+        std::fs::create_dir_all(f.root.join("watch")).unwrap();
+        let starter = f.starter.clone();
+        let late = tokio::task::spawn_blocking(move || starter.try_start(Some(1)))
+            .await
+            .unwrap();
+        assert!(late.is_err());
+        assert_eq!(handle.state(), ServiceState::Stopped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_that_does_not_answer_is_waited_for_and_a_foreign_one_is_not() {
+        let f = fixture().await;
+        std::fs::create_dir_all(f.root.join("watch")).unwrap();
+        // A file where the folder should be: it cannot be created or read.
+        std::fs::write(f.root.join("target"), b"x").unwrap();
+        assert_eq!(start_now(&f).await.unwrap_err().block, StartBlock::Folder);
+        assert!(f.starter.handle.is_waiting_for_folder());
+        stop_processing(&f.starter.handle);
+
+        std::fs::remove_file(f.root.join("target")).unwrap();
+        media_root::claim(&f.root.join("target"), "someone-else").unwrap();
+        let refusal = start_now(&f).await.unwrap_err();
+        assert_eq!(refusal.block, StartBlock::Other);
+        assert!(refusal.reason.contains("already owned"), "{}", refusal.reason);
+        assert!(!f.starter.handle.is_waiting_for_folder());
+        assert!(f.starter.handle.begin_wait().is_some(), "no wait is going on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_settings_are_refused_and_not_waited_for() {
+        let f = fixture().await;
+        f.starter.config.lock().encoding.preset = "warp".into();
+        let refusal = start_now(&f).await.unwrap_err();
+        assert_eq!(refusal.block, StartBlock::Settings);
+        assert!(!f.starter.handle.is_waiting_for_folder());
+    }
+
+    /// With the watch folder away every source looks deleted, so the recovered
+    /// jobs are judged only when it is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovered_jobs_are_judged_when_the_folder_is_back() {
+        let f = fixture().await;
+        std::fs::create_dir_all(f.root.join("watch")).unwrap();
+        let here = f.root.join("watch").join("here.mov");
+        std::fs::write(&here, b"x").unwrap();
+        let gone = f.root.join("watch").join("gone.mov");
+        for p in [&here, &gone] {
+            f.starter
+                .jobs
+                .push(JobRecord::new(&p.to_string_lossy(), "pending"));
+        }
+        f.starter.handle.set_deferred(Deferred {
+            target: false,
+            watch: true,
+        });
+        let starter = f.starter.clone();
+        let config = f.starter.config.lock().clone();
+        tokio::task::spawn_blocking(move || starter.do_deferred(&config))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let state = |p: &Path| {
+            let path = p.to_string_lossy();
+            let all = f.starter.jobs.all();
+            all.iter().find(|j| j.input_path == path).unwrap().clone()
+        };
+        assert_eq!(state(&here).state, JobState::Pending);
+        assert_eq!(state(&gone).state, JobState::Failed);
+        assert_eq!(f.starter.handle.deferred(), Deferred::default(), "once is enough");
+    }
+}

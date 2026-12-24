@@ -862,12 +862,19 @@ processing loop is running. The two are separate, and
 `GET /api/service/status` is what distinguishes them:
 
 ```json
-{ "running": true, "state": "running", "generation": 1, "restart_required": false, "start_error": null }
+{ "running": true, "state": "running", "generation": 1, "restart_required": false, "start_error": null, "waiting_for_folder": false }
 ```
 
 From 4.0.0, `start_error` says why the ingest is not running although it was asked to (for example a
 folder inside the program's own folder), with what to change, and `ingest_error` in `/api/health` is
 not `null` at the same time. Both are additive.
+
+`waiting_for_folder` (additive) is true while the only thing missing is the watch or the target
+folder, as after a power cut when the NAS comes up later than the PC. `state` is `stopped` and
+`start_error` names the folder; the service looks again every 5 to 30 seconds and starts by itself.
+`POST /api/service/start` in that situation answers `409` with the same reason and keeps looking;
+`POST /api/service/stop` ends the wait. A target folder that does not answer no longer keeps the
+whole service from starting.
 
 This mattered because of a bug now fixed: a `config.toml` missing an optional
 section (`[server]` or `[encoding]`) failed validation, and the auto-start path

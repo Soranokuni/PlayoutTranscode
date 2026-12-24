@@ -340,7 +340,8 @@ verify_on_startup = true
 # (60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba). It
 # retries a failed transfer, and only replaces bin/ once the new ffmpeg has
 # run and offered libx264. Empty = use that built-in digest; set a value to pin
-# independently. Install manually if you prefer.
+# independently. Install manually if you prefer. Like the two paths above, it
+# can be changed only here, not from the web UI or the API.
 download_sha256 = ""
 
 [validation_policy]

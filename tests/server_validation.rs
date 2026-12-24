@@ -105,11 +105,12 @@ async fn every_uuid_route_is_guarded() {
 /// The paths name a program the service runs, so the API is not where they are
 /// set. A client that sends back what it read must keep working.
 #[tokio::test]
-async fn the_ffmpeg_paths_cannot_be_changed_through_the_api() {
+async fn the_ffmpeg_paths_and_digest_cannot_be_changed_through_the_api() {
     let s = common::spawn_test_server_with(common::TestServerOptions {
         config: Box::new(|c| {
             c.toolchain_policy = Some(playout_transcode::config::ToolchainPolicy {
                 ffmpeg_path: Some("C:/tools/ffmpeg.exe".into()),
+                download_sha256: "ab".repeat(32),
                 ..Default::default()
             });
         }),
@@ -121,6 +122,7 @@ async fn the_ffmpeg_paths_cannot_be_changed_through_the_api() {
         ("/api/config", json!({"ffmpeg_path": "C:/Users/Public/evil.exe"})),
         ("/api/v2/config", json!({"ffprobe_path": "C:/Users/Public/evil.exe"})),
         ("/api/config", json!({"ffmpeg_path": ""})),
+        ("/api/config", json!({"download_sha256": "cd".repeat(32)})),
     ] {
         let r = s.put_json_confirmed(path, json!({ "toolchain_policy": policy })).await;
         assert_eq!(r.status(), 422, "{policy}");
@@ -134,6 +136,7 @@ async fn the_ffmpeg_paths_cannot_be_changed_through_the_api() {
         assert_eq!(r.status(), 200, "{policy}");
         let now = s.get_json("/api/config").await["toolchain_policy"].clone();
         assert_eq!(now["ffmpeg_path"], "C:/tools/ffmpeg.exe", "{policy}");
+        assert_eq!(now["download_sha256"], "ab".repeat(32), "{policy}");
     }
     let now = s.get_json("/api/config").await["toolchain_policy"].clone();
     assert_eq!(now["verify_on_startup"], false);

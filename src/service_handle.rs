@@ -1,6 +1,7 @@
 use crate::bootstrap::{self, ToolPaths};
 use crate::config::{self, AppConfig};
 use crate::db;
+use crate::ingest_start::Deferred;
 use crate::jobs::JobQueue;
 use parking_lot::Mutex;
 use sqlx::SqlitePool;
@@ -59,6 +60,11 @@ impl ServiceState {
 pub struct RunState {
     pub state: ServiceState,
     pub generation: u64,
+    /// The wait for a folder that is going on, if one is. In here, under the
+    /// same lock as `state`, so a stop and the start the wait is about to make
+    /// cannot both win.
+    wait: Option<u64>,
+    last_wait: u64,
 }
 
 impl Default for RunState {
@@ -66,6 +72,8 @@ impl Default for RunState {
         Self {
             state: ServiceState::Stopped,
             generation: 0,
+            wait: None,
+            last_wait: 0,
         }
     }
 }
@@ -133,11 +141,21 @@ pub struct LogPage {
 pub enum StartBlock {
     /// `validate()` refused the settings. Accepted settings clear it.
     Settings,
+    /// The watch or the target folder does not answer. The service keeps
+    /// looking, so a start that works clears it, and so does a stop.
+    Folder,
     /// FFmpeg is not there. A finished download clears it.
     Toolchain,
     /// Anything else, e.g. a target folder that belongs to another registry.
     /// Only a start that works clears it.
     Other,
+}
+
+/// What a caller of [`start_processing_loop`] adds to the start.
+pub struct StartHooks<'a> {
+    /// The wait for a folder this start belongs to.
+    pub wait: Option<u64>,
+    pub prepare: &'a dyn Fn() -> Result<(), String>,
 }
 
 #[derive(Clone)]
@@ -156,6 +174,7 @@ pub struct ServiceHandle {
     /// Why the ingest is not running although it was asked to. `None` once it
     /// runs, or once what stood in the way has been changed.
     start_error: Arc<Mutex<Option<(StartBlock, String)>>>,
+    deferred: Arc<Mutex<Deferred>>,
     pub download_status: Arc<Mutex<Option<String>>>,
     pub log_lines: Arc<Mutex<std::collections::VecDeque<LogLine>>>,
     pub active_pids: ActivePids,
@@ -171,6 +190,7 @@ impl ServiceHandle {
             retry_tx: Arc::new(StdMutex::new(None)),
             started_config_hash: Arc::new(Mutex::new(None)),
             start_error: Arc::new(Mutex::new(None)),
+            deferred: Arc::new(Mutex::new(Deferred::default())),
             download_status: Arc::new(Mutex::new(None)),
             log_lines: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 LOG_RING_CAPACITY,
@@ -206,6 +226,65 @@ impl ServiceHandle {
             return None;
         }
         self.start_error.lock().as_ref().map(|(_, text)| text.clone())
+    }
+
+    /// The ingest is off only because a folder does not answer, and the service
+    /// is looking for it.
+    pub fn is_waiting_for_folder(&self) -> bool {
+        let looking = {
+            let rs = self.run_state.lock();
+            rs.state == ServiceState::Stopped && rs.wait.is_some()
+        };
+        looking
+            && self
+                .start_error
+                .lock()
+                .as_ref()
+                .is_some_and(|(b, _)| *b == StartBlock::Folder)
+    }
+
+    pub(crate) fn deferred(&self) -> Deferred {
+        *self.deferred.lock()
+    }
+
+    pub(crate) fn set_deferred(&self, deferred: Deferred) {
+        *self.deferred.lock() = deferred;
+    }
+
+    /// Claim the wait. `None` when one is already going on.
+    pub(crate) fn begin_wait(&self) -> Option<u64> {
+        let mut rs = self.run_state.lock();
+        if rs.wait.is_some() {
+            return None;
+        }
+        rs.last_wait += 1;
+        rs.wait = Some(rs.last_wait);
+        rs.wait
+    }
+
+    pub(crate) fn is_waiting(&self, token: u64) -> bool {
+        self.run_state.lock().wait == Some(token)
+    }
+
+    pub(crate) fn end_wait(&self, token: u64) {
+        let mut rs = self.run_state.lock();
+        if rs.wait == Some(token) {
+            rs.wait = None;
+        }
+    }
+
+    /// Sleep for `delay` and say whether the wait still stands.
+    pub(crate) fn wait_continues_after(&self, token: u64, delay: std::time::Duration) -> bool {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(500);
+        let deadline = std::time::Instant::now() + delay;
+        while self.is_waiting(token) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(STEP));
+        }
+        false
     }
 
     /// Submit a manual retry for an input file. Fails if the service is not running.
@@ -334,8 +413,14 @@ impl ServiceHandle {
 
     /// Claim the right to start. On success the state is `Starting` and the
     /// returned generation identifies this run.
-    fn begin_start(&self) -> Result<u64, String> {
+    ///
+    /// `wait` is set when the start comes from the wait for a folder, and is
+    /// refused if that wait has been ended meanwhile.
+    fn begin_start(&self, wait: Option<u64>) -> Result<u64, String> {
         let mut rs = self.run_state.lock();
+        if wait.is_some() && rs.wait != wait {
+            return Err("The start was called off".into());
+        }
         match rs.state {
             ServiceState::Running => Err("Service already running".into()),
             ServiceState::Starting => Err("Service is starting".into()),
@@ -376,6 +461,7 @@ impl ServiceHandle {
             *slot = Some(worker);
         }
         rs.state = ServiceState::Running;
+        rs.wait = None;
         None
     }
 
@@ -500,6 +586,9 @@ pub fn runtime_config_hash(config: &AppConfig) -> u64 {
     h.finish()
 }
 
+///
+/// `hooks.prepare` runs once the start is ours alone and the target folder is
+/// claimed, before anything reads the watch folder.
 pub fn start_processing_loop(
     handle: &ServiceHandle,
     config: &AppConfig,
@@ -507,10 +596,11 @@ pub fn start_processing_loop(
     tools: &ToolPaths,
     pool: Arc<SqlitePool>,
     registry_id: &str,
+    hooks: StartHooks<'_>,
 ) -> Result<(), String> {
     // Claims the state machine before anything else, so two concurrent
     // `POST /api/service/start` calls cannot both get past this point.
-    let generation = handle.begin_start()?;
+    let generation = handle.begin_start(hooks.wait)?;
     *handle.started_config_hash.lock() = Some(runtime_config_hash(config));
 
     // Refused outright: `create_dir_all("")` succeeds, and the claim would
@@ -541,6 +631,11 @@ pub fn start_processing_loop(
         tracing::error!("{}", e);
         handle.abandon_start(generation);
         return Err(e.to_string());
+    }
+
+    if let Err(e) = (hooks.prepare)() {
+        handle.abandon_start(generation);
+        return Err(e);
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ServiceCmd>(1);
@@ -878,6 +973,9 @@ impl Drop for ForgetWaiting {
 /// restart from racing a teardown (F-17). Calling it while already stopped or
 /// stopping is a no-op.
 pub fn stop_processing(handle: &ServiceHandle) {
+    // Also when nothing runs yet: a stop means "do not start by yourself".
+    handle.run_state.lock().wait = None;
+    handle.clear_start_error(StartBlock::Folder);
     let Some((generation, worker, exit)) = handle.begin_stop() else {
         return;
     };
@@ -1068,8 +1166,8 @@ mod lifecycle_tests {
     #[test]
     fn a_start_that_lost_to_another_is_not_an_error() {
         let handle = ServiceHandle::new();
-        let generation = handle.begin_start().unwrap();
-        let refused = handle.begin_start().unwrap_err();
+        let generation = handle.begin_start(None).unwrap();
+        let refused = handle.begin_start(None).unwrap_err();
         handle.record_start_failure(StartBlock::Other, &refused);
         handle.abandon_start(generation);
         assert_eq!(handle.start_error(), None);
@@ -1131,7 +1229,7 @@ mod lifecycle_tests {
     /// worker is a thread that parks until told to finish, which is exactly the
     /// shape of the real one: a loop that exits on `ServiceCmd::Stop`.
     fn fake_start(handle: &ServiceHandle) -> (u64, Arc<WorkerExit>, Arc<StdMutex<bool>>) {
-        let generation = handle.begin_start().expect("start must be allowed");
+        let generation = handle.begin_start(None).expect("start must be allowed");
         let exit = Arc::new(WorkerExit::default());
         *handle.worker_exit.lock() = exit.clone();
 
@@ -1166,7 +1264,7 @@ mod lifecycle_tests {
         assert_eq!(handle.state(), ServiceState::Running);
 
         assert_eq!(
-            handle.begin_start().unwrap_err(),
+            handle.begin_start(None).unwrap_err(),
             "Service already running".to_string()
         );
 
@@ -1184,7 +1282,7 @@ mod lifecycle_tests {
         stop_processing(&handle);
         assert_eq!(handle.state(), ServiceState::Stopping);
         assert_eq!(
-            handle.begin_start().unwrap_err(),
+            handle.begin_start(None).unwrap_err(),
             "Service is stopping".to_string()
         );
 
@@ -1196,7 +1294,7 @@ mod lifecycle_tests {
         );
 
         // And only now may the service start again.
-        let next = handle.begin_start().expect("start must succeed once stopped");
+        let next = handle.begin_start(None).expect("start must succeed once stopped");
         assert_eq!(next, 2, "each start gets its own generation");
         handle.abandon_start(next);
     }
@@ -1275,6 +1373,13 @@ mod lifecycle_tests {
         assert!(wait_until_stopped(&handle, Duration::from_secs(5)));
     }
 
+    fn no_hooks() -> StartHooks<'static> {
+        StartHooks {
+            wait: None,
+            prepare: &|| Ok(()),
+        }
+    }
+
     /// W-4. `PUT /api/config` can point the service at a new `target_folder`
     /// while it is stopped; the next start must claim that folder, and refuse
     /// one another registry owns, exactly as `run_service` does at boot.
@@ -1300,7 +1405,7 @@ mod lifecycle_tests {
         cfg.paths.target_folder = target.to_string_lossy().to_string();
 
         let handle = ServiceHandle::new();
-        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool.clone(), "ours")
+        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool.clone(), "ours", no_hooks())
             .unwrap_err();
         assert!(err.contains("already owned"), "{err}");
         assert_eq!(handle.state(), ServiceState::Stopped, "a refused start leaves nothing running");
@@ -1312,7 +1417,7 @@ mod lifecycle_tests {
 
         // No target at all is refused too, rather than claiming the cwd.
         cfg.paths.target_folder = String::new();
-        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool, "ours").unwrap_err();
+        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool, "ours", no_hooks()).unwrap_err();
         assert!(err.contains("not configured"), "{err}");
         assert_eq!(handle.state(), ServiceState::Stopped);
 

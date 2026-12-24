@@ -32,8 +32,8 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/events` | GET | — | SSE stream (§7) |
 | `/api/stats` | GET | — | `{"pending","active","completed","failed","total": int}` |
 | `/api/watchfolder` | GET | — | `{"watch_folder","target_folder","settle_secs","poll_secs","stable_polls_min","retry_policy","max_concurrency"}` |
-| `/api/service/status` | GET | — | `{"running": bool, "state": string, "generation": int, "restart_required": bool, "start_error": string \| null}` |
-| `/api/service/start` | POST | — | `{"success": true}` or `{"success": false, "error": "..."}` |
+| `/api/service/status` | GET | — | `{"running": bool, "state": string, "generation": int, "restart_required": bool, "start_error": string \| null, "waiting_for_folder": bool}` |
+| `/api/service/start` | POST | — | `{"success": true}` or `{"success": false, "error": "..."}` with 400 (settings), 409 (a folder that does not answer, another start or stop) or 503 (FFmpeg) |
 | `/api/service/stop` | POST | — | `{"success": true}` |
 | `/api/download/start` | POST | — | `{"success": bool}` |
 | `/api/download/status` | GET | — | `{"status": "idle"\|"downloading"\|"ok"\|"error: ..."}` |
