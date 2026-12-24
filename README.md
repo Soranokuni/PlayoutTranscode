@@ -244,6 +244,10 @@ bind_address = "127.0.0.1"
 # Extra browser origins allowed by CORS. Loopback origins on web_port are
 # always allowed; this is only needed for the Vue dev server.
 allowed_origins = []
+# Extra names this service answers to when it is reached by name, e.g.
+# ["media-pc.station.lan"]. IP addresses, localhost and this computer's own name
+# always work. A request for any other name gets a 421.
+allowed_hosts = []
 # Shared secret required on every /api/** call except the health endpoints.
 # Generate with `PlayoutTranscode gen-token`. Empty = loopback-only, no auth.
 # A non-loopback bind_address requires this to be set.

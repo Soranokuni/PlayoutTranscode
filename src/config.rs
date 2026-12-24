@@ -38,6 +38,12 @@ pub struct ServerConfig {
     /// allowed; everything else is rejected.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Extra names the service answers to, e.g. `media-pc.station.lan`. IP
+    /// addresses, loopback names and this computer's own name never need to be
+    /// listed. A request for any other name gets a 421, which is what stops a
+    /// web page from reaching the API through a DNS name of its own.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     /// Shared secret required on every `/api/**` request except the health
     /// endpoints. Empty means "loopback-only, no auth", which is only legal
     /// when `bind_address` is a loopback address.
@@ -359,6 +365,7 @@ impl Default for ServerConfig {
             web_port: default_web_port(),
             bind_address: default_bind_address(),
             allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             api_token: String::new(),
         }
     }
@@ -901,6 +908,7 @@ impl Default for AppConfig {
                 web_port: 4353,
                 bind_address: "127.0.0.1".into(),
                 allowed_origins: Vec::new(),
+                allowed_hosts: Vec::new(),
                 api_token: String::new(),
             },
             encoding: EncodingConfig {
@@ -1037,7 +1045,13 @@ impl AppConfig {
             ("paths", &["watch_folder", "target_folder"]),
             (
                 "server",
-                &["web_port", "bind_address", "allowed_origins", "api_token"],
+                &[
+                    "web_port",
+                    "bind_address",
+                    "allowed_origins",
+                    "allowed_hosts",
+                    "api_token",
+                ],
             ),
             (
                 "encoding",
@@ -1331,6 +1345,19 @@ impl AppConfig {
                 return Err(format!(
                     "server.allowed_origins entry '{}' must be scheme://host[:port] with no path",
                     origin
+                ));
+            }
+        }
+        for host in &self.server.allowed_hosts {
+            let plain = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !plain {
+                return Err(format!(
+                    "server.allowed_hosts entry '{}' must be a plain host name, e.g. media-pc.lan \
+                     (no http://, port, path or wildcard)",
+                    host
                 ));
             }
         }
@@ -1892,6 +1919,19 @@ mod bind_tests {
         assert!(cfg.validate().is_err());
 
         cfg.server.allowed_origins = vec!["http://localhost:5173".into()];
+        assert!(cfg.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_hosts_must_be_plain_names() {
+        let dir = tmp_dir("hosts");
+        let mut cfg = base_config(&dir);
+        for bad in ["", "http://media-pc", "media-pc:4353", "media-pc/", "*.lan", "a b"] {
+            cfg.server.allowed_hosts = vec![bad.into()];
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+        cfg.server.allowed_hosts = vec!["media-pc".into(), "media-pc.station.lan".into()];
         assert!(cfg.validate().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }

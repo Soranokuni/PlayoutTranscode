@@ -199,6 +199,13 @@ writes to the whole LAN.
 | `GET /api/health` | Your 5 s liveness poll must work before configuration |
 | `GET /api/v2/health` | same |
 
+### Refusals that are not about the token
+
+| Status | `error` | Meaning | What the operator does |
+|---|---|---|---|
+| 403 | `client_header_required` | A browser sent a change without `X-Aether-Client`. Only requests that carry `Origin` or `Sec-Fetch-Site` are asked, so a native client never sees this. | Reload the web UI |
+| 421 | `misdirected_request` | The service does not answer to the host name in the URL. `message` says how to fix it. | Use the IP address, or add the name to `server.allowed_hosts` |
+
 **Not in the URL.** `?token=` is read only on `/api/events` and `/api/v2/events`,
 because a browser's `EventSource` cannot set headers. On every other route it is
 ignored and the call returns 401. The service logs request paths without their
