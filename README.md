@@ -294,6 +294,8 @@ settle_secs = 5
 poll_secs = 10
 max_concurrency = 2
 stable_polls_min = 2
+# No effect. Kept so that a config.toml that has it still opens; how many times
+# an encode is tried, the first one included, is max_attempts, below.
 retry_policy = "once"
 auto_retry_on_start = true
 max_attempts = 2
@@ -358,6 +360,8 @@ strict_ready_blocking = false
 [storage_policy]
 # Always true and not settable: publication stages to a temp name and renames.
 atomic_publication = true
+# No effect. Kept so that a config.toml that has it still opens; a file that a
+# sub-clip still plays is never deleted.
 preserve_subclips_on_purge = true
 clean_source_after_success = false
 

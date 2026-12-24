@@ -52,6 +52,8 @@ pub struct TestServer {
     pub watch_dir: PathBuf,
     pub target_dir: PathBuf,
     pub web_ui_dir: PathBuf,
+    /// The file `PUT /api/config` saves to.
+    pub config_path: PathBuf,
     client: reqwest::Client,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -137,6 +139,8 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
     config.paths.target_folder = target_dir.to_string_lossy().to_string();
     config.initialized = true;
     (opts.config)(&mut config);
+    // Away from `<data_dir>/config.toml`, as with `run --config <file>`.
+    let config_path = root.join("station.toml");
 
     let pool = db::init_pool(&data_dir.join("media_assets.db"))
         .await
@@ -171,6 +175,7 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
         service_handle: service_handle.clone(),
         web_ui_dir: web_ui_dir.clone(),
         pool: pool.clone(),
+        config_path: config_path.clone(),
     };
 
     // `port` here is the port the service is actually reachable on, which is
@@ -202,6 +207,7 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
         watch_dir,
         target_dir,
         web_ui_dir,
+        config_path,
         // `no_proxy` so a machine-wide HTTP proxy cannot intercept loopback
         // traffic, and redirects are off so we assert on the real status.
         client: reqwest::Client::builder()
@@ -237,6 +243,7 @@ pub fn deps_for(s: &TestServer, config: impl FnOnce(&mut AppConfig)) -> ServerDe
         service_handle: s.service_handle.clone(),
         web_ui_dir: s.web_ui_dir.clone(),
         pool: s.pool.clone(),
+        config_path: s.config_path.clone(),
     }
 }
 

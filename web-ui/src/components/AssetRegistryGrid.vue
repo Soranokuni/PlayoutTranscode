@@ -268,7 +268,7 @@ function askTrash(a: AssetRecord) {
     uuid: a.uuid,
     title: `Remove "${assetLabel(a)}" from the library?`,
     body: 'The entry moves to the recycle bin. The media file stays exactly where it is.',
-    detail: 'You can put it back from the recycle bin at any time.',
+    detail: 'To put it back: Database, Recycle Bin, Restore.',
     label: 'Remove',
   }
 }

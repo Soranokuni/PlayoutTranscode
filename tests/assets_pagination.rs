@@ -288,3 +288,49 @@ async fn the_listing_is_conditional_and_still_unconditional_for_old_clients() {
         .expect("conditional GET");
     assert_eq!(one_again.status(), 304);
 }
+
+/// Without parameters the bin and the job list answer in full, as clients that
+/// predate paging expect; with them, one page and the true total.
+#[tokio::test]
+async fn the_recycle_bin_and_the_job_list_can_be_paged() {
+    let s = common::spawn_test_server().await;
+    seed(&s.pool, 7).await;
+    sqlx::query(
+        "UPDATE media_assets SET deleted_at = '2026-01-0' || (1 + substr(uuid, 8, 1)) || 'T00:00:00Z'",
+    )
+    .execute(&*s.pool)
+    .await
+    .unwrap();
+    for i in 0..7 {
+        s.jobs.push(playout_transcode::jobs::JobRecord::new(&format!("D:/w/{i}.mxf"), "A"));
+    }
+
+    for (path, id) in [
+        ("/api/recycle-bin", "uuid"),
+        ("/api/v2/recycle-bin", "uuid"),
+        ("/api/jobs", "id"),
+        ("/api/v2/jobs", "id"),
+        ("/api/jobs/pending", "id"),
+    ] {
+        let ids = |v: serde_json::Value| -> Vec<String> {
+            v.as_array()
+                .expect("an array")
+                .iter()
+                .map(|x| x[id].as_str().unwrap().to_string())
+                .collect()
+        };
+        let all = ids(s.get_json(path).await);
+        assert_eq!(all.len(), 7, "{path}");
+
+        let r = s.get(&format!("{path}?limit=3&offset=3")).await;
+        assert_eq!(r.headers()["X-Total-Count"], "7", "{path}");
+        assert_eq!(ids(r.json().await.unwrap()), all[3..6], "{path}");
+
+        let rest = ids(s.get_json(&format!("{path}?offset=5")).await);
+        assert_eq!(rest, all[5..], "{path}");
+        let past_the_end = ids(s.get_json(&format!("{path}?limit=3&offset=50")).await);
+        assert!(past_the_end.is_empty(), "{path}");
+        // Nonsense means "not given", as in the asset listing.
+        assert_eq!(ids(s.get_json(&format!("{path}?limit=x&offset=-4")).await), all, "{path}");
+    }
+}

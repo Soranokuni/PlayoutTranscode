@@ -75,6 +75,7 @@ async fn fixture(tag: &str) -> (TempTree, ServerDeps) {
         service_handle: ServiceHandle::new(),
         web_ui_dir: web_ui,
         pool,
+        config_path: root.join("config.toml"),
     };
 
     (TempTree(root), deps)

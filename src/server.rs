@@ -25,6 +25,9 @@ use tower_http::cors::CorsLayer;
 pub struct ServerState {
     pub jobs: JobQueue,
     pub config: Arc<Mutex<AppConfig>>,
+    /// Where the config is saved, guarded so that one change at a time reads,
+    /// edits and writes it. Taken before `config`, which readers need meanwhile.
+    config_file: Arc<Mutex<std::path::PathBuf>>,
     pub toolchain_status: Arc<ToolchainStatus>,
     pub service_handle: ServiceHandle,
     pub web_ui_dir: Arc<std::path::PathBuf>,
@@ -45,6 +48,9 @@ pub struct ServerDeps {
     pub service_handle: ServiceHandle,
     pub web_ui_dir: std::path::PathBuf,
     pub pool: Arc<SqlitePool>,
+    /// The file the config was loaded from, which `--config` may have put
+    /// anywhere. Changes made through the API are saved back to it.
+    pub config_path: std::path::PathBuf,
 }
 
 pub async fn run_server(port: u16, bind_address: &str, deps: ServerDeps) -> Result<(), String> {
@@ -123,11 +129,13 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         service_handle,
         web_ui_dir,
         pool,
+        config_path,
     } = deps;
     let state_toolchain = Arc::new(toolchain_status);
     let state = ServerState {
         jobs: jobs.clone(),
         config: Arc::new(Mutex::new(config)),
+        config_file: Arc::new(Mutex::new(config_path)),
         toolchain_status: state_toolchain.clone(),
         service_handle,
         web_ui_dir: Arc::new(web_ui_dir),
@@ -1938,26 +1946,49 @@ async fn delete_finished_jobs(
         .into_response()
 }
 
-async fn list_jobs(State(state): State<ServerState>) -> Json<Vec<crate::jobs::JobRecord>> {
-    Json(state.jobs.all_recent())
+/// `?limit=&offset=` of a list that is returned whole when neither is given.
+///
+/// A value that is not a number counts as not given, as in `list_assets`.
+fn page_params(params: &std::collections::HashMap<String, String>) -> (Option<i64>, i64) {
+    let number = |key: &str| params.get(key).and_then(|v| v.parse::<i64>().ok());
+    (
+        number("limit").map(|n| db::clamp_asset_limit(Some(n))),
+        number("offset").unwrap_or(0).max(0),
+    )
 }
 
-async fn list_active_jobs(State(state): State<ServerState>) -> Json<Vec<crate::jobs::JobRecord>> {
-    Json(state.jobs.active())
+type PageQuery = Query<std::collections::HashMap<String, String>>;
+
+/// The total goes in a header, so the body stays the array it always was.
+fn job_page(jobs: Vec<crate::jobs::JobRecord>, params: &PageQuery) -> Response {
+    let (limit, offset) = page_params(params);
+    let total = jobs.len();
+    let page: Vec<_> = jobs
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit.map_or(usize::MAX, |n| n as usize))
+        .collect();
+    ([("X-Total-Count", total.to_string())], Json(page)).into_response()
 }
 
-async fn list_completed_jobs(
-    State(state): State<ServerState>,
-) -> Json<Vec<crate::jobs::JobRecord>> {
-    Json(state.jobs.completed())
+async fn list_jobs(State(state): State<ServerState>, params: PageQuery) -> Response {
+    job_page(state.jobs.all_recent(), &params)
 }
 
-async fn list_failed_jobs(State(state): State<ServerState>) -> Json<Vec<crate::jobs::JobRecord>> {
-    Json(state.jobs.failed())
+async fn list_active_jobs(State(state): State<ServerState>, params: PageQuery) -> Response {
+    job_page(state.jobs.active(), &params)
 }
 
-async fn list_pending_jobs(State(state): State<ServerState>) -> Json<Vec<crate::jobs::JobRecord>> {
-    Json(state.jobs.pending())
+async fn list_completed_jobs(State(state): State<ServerState>, params: PageQuery) -> Response {
+    job_page(state.jobs.completed(), &params)
+}
+
+async fn list_failed_jobs(State(state): State<ServerState>, params: PageQuery) -> Response {
+    job_page(state.jobs.failed(), &params)
+}
+
+async fn list_pending_jobs(State(state): State<ServerState>, params: PageQuery) -> Response {
+    job_page(state.jobs.pending(), &params)
 }
 
 async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value> {
@@ -2335,6 +2366,9 @@ async fn put_config(
     State(state): State<ServerState>,
     Json(body): Json<ConfigUpdate>,
 ) -> impl IntoResponse {
+    // Held to the end: two changes at once would both start from the same
+    // settings, and the second save would undo the first.
+    let config_path = state.config_file.lock();
     let current = state.config.lock().clone();
     let patched = match apply_config_patch(&current, body) {
         Ok(c) => c,
@@ -2347,7 +2381,6 @@ async fn put_config(
         }
     };
 
-    let config_path = crate::paths::config_path();
     if let Err(e) = patched.save_to(&config_path) {
         tracing::error!("Failed to save config to {}: {}", config_path.display(), e);
         return (
@@ -3497,11 +3530,13 @@ pub struct AutoPurgeRequest {
     pub max_age_days: Option<u32>,
 }
 
-async fn get_recycle_bin(State(state): State<ServerState>) -> impl IntoResponse {
-    match db::list_recycle_bin(&state.pool).await {
-        Ok(assets) => {
-            let responses: Vec<AssetResponse> = assets.into_iter().map(AssetResponse::from).collect();
-            (StatusCode::OK, Json(responses)).into_response()
+async fn get_recycle_bin(State(state): State<ServerState>, params: PageQuery) -> impl IntoResponse {
+    let (limit, offset) = page_params(&params);
+    match db::recycle_bin_page(&state.pool, limit, offset).await {
+        Ok(page) => {
+            let responses: Vec<AssetResponse> =
+                page.assets.into_iter().map(AssetResponse::from).collect();
+            ([("X-Total-Count", page.total.to_string())], Json(responses)).into_response()
         }
         Err(e) => {
             tracing::error!("DB error on get_recycle_bin: {}", e);
