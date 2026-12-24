@@ -6,6 +6,7 @@
       :running="serviceRunning"
       :service-state="serviceStatus?.state"
       :link="linkState"
+      :waiting-for-token="authRequired"
       :dl="downloading"
       :uptime="uptimeMs"
       :version="health?.version"

@@ -3,6 +3,8 @@ import {
   apiFetch,
   apiFetchDestructive,
   eventSourceUrl,
+  isAuthRequired,
+  markTokenAccepted,
   onAuthRequired,
   setApiToken,
   getApiToken,
@@ -225,9 +227,28 @@ export function useEventStream() {
   // configured in `server.api_token` (T1-1).
   const authRequired = ref(false)
   const apiToken = ref(getApiToken())
-  onAuthRequired((required) => {
+  const stopAuthWatch = onAuthRequired((required) => {
     authRequired.value = required
+    if (required) pauseForToken()
   })
+
+  /**
+   * Go quiet until the operator enters a token.
+   *
+   * A forgotten tab used to retry the stream and four routes every two seconds
+   * for as long as it was open, all of them refused. `applyApiToken` starts
+   * everything again.
+   */
+  function pauseForToken() {
+    linkState.value = 'reconnecting'
+    sseConnection?.close()
+    sseConnection = null
+    window.clearTimeout(reconnectTimer)
+    reconnectTimer = 0
+    window.clearInterval(downloadTimer)
+    downloadTimer = 0
+    stopPolling()
+  }
 
   /**
    * Try a token and say whether the service accepted it.
@@ -246,7 +267,7 @@ export function useEventStream() {
     try {
       const r = await apiFetch('/api/stats')
       accepted = r.ok
-      if (!accepted && r.status !== 401) {
+      if (!accepted && r.status !== 401 && r.status !== 429) {
         setApiToken(previous ?? '')
         apiToken.value = getApiToken()
         return { ok: false, error: `Service answered ${r.status}` }
@@ -263,8 +284,12 @@ export function useEventStream() {
       return { ok: false, error: 'Token rejected by the service' }
     }
 
+    markTokenAccepted()
     // The SSE stream carries the token in its URL, so it has to be rebuilt.
     connectSSE()
+    schedulePolling()
+    // The library is otherwise fetched on load, where it was refused.
+    void fetchAssets()
     await fetchAll()
     return { ok: true }
   }
@@ -939,6 +964,7 @@ export function useEventStream() {
   }
 
   function connectSSE() {
+    if (isAuthRequired()) return
     if (sseConnection) sseConnection.close()
     window.clearTimeout(reconnectTimer)
     reconnectTimer = 0
@@ -1014,6 +1040,7 @@ export function useEventStream() {
 
   function schedulePolling() {
     stopPolling()
+    if (isAuthRequired()) return
     // A hidden tab has nobody looking at it; `connected`/`resync` cover
     // whatever it missed when it comes back.
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
@@ -1049,7 +1076,7 @@ export function useEventStream() {
   }
 
   function onVisibilityChange() {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'visible' && !isAuthRequired()) {
       void fetchLive()
       if (logPollingEnabled) void fetchLogs()
     }
@@ -1141,6 +1168,7 @@ export function useEventStream() {
   })
 
   onUnmounted(() => {
+    stopAuthWatch()
     stopPolling()
     window.clearInterval(downloadTimer)
     window.clearTimeout(terminalTimer)

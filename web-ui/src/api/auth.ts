@@ -36,7 +36,11 @@ export function setApiToken(value: string) {
   } catch {
     /* memory-only fallback */
   }
-  if (token) setAuthRequired(false)
+}
+
+/** The service has accepted the current token: let the shell carry on. */
+export function markTokenAccepted() {
+  setAuthRequired(false)
 }
 
 export function isAuthRequired(): boolean {
@@ -66,9 +70,12 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   // The server refuses a change from a browser without this. Another site's
   // page cannot add it: it needs a CORS preflight that only our origins pass.
   headers.set('X-Aether-Client', 'web-ui')
-  if (token) headers.set('X-Api-Token', token)
+  const sent = token
+  if (sent) headers.set('X-Api-Token', sent)
   const res = await fetch(path, { ...init, headers })
-  if (res.status === 401) setAuthRequired(true)
+  // 429 is the same answer after too many wrong tokens from this computer. An
+  // answer to a token that has been replaced meanwhile says nothing.
+  if ((res.status === 401 || res.status === 429) && sent === token) setAuthRequired(true)
   return res
 }
 

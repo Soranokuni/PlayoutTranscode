@@ -205,6 +205,7 @@ writes to the whole LAN.
 |---|---|---|---|
 | 403 | `client_header_required` | A browser sent a change without `X-Aether-Client`. Only requests that carry `Origin` or `Sec-Fetch-Site` are asked, so a native client never sees this. | Reload the web UI |
 | 421 | `misdirected_request` | The service does not answer to the host name in the URL. `message` says how to fix it. | Use the IP address, or add the name to `server.allowed_hosts` |
+| 429 | `too_many_failed_attempts` | More than 30 wrong tokens from this address in a minute. `Retry-After` says how long it lasts. The right token is accepted at any time, so do not wait before trying a corrected one. | Correct the token |
 
 **Not in the URL.** `?token=` is read only on `/api/events` and `/api/v2/events`,
 because a browser's `EventSource` cannot set headers. On every other route it is
