@@ -127,6 +127,19 @@ pub struct LogPage {
     pub dropped: bool,
 }
 
+/// What kept the ingest from starting, so that only what fixes it takes the
+/// message away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartBlock {
+    /// `validate()` refused the settings. Accepted settings clear it.
+    Settings,
+    /// FFmpeg is not there. A finished download clears it.
+    Toolchain,
+    /// Anything else, e.g. a target folder that belongs to another registry.
+    /// Only a start that works clears it.
+    Other,
+}
+
 #[derive(Clone)]
 pub struct ServiceHandle {
     run_state: Arc<Mutex<RunState>>,
@@ -142,7 +155,7 @@ pub struct ServiceHandle {
     started_config_hash: Arc<Mutex<Option<u64>>>,
     /// Why the ingest is not running although it was asked to. `None` once it
     /// runs, or once what stood in the way has been changed.
-    start_error: Arc<Mutex<Option<String>>>,
+    start_error: Arc<Mutex<Option<(StartBlock, String)>>>,
     pub download_status: Arc<Mutex<Option<String>>>,
     pub log_lines: Arc<Mutex<std::collections::VecDeque<LogLine>>>,
     pub active_pids: ActivePids,
@@ -166,8 +179,25 @@ impl ServiceHandle {
         }
     }
 
-    pub fn set_start_error(&self, reason: Option<String>) {
-        *self.start_error.lock() = reason;
+    /// Log and keep why the ingest did not start. A start that lost to another
+    /// one is not a failure, and leaves nothing behind.
+    pub fn record_start_failure(&self, block: StartBlock, reason: &str) {
+        if self.state() != ServiceState::Stopped {
+            tracing::info!("Start skipped: {}", reason);
+            return;
+        }
+        let text = format!("Ingest did not start: {reason}");
+        // ERROR also puts it in the web UI's log panel.
+        tracing::error!("{}", text);
+        *self.start_error.lock() = Some((block, text));
+    }
+
+    /// Take the message away if it is of this kind.
+    pub fn clear_start_error(&self, block: StartBlock) {
+        let mut slot = self.start_error.lock();
+        if slot.as_ref().is_some_and(|(b, _)| *b == block) {
+            *slot = None;
+        }
     }
 
     /// Never set while the ingest runs, whatever was refused before.
@@ -175,7 +205,7 @@ impl ServiceHandle {
         if self.is_running() {
             return None;
         }
-        self.start_error.lock().clone()
+        self.start_error.lock().as_ref().map(|(_, text)| text.clone())
     }
 
     /// Submit a manual retry for an input file. Fails if the service is not running.
@@ -534,7 +564,7 @@ pub fn start_processing_loop(
     // into the closure, only the closure can clear it on stop.
     let cleanup_retry_tx = handle_for_thread.retry_tx.clone();
 
-    handle.set_start_error(None);
+    *handle.start_error.lock() = None;
     handle.add_log("info", "Transcoding service started");
 
     let per_encode_threads = config
@@ -569,15 +599,14 @@ pub fn start_processing_loop(
         {
             Ok(rt) => rt,
             Err(e) => {
-                tracing::error!("Failed to build the processing runtime: {}", e);
-                handle_for_thread.add_log(
-                    "error",
-                    &format!("Could not start the processing runtime: {}", e),
-                );
                 if let Ok(mut slot) = cleanup_retry_tx.lock() {
                     *slot = None;
                 }
                 handle_for_thread.mark_stopped(generation);
+                handle_for_thread.record_start_failure(
+                    StartBlock::Other,
+                    &format!("the processing runtime could not be built: {e}"),
+                );
                 exit.finish();
                 return;
             }
@@ -929,8 +958,7 @@ pub fn poll_download_status(handle: &ServiceHandle) -> Option<String> {
         if msg == "ok" {
             *s = None;
             drop(s);
-            // The only start error a download can follow is the missing FFmpeg.
-            handle.set_start_error(None);
+            handle.clear_start_error(StartBlock::Toolchain);
             let (_, status) = crate::bootstrap::audit_toolchain();
             let ver = status.ffmpeg_version.unwrap_or_default();
             handle.add_log("info", &format!("FFmpeg {} downloaded and ready", ver));
@@ -1012,6 +1040,40 @@ mod pid_tests {
 mod lifecycle_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_what_fixes_a_start_error_takes_it_away() {
+        let handle = ServiceHandle::new();
+        let finish_download = || {
+            *handle.download_status.lock() = Some("ok".into());
+            poll_download_status(&handle);
+        };
+
+        handle.record_start_failure(StartBlock::Settings, "target_folder is refused");
+        finish_download();
+        let text = handle.start_error().expect("FFmpeg does not fix a folder");
+        assert!(text.contains("target_folder"), "{text}");
+        handle.clear_start_error(StartBlock::Settings);
+        assert_eq!(handle.start_error(), None);
+
+        handle.record_start_failure(StartBlock::Toolchain, "FFmpeg not found");
+        handle.clear_start_error(StartBlock::Settings);
+        assert!(handle.start_error().is_some(), "settings do not bring FFmpeg");
+        finish_download();
+        assert_eq!(handle.start_error(), None);
+    }
+
+    /// Start pressed while the service is still coming up: auto-start loses the
+    /// race, and must not leave a message for after the next stop.
+    #[test]
+    fn a_start_that_lost_to_another_is_not_an_error() {
+        let handle = ServiceHandle::new();
+        let generation = handle.begin_start().unwrap();
+        let refused = handle.begin_start().unwrap_err();
+        handle.record_start_failure(StartBlock::Other, &refused);
+        handle.abandon_start(generation);
+        assert_eq!(handle.start_error(), None);
+    }
 
     /// SB-03 / UX-05: the ring is a deque with a monotonic cursor, so a viewer
     /// can append what is new instead of repainting 500 rows, and can tell

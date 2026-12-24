@@ -2,7 +2,7 @@ use crate::bootstrap::ToolchainStatus;
 use crate::config::AppConfig;
 use crate::db::{self, AssetResponse};
 use crate::jobs::{JobQueue, JobState};
-use crate::service_handle::ServiceHandle;
+use crate::service_handle::{ServiceHandle, StartBlock};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode, Uri},
@@ -2404,7 +2404,7 @@ async fn put_config(
     let detail = AuditDetail(config_changes(&current, &patched));
     *state.config.lock() = patched;
     // What was refused is no longer what is configured.
-    state.service_handle.set_start_error(None);
+    state.service_handle.clear_start_error(StartBlock::Settings);
     (
         axum::Extension(detail),
         Json(serde_json::json!({"success": true})),
@@ -2623,6 +2623,9 @@ async fn post_start_service(State(state): State<ServerState>) -> impl IntoRespon
     let tools = match tokio::task::spawn_blocking(crate::bootstrap::ensure_toolchain).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
+            state
+                .service_handle
+                .record_start_failure(StartBlock::Toolchain, &e);
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -2683,14 +2686,19 @@ async fn post_start_service(State(state): State<ServerState>) -> impl IntoRespon
         // folder could not be created. The former is a conflict; both are
         // reported the same way the guard above is, so a client has one shape
         // to handle.
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "success": false,
-                "error": e,
-                "state": state.service_handle.state().as_str(),
-            })),
-        ),
+        Err(e) => {
+            state
+                .service_handle
+                .record_start_failure(StartBlock::Other, &e);
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": e,
+                    "state": state.service_handle.state().as_str(),
+                })),
+            )
+        }
     }
 }
 

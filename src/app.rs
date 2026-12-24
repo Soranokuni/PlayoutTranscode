@@ -13,7 +13,7 @@ use crate::{
 };
 
 use anyhow::Result;
-use service_handle::ServiceHandle;
+use service_handle::{ServiceHandle, StartBlock};
 use std::sync::Arc;
 
 /// A stop request that can be raised from anywhere, including a non-Tokio
@@ -367,10 +367,10 @@ pub async fn run_service(
     if !config_initialized {
         tracing::info!("Ingest is not running: the setup in the web UI has not been completed");
     } else if let Err(reason) = app_config.validate() {
-        let reason = ingest_refusal(&reason, &config_path);
-        // ERROR also puts it in the web UI's log panel.
-        tracing::error!("{}", reason);
-        service_handle.set_start_error(Some(reason));
+        service_handle.record_start_failure(
+            StartBlock::Settings,
+            &ingest_refusal(&reason, &config_path),
+        );
     } else {
         service_handle.add_log("info", "Auto-starting service with configured watch folder");
         match bootstrap::ensure_toolchain() {
@@ -386,18 +386,10 @@ pub async fn run_service(
                     pool.clone(),
                     &registry_id,
                 ) {
-                    tracing::error!("Ingest did not start: {}", e);
-                    service_handle.set_start_error(Some(format!("Ingest did not start: {e}")));
+                    service_handle.record_start_failure(StartBlock::Other, &e);
                 }
             }
-            Err(e) => {
-                tracing::error!("Ingest did not start: {}", e);
-                service_handle.set_start_error(Some(
-                    "Ingest did not start: FFmpeg was not found. Press Download at the top of the \
-                     web UI, then Start."
-                        .into(),
-                ));
-            }
+            Err(e) => service_handle.record_start_failure(StartBlock::Toolchain, &e),
         }
     }
 
@@ -555,7 +547,7 @@ fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
 /// Why the ingest did not start with the service, and where to change it.
 fn ingest_refusal(reason: &str, config_path: &std::path::Path) -> String {
     format!(
-        "Ingest did not start: {reason}. Change it in the web UI, Configuration, and press Start, \
+        "{reason}. Change it in the web UI, Configuration, and press Start, \
          or in {} and restart the service.",
         config_path.display()
     )
