@@ -130,10 +130,13 @@ Invoke-FFmpeg -Arguments @(
 $intlTff = Join-Path $FixturesDir "interlaced_tff.mp4"
 Invoke-FFmpeg -Arguments @(
     "-y", "-hide_banner", "-loglevel", "error",
-    "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25",
+    "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=50",
     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
     "-t", "5.0",
-    "-c:v", "libx264", "-flags", "+ilme+ildct", "-top", "1", "-pix_fmt", "yuv420p",
+    # Real fields (50p woven to 50i): progressive frames flagged interlaced are
+    # detected as progressive and get profile A.
+    "-vf", "interlace=scan=tff",
+    "-c:v", "libx264", "-flags", "+ilme+ildct", "-pix_fmt", "yuv420p",
     "-c:a", "aac",
     $intlTff
 ) -OutputFile $intlTff
