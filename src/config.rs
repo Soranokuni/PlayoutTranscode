@@ -292,6 +292,47 @@ pub fn is_loopback_bind(bind_address: &str) -> bool {
     }
 }
 
+/// Refuse a listener that would open the API to the network without a usable
+/// token (F-02).
+///
+/// One rule with three callers: `validate()` for a config arriving through the
+/// API, `app::run_service` before anything is opened, and the server right
+/// before it binds. Only the first existed, and the service serves its API even
+/// when `validate()` fails, so a hand-edited `0.0.0.0` was open to the LAN.
+///
+/// Never puts the token in the message.
+pub fn check_exposed_bind(bind_address: &str, api_token: &str) -> Result<(), String> {
+    if is_loopback_bind(bind_address) {
+        return Ok(());
+    }
+    if api_token.trim().is_empty() {
+        return Err(format!(
+            "server.bind_address '{}' is not a loopback address, so other computers can reach \
+             the service, and server.api_token is not set",
+            bind_address
+        ));
+    }
+    check_api_token(api_token)
+}
+
+/// The rules for a token that is set, on any bind address.
+fn check_api_token(api_token: &str) -> Result<(), String> {
+    let t = api_token.trim();
+    if t.len() < MIN_API_TOKEN_LEN {
+        return Err(format!(
+            "server.api_token must be at least {} characters",
+            MIN_API_TOKEN_LEN
+        ));
+    }
+    if t.len() != api_token.len() {
+        return Err("server.api_token must not have leading or trailing whitespace".into());
+    }
+    if !t.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("server.api_token must be printable ASCII with no spaces".into());
+    }
+    Ok(())
+}
+
 fn default_web_port() -> u16 {
     4353
 }
@@ -887,6 +928,26 @@ impl Default for AppConfig {
     }
 }
 
+/// A `toml` error without the source line it quotes.
+///
+/// That line can be the one with the API token, for instance when the quotes
+/// around it were forgotten, and this text reaches the console and the Windows
+/// Event Log. For the token's own line even the short message is left out: it
+/// may name the value it did not like.
+fn describe_parse_error(content: &str, e: &toml::de::Error) -> String {
+    let Some(span) = e.span() else {
+        return e.message().to_string();
+    };
+    let before = &content.as_bytes()[..span.start.min(content.len())];
+    let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+    let source = content.lines().nth(line - 1).unwrap_or("");
+    if source.contains("api_token") {
+        format!("line {line}: the value of api_token must be text in double quotes, on one line")
+    } else {
+        format!("line {line}: {}", e.message().replace('\n', ", "))
+    }
+}
+
 impl AppConfig {
     /// Returns effective AudioPolicy derived in-memory or from explicit V2 settings.
     pub fn effective_audio_policy(&self) -> AudioPolicy {
@@ -1133,8 +1194,13 @@ impl AppConfig {
         let content = fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config '{}': {}", config_path.display(), e))?;
 
-        let config: AppConfig = toml::from_str(&content)
-            .map_err(|e| format!("Failed to parse config '{}': {}", config_path.display(), e))?;
+        let config: AppConfig = toml::from_str(&content).map_err(|e| {
+            format!(
+                "Failed to parse config '{}': {}",
+                config_path.display(),
+                describe_parse_error(&content, &e)
+            )
+        })?;
 
         // serde ignores unknown fields silently, so a typo or a section copied
         // from out-of-date documentation left an operator with a config file
@@ -1249,26 +1315,10 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), String> {
         // Binding anywhere other than loopback exposes every mutating route to
         // the LAN, so it is allowed only with an API token set (F-02).
-        if !is_loopback_bind(&self.server.bind_address) && self.server.api_token.trim().is_empty() {
-            return Err(format!(
-                "server.bind_address '{}' is not a loopback address; a non-loopback bind                  requires server.api_token (run `PlayoutTranscode gen-token`)",
-                self.server.bind_address
-            ));
-        }
+        check_exposed_bind(&self.server.bind_address, &self.server.api_token)
+            .map_err(|e| format!("{e} (run `PlayoutTranscode gen-token`)"))?;
         if !self.server.api_token.is_empty() {
-            let t = self.server.api_token.trim();
-            if t.len() < MIN_API_TOKEN_LEN {
-                return Err(format!(
-                    "server.api_token must be at least {} characters",
-                    MIN_API_TOKEN_LEN
-                ));
-            }
-            if t.len() != self.server.api_token.len() {
-                return Err("server.api_token must not have leading or trailing whitespace".into());
-            }
-            if !t.chars().all(|c| c.is_ascii_graphic()) {
-                return Err("server.api_token must be printable ASCII with no spaces".into());
-            }
+            check_api_token(&self.server.api_token)?;
         }
         for origin in &self.server.allowed_origins {
             if !origin.starts_with("http://") && !origin.starts_with("https://") {
@@ -1813,6 +1863,22 @@ mod bind_tests {
         cfg.server.bind_address = "127.0.0.1".into();
         assert!(cfg.validate().is_ok(), "loopback bind must validate");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Loopback installs start as they always did: a token the API would now
+    /// refuse to store is still theirs to use.
+    #[test]
+    fn a_loopback_bind_is_never_refused_at_startup() {
+        for bind in ["127.0.0.1", "::1", "localhost"] {
+            for token in ["", "short", " padded token "] {
+                assert!(check_exposed_bind(bind, token).is_ok(), "{bind} {token:?}");
+            }
+        }
+        for bind in ["0.0.0.0", "::", "192.168.1.10", "media-pc", ""] {
+            assert!(check_exposed_bind(bind, "").is_err(), "{bind:?}");
+            assert!(check_exposed_bind(bind, "short").is_err(), "{bind:?}");
+            assert!(check_exposed_bind(bind, &gen_api_token()).is_ok(), "{bind:?}");
+        }
     }
 
     #[test]

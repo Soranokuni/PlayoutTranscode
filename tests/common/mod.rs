@@ -211,6 +211,33 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
     }
 }
 
+/// `ServerDeps` over an existing server's registry and queue, for tests that
+/// start a second listener themselves.
+pub fn deps_for(s: &TestServer, config: impl FnOnce(&mut AppConfig)) -> ServerDeps {
+    let mut cfg = AppConfig::default();
+    cfg.paths.watch_folder = s.watch_dir.to_string_lossy().to_string();
+    cfg.paths.target_folder = s.target_dir.to_string_lossy().to_string();
+    config(&mut cfg);
+    ServerDeps {
+        jobs: s.jobs.clone(),
+        config: cfg,
+        toolchain_status: ToolchainStatus {
+            ffmpeg_found: true,
+            ffprobe_found: true,
+            ffmpeg_version: Some("test".into()),
+            ffprobe_version: Some("test".into()),
+            bundled: false,
+            bin_dir: s.root.join("bin").to_string_lossy().to_string(),
+            ffmpeg_sha256: None,
+            ffprobe_sha256: None,
+            ffmpeg_path: None,
+        },
+        service_handle: s.service_handle.clone(),
+        web_ui_dir: s.web_ui_dir.clone(),
+        pool: s.pool.clone(),
+    }
+}
+
 impl TestServer {
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)

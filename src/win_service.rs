@@ -84,6 +84,45 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
+/// Write one error to the Windows Application log.
+///
+/// Best effort. The event source is not registered (that needs HKLM, so it is
+/// the installer's job), and Event Viewer then prints a line about a missing
+/// description above our text; the text itself is always shown.
+fn report_to_event_log(message: &str) {
+    use windows_sys::Win32::System::EventLog::{
+        DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
+    };
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let source = wide(SERVICE_NAME);
+    let text = wide(message);
+    let strings = [text.as_ptr()];
+    // SAFETY: both buffers are NUL-terminated and outlive the calls, the string
+    // array holds exactly the one pointer announced, and the handle is closed.
+    unsafe {
+        let handle = RegisterEventSourceW(std::ptr::null(), source.as_ptr());
+        if handle.is_null() {
+            return;
+        }
+        ReportEventW(
+            handle,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            std::ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            std::ptr::null(),
+        );
+        DeregisterEventSource(handle);
+    }
+}
+
 fn service_body() -> Result<(), String> {
     let shutdown = ShutdownToken::new();
 
@@ -171,8 +210,16 @@ fn service_body() -> Result<(), String> {
         Ok(()) => ServiceExitCode::Win32(0),
         Err(e) => {
             tracing::error!("Service exited with an error: {}", e);
+            // The log files may be exactly what failed, and `services.msc` only
+            // shows a stopped service, so say why where Windows admins look.
+            report_to_event_log(&format!("PlayoutTranscode stopped: {e}"));
             // A service-specific code, so `sc query` distinguishes "we stopped"
             // from "Windows could not start us".
+            //
+            // This does not put the service in a restart loop. The recovery
+            // actions the installer sets fire when the process dies without
+            // reporting `Stopped`; a reported error triggers them only with
+            // `sc failureflag <name> 1`, which the installer must not set.
             ServiceExitCode::ServiceSpecific(1)
         }
     };

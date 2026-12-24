@@ -213,7 +213,9 @@ The data directory may not be used as the watch or target folder.
 > **Security warning.** `bind_address` must be a loopback address (`127.0.0.1`,
 > `::1` or `localhost`) unless `server.api_token` is set. Binding to `0.0.0.0`
 > without a token would expose every mutating route — config changes, library
-> purge, service stop — to the whole LAN, so it is rejected at startup.
+> purge, service stop — to the whole LAN, so the service refuses to start. The
+> reason and the fix are in the log, and in the Windows Event Log (Application)
+> when it runs as a service.
 > Generate a token with `PlayoutTranscode gen-token`; it is required on every
 > `/api/**` call except `GET /api/health` and `GET /api/v2/health`.
 

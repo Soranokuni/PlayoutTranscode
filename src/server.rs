@@ -62,6 +62,11 @@ pub async fn run_server_with_shutdown(
     deps: ServerDeps,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), String> {
+    // `run_service` has already refused this. Checked again where the socket is
+    // opened, so no other caller can put an unauthenticated API on the network.
+    crate::config::check_exposed_bind(bind_address, &deps.config.server.api_token)
+        .map_err(|e| format!("Refusing to listen: {}", e))?;
+
     let addr = format!("{}:{}", bind_address, port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
