@@ -1044,12 +1044,11 @@ pub fn stop_processing(handle: &ServiceHandle) {
     handle.kill_active_ffmpeg();
     handle.add_log("info", "Service stop requested");
 
-    match worker {
-        Some(worker) => spawn_reaper(handle.clone(), generation, worker, exit),
-        // The start is still going on. It finds out by itself, at
-        // `install_channels` or `install_worker`, and says `Stopped` when it
-        // has unwound; before that a second start could overlap it.
-        None => {}
+    // Without a worker the start is still going on. It finds out by itself, at
+    // `install_channels` or `install_worker`, and says `Stopped` when it has
+    // unwound; before that a second start could overlap it.
+    if let Some(worker) = worker {
+        spawn_reaper(handle.clone(), generation, worker, exit);
     }
 }
 
