@@ -5,5 +5,10 @@ written from this list.
 
 ## 4.0.0
 
+- **Upgrade note.** If `bind_address` is not `127.0.0.1` and there is no API token, the service no
+  longer starts. The log and the Windows Event Log (Application) say why. Either run
+  `PlayoutTranscode gen-token` and enter the token in Aether and in the web UI, or set
+  `bind_address = "127.0.0.1"` when everything is on one PC.
+
 - The service version is shown at the top of the web UI, next to the name. The transcoder and
   Aether carry the same number when they were tested together.

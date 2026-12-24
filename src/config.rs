@@ -292,6 +292,47 @@ pub fn is_loopback_bind(bind_address: &str) -> bool {
     }
 }
 
+/// Refuse a listener that would open the API to the network without a usable
+/// token (F-02).
+///
+/// One rule with three callers: `validate()` for a config arriving through the
+/// API, `app::run_service` before anything is opened, and the server right
+/// before it binds. Only the first existed, and the service serves its API even
+/// when `validate()` fails, so a hand-edited `0.0.0.0` was open to the LAN.
+///
+/// Never puts the token in the message.
+pub fn check_exposed_bind(bind_address: &str, api_token: &str) -> Result<(), String> {
+    if is_loopback_bind(bind_address) {
+        return Ok(());
+    }
+    if api_token.trim().is_empty() {
+        return Err(format!(
+            "server.bind_address '{}' is not a loopback address, so other computers can reach \
+             the service, and server.api_token is not set",
+            bind_address
+        ));
+    }
+    check_api_token(api_token)
+}
+
+/// The rules for a token that is set, on any bind address.
+fn check_api_token(api_token: &str) -> Result<(), String> {
+    let t = api_token.trim();
+    if t.len() < MIN_API_TOKEN_LEN {
+        return Err(format!(
+            "server.api_token must be at least {} characters",
+            MIN_API_TOKEN_LEN
+        ));
+    }
+    if t.len() != api_token.len() {
+        return Err("server.api_token must not have leading or trailing whitespace".into());
+    }
+    if !t.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("server.api_token must be printable ASCII with no spaces".into());
+    }
+    Ok(())
+}
+
 fn default_web_port() -> u16 {
     4353
 }
@@ -1249,26 +1290,10 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), String> {
         // Binding anywhere other than loopback exposes every mutating route to
         // the LAN, so it is allowed only with an API token set (F-02).
-        if !is_loopback_bind(&self.server.bind_address) && self.server.api_token.trim().is_empty() {
-            return Err(format!(
-                "server.bind_address '{}' is not a loopback address; a non-loopback bind                  requires server.api_token (run `PlayoutTranscode gen-token`)",
-                self.server.bind_address
-            ));
-        }
+        check_exposed_bind(&self.server.bind_address, &self.server.api_token)
+            .map_err(|e| format!("{e} (run `PlayoutTranscode gen-token`)"))?;
         if !self.server.api_token.is_empty() {
-            let t = self.server.api_token.trim();
-            if t.len() < MIN_API_TOKEN_LEN {
-                return Err(format!(
-                    "server.api_token must be at least {} characters",
-                    MIN_API_TOKEN_LEN
-                ));
-            }
-            if t.len() != self.server.api_token.len() {
-                return Err("server.api_token must not have leading or trailing whitespace".into());
-            }
-            if !t.chars().all(|c| c.is_ascii_graphic()) {
-                return Err("server.api_token must be printable ASCII with no spaces".into());
-            }
+            check_api_token(&self.server.api_token)?;
         }
         for origin in &self.server.allowed_origins {
             if !origin.starts_with("http://") && !origin.starts_with("https://") {

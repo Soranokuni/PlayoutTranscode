@@ -95,7 +95,7 @@ pub async fn run_service(
 ) -> Result<()> {
     use std::path::PathBuf;
 
-    let (app_config, _config_path) = config::AppConfig::load(config_path_override.as_deref())
+    let (app_config, config_path) = config::AppConfig::load(config_path_override.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to load configuration: {}", e))?;
 
     // The UI log panel is one of the four sinks, so the handle has to exist
@@ -110,6 +110,18 @@ pub async fn run_service(
         },
         service_handle.clone(),
     );
+
+    // Before anything is opened or claimed, so a refused start leaves the
+    // installation exactly as it was. The message has to carry the whole fix:
+    // a station that already runs this way meets it on its first start after
+    // an upgrade.
+    if let Err(reason) =
+        config::check_exposed_bind(&app_config.server.bind_address, &app_config.server.api_token)
+    {
+        let message = open_bind_refusal(&reason, &config_path);
+        tracing::error!("{}", message);
+        return Err(anyhow::anyhow!("{}", message));
+    }
 
     // Before the database is opened and before the watcher can exist: a second
     // instance on the same data directory means two watchers on one folder and
@@ -505,6 +517,20 @@ pub async fn run_service(
     tracing::info!("Shutdown complete");
 
     Ok(())
+}
+
+/// What the operator reads when the start is refused, in the log, on the console
+/// and in the Windows Event Log. Nobody is at the web UI to explain it: there is
+/// none until this is fixed.
+fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
+    let path = config_path.display();
+    format!(
+        "Refusing to start: {reason}. Nothing was changed. To fix it, do one of these and start \
+         the service again. (1) If Aether or a browser on another computer uses this service, \
+         run: PlayoutTranscode gen-token --config \"{path}\" and enter the token it prints in \
+         Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
+         bind_address = \"127.0.0.1\" under [server]."
+    )
 }
 
 /// Fail recovered jobs whose source file has since disappeared.

@@ -298,6 +298,32 @@ level = "info"
     } else {
         Fail "media_assets.db is missing -- LocalService could not write to $dataDir"
     }
+
+    # A bind address open to the network with no token is refused at startup.
+    # What only the real SCM can show: the refusal must end as STOPPED with an
+    # error code, reach the Event Log, and not set off the restart actions
+    # registered above (the first would fire after 5 s).
+    Step "Checking that an open bind without a token is refused, once"
+    $refusedAt = Get-Date
+    (Get-Content -LiteralPath $configPath -Raw).Replace('"127.0.0.1"', '"0.0.0.0"') |
+        Set-Content -LiteralPath $configPath -Encoding UTF8
+    & sc.exe start $ServiceName | Out-Null
+    Start-Sleep -Seconds 20
+    $query = & sc.exe query $ServiceName | Out-String
+    if ((Get-ServiceState $ServiceName) -eq "STOPPED" -and $query -match "SERVICE_EXIT_CODE\s+:\s+1\b") {
+        Pass "the service stopped by itself and reported an error"
+    } else {
+        Fail "the open bind was not refused: $query"
+    }
+    # Filtered here and not in the query: the source is not registered, and
+    # Get-WinEvent refuses a provider name it does not know.
+    $events = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$refusedAt} -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -eq 'PlayoutTranscode' })
+    if ($events.Count -eq 1 -and ($events[0].Properties.Value -join ' ') -match 'Refusing to start.*gen-token') {
+        Pass "the Event Log has the reason exactly once, so there was no restart loop"
+    } else {
+        Fail "expected one Event Log entry with the reason, found $($events.Count): $($events | ForEach-Object { $_.Properties.Value })"
+    }
 } finally {
     $keep = $KeepOnFailure -and $script:Failures.Count -gt 0
     if ($keep) {

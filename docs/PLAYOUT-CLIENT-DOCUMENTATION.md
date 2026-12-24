@@ -187,7 +187,8 @@ The moment they do, every `/api/**` call without the token returns
 
 They are *forced* to set one if they move the service off loopback:
 `bind_address` other than `127.0.0.1` is **refused at startup** unless a token
-is configured. That rule exists because the pre-remediation default bound
+is configured: the process exits before it opens the registry or a port, so a
+client sees "connection refused", not an error response. That rule exists because the pre-remediation default bound
 `0.0.0.0` with no authentication of any kind, which exposed purge and config
 writes to the whole LAN.
 
