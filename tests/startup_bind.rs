@@ -1,5 +1,5 @@
-//! The service refuses to start when it would open the API to the network
-//! without a token (T1, F-02).
+//! What the API token promises about the running process (T1, F-02): the service
+//! refuses to open the API to the network without one, and never logs it.
 //!
 //! `validate()` always said this was refused, and so did the README, but only
 //! the ingest loop asked it: the listener came up on `0.0.0.0` with every route
@@ -196,6 +196,64 @@ async fn an_open_bind_with_a_token_starts_and_serves() {
 
     assert!(healthy, "the service must start when a token is set");
     assert_eq!(statuses, [401, 200]);
+}
+
+/// `RUST_LOG=debug` is what a support session sets, and the request span used to
+/// carry the whole URI, token included, into files that get sent around.
+#[tokio::test]
+async fn a_token_in_the_url_never_reaches_the_log() {
+    let dir = temp_dir("token-log");
+    let port = free_port();
+    let config = write_config(&dir, port, "127.0.0.1", TOKEN);
+    let stdout_path = dir.join("stdout.txt");
+    let mut child = service(&dir, &config)
+        .env("RUST_LOG", "trace")
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn service");
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut statuses = Vec::new();
+    for _ in 0..200 {
+        if client.get(format!("{base}/api/health")).send().await.is_ok() {
+            for path in ["/api/events", "/api/v2/events", "/api/jobs", "/nowhere"] {
+                let r = client
+                    .get(format!("{base}{path}?token={TOKEN}"))
+                    .send()
+                    .await
+                    .expect("GET");
+                statuses.push(r.status().as_u16());
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The file writer runs on its own thread; the last request being there means
+    // the ones before it are too.
+    let mut log = String::new();
+    for _ in 0..50 {
+        log = log_text(&dir);
+        if log.contains("/nowhere") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let console = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The last one depends on whether a web UI build is present.
+    assert_eq!(statuses[..3], [200, 200, 401], "the requests must have run");
+    for (name, text) in [("log files", &log), ("console", &console)] {
+        assert!(text.contains("/api/v2/events"), "{name}: requests are still traced");
+        assert!(!text.contains(TOKEN), "{name}: the token was logged");
+        // With the "?": mio traces its own "token=Token(1)" on Linux.
+        assert!(!text.contains("?token="), "{name}: a query string was logged");
+    }
 }
 
 /// The second door: anything that starts the listener without `run_service`.

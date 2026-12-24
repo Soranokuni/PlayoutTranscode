@@ -10,6 +10,8 @@ written from this list.
   longer starts. The log and the Windows Event Log (Application) say why. Either run
   `PlayoutTranscode gen-token` and enter the token in Aether and in the web UI, or set
   `bind_address = "127.0.0.1"` when everything is on one PC.
+- Scripts that put the API token in the URL (`?token=`) stop working, except for the event stream:
+  send it in the `X-Api-Token` header. The token is never written to the log.
 
 - The service version is shown at the top of the web UI, next to the name. The transcoder and
   Aether carry the same number when they were tested together.
