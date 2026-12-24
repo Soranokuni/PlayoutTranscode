@@ -63,6 +63,7 @@ fn service_logging_writes_json_files_and_feeds_the_ui_panel() {
         status = 200u64,
         "destructive operation"
     );
+    tracing::info!(target: "audit", op = "PUT", path = "/api/assets/x/trim", "change");
 
     // Dropping the guards flushes the non-blocking writer threads.
     drop(guards);
@@ -96,7 +97,11 @@ fn service_logging_writes_json_files_and_feeds_the_ui_panel() {
         "non-audit events leaked into the audit log:\n{audit_log}"
     );
 
+    assert!(audit_log.contains("/api/assets/x/trim"), "{audit_log}");
+
     let ui = handle.get_logs().join("\n");
+    // A day of trims would push the errors out of the panel.
+    assert!(!ui.contains("/api/assets/x/trim"), "{ui}");
     assert!(
         ui.contains("encoder exited with status 1"),
         "the UI panel did not receive the ERROR event:\n{ui}"

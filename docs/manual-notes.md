@@ -13,6 +13,12 @@ written from this list.
 - When the service is on the network, it answers to its IP address and to the PC's own name. If
   Aether or a browser reaches it by another name and gets error 421, add that name to
   `allowed_hosts` under `[server]` in `config.toml` and restart the service.
+- `logs/audit.log.<date>` now records every change made through the service (trim, rating, rename,
+  move, settings), not only deletions: when, from which computer, and what was set. It is written
+  whatever `logging.level` says.
+- The ffmpeg and ffprobe paths can be changed only in `config.toml` on the service's PC. Stop the
+  service, edit the file, start the service. A change made by hand while it runs is lost if somebody
+  saves settings from the web UI.
 - A web UI tab that has no token, or a wrong one, now stops asking the service and waits for you to
   enter it.
 - A web page from another site can no longer change anything in the service. Reload web UI tabs that

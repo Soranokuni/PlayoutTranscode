@@ -272,12 +272,13 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         ));
 
     // Layers run outermost-last, so a request is seen by: concurrency limit,
-    // tracing, Host guard, CORS, client header, token, confirmation, then the
-    // route.
+    // tracing, Host guard, CORS, client header, token, confirmation, audit, then
+    // the route. Audit is innermost, so it records changes and not refusals.
     Router::new()
         .merge(events)
         .merge(timed)
         .fallback(serve_spa)
+        .layer(axum::middleware::from_fn(audit_changes))
         .layer(axum::middleware::from_fn(require_confirmation))
         .layer(axum::middleware::from_fn(move |req, next| {
             require_token(api_token.clone(), failed_attempts.clone(), req, next)
@@ -314,7 +315,7 @@ fn request_span(req: &axum::extract::Request) -> tracing::Span {
 /// Which library change a successful mutating request made, if any.
 ///
 /// Returns the asset uuid when the route names exactly one asset, and
-/// `Some(None)` for a change that can touch many (folders, batch, the recycle
+/// `Some(None)` for a change that can touch many (folders, the recycle
 /// bin). `None` for anything that is not a library mutation.
 fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Option<String>> {
     use axum::http::Method;
@@ -337,8 +338,11 @@ fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Optio
     }
     match section {
         "assets" => match parts.next() {
-            // `/assets/batch` edits many rows at once.
-            Some("batch") | None => Some(None),
+            // `POST /assets/batch` only reads. It used to be announced as a
+            // change, so every rundown Aether resolved made each open web UI
+            // fetch the whole library again.
+            Some("batch") => None,
+            None => Some(None),
             Some(uuid) if is_canonical_uuid(uuid) => Some(Some(uuid.to_string())),
             Some(_) => None,
         },
@@ -719,26 +723,199 @@ async fn require_confirmation(
             .into_response();
     }
 
+    next.run(req).await
+}
+
+/// Request fields the audit log may show. A list of what is allowed, so that a
+/// field somebody adds later, or sends by mistake, stays out until it is known
+/// not to be a secret.
+const AUDIT_FIELDS: &[&str] = &[
+    "folder_path",
+    "virtual_folder",
+    "target_folder",
+    "fallback_to_root",
+    "display_name",
+    "trim_in_ms",
+    "trim_out_ms",
+    "rating",
+    "tp",
+    "color",
+    "policy",
+    "max_age_days",
+    "input_path",
+    "delete_file",
+    "state",
+];
+
+/// Longest value the audit log shows. The names are user text.
+const AUDIT_VALUE_CHARS: usize = 200;
+
+/// A handler's own account of what changed, for the audit line. Only `PUT
+/// /config` needs one: its body can hold anything, so it is not quoted.
+#[derive(Clone)]
+struct AuditDetail(String);
+
+/// `key=value` for the audit line. JSON quoting keeps control characters in a
+/// name from forging a second line on the console.
+fn audit_pair(key: &str, value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) if s.chars().count() > AUDIT_VALUE_CHARS => {
+            let cut: String = s.chars().take(AUDIT_VALUE_CHARS).collect();
+            format!("{key}={}...", serde_json::Value::from(cut))
+        }
+        v => format!("{key}={v}"),
+    }
+}
+
+/// Same rule as axum's `Json`, so that no body it accepts goes unnoticed.
+fn is_json_body(headers: &header::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .and_then(|v| v.strip_prefix("application/").map(str::to_string))
+        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+}
+
+/// One audit line, written when it goes out of scope.
+///
+/// On drop, because hyper drops the whole request when the client hangs up. A
+/// trim may be in the registry by then, with only its sidecar still to write,
+/// and the change must not go unrecorded for want of somebody to answer.
+struct AuditRecord {
+    method: axum::http::Method,
+    path: String,
+    remote: String,
+    client: String,
+    detail: Vec<String>,
+    destructive: bool,
+    /// `None` until there is a response.
+    status: Option<u16>,
+}
+
+impl Drop for AuditRecord {
+    fn drop(&mut self) {
+        let status = self.status.unwrap_or_else(|| {
+            // 499 is what nginx logs for a client that hung up.
+            let (status, cause) = if std::thread::panicking() {
+                (500, "handler_panicked")
+            } else {
+                (499, "client_left_before_the_answer")
+            };
+            self.detail
+                .push(format!("{cause}: may be done, in part or not at all"));
+            status
+        });
+        let detail = self.detail.join(" ");
+        // `op`, `path`, `remote_addr` and `status` are documented; the rest is
+        // new.
+        macro_rules! record {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    target: "audit",
+                    op = %self.method,
+                    path = %self.path,
+                    remote_addr = %self.remote,
+                    status,
+                    client = %self.client,
+                    detail = %detail,
+                    $message
+                )
+            };
+        }
+        if self.destructive {
+            record!(warn, "destructive operation");
+        } else {
+            record!(info, "change");
+        }
+    }
+}
+
+/// Longest wait for the body of a change. The body is read before the request
+/// gets to `TimeoutLayer`, which would otherwise have been the limit.
+const BODY_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    REQUEST_TIMEOUT
+};
+
+/// Write one line on the `audit` target for every change that reached a route.
+///
+/// Only destructive operations were recorded, so "who moved this trim" had no
+/// answer. Those keep their message and level, which also puts them in the web
+/// UI's log panel; the rest are `INFO` and go to the file only.
+async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::Method;
+    let path = req.uri().path().to_string();
+    let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch");
+    if reads || !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+
     let method = req.method().clone();
-    let remote = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let destructive = is_destructive(&method, &path);
+    let remote = peer_addr(&req).map_or_else(|| "unknown".to_string(), |a| a.to_string());
+    let client: String = req
+        .headers()
+        .get(CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect();
 
+    let mut detail: Vec<String> = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| AUDIT_FIELDS.contains(k))
+        .map(|(k, v)| format!("{k}={}", v.chars().take(AUDIT_VALUE_CHARS).collect::<String>()))
+        .collect();
+
+    // JSON bodies only: they are small and capped, and a future upload must not
+    // be held in memory for the sake of a log line.
+    let req = if is_json_body(req.headers()) {
+        let (parts, body) = req.into_parts();
+        let read = axum::body::to_bytes(body, MAX_BODY_BYTES);
+        let bytes = match tokio::time::timeout(BODY_TIMEOUT, read).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(serde_json::Value::Object(map)) => detail.extend(
+                AUDIT_FIELDS
+                    .iter()
+                    .filter_map(|k| Some((k, map.get(*k)?)))
+                    .filter(|(_, v)| !v.is_object() && !v.is_array() && !v.is_null())
+                    .map(|(k, v)| audit_pair(k, v)),
+            ),
+            Ok(serde_json::Value::Null) => {}
+            _ if bytes.is_empty() => {}
+            _ => detail.push("body_not_shown".into()),
+        }
+        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))
+    } else {
+        req
+    };
+
+    let mut record = AuditRecord {
+        method,
+        path,
+        remote,
+        client,
+        detail,
+        destructive,
+        status: None,
+    };
     let response = next.run(req).await;
-
-    // One structured line per destructive operation, on a dedicated target so
-    // T2-3 can route it to its own sink and the UI log bridge can surface it.
-    tracing::warn!(
-        target: "audit",
-        op = %method,
-        path = %path,
-        remote_addr = %remote,
-        status = response.status().as_u16(),
-        "destructive operation"
-    );
-
+    if let Some(AuditDetail(d)) = response.extensions().get() {
+        record.detail.push(d.clone());
+    }
+    record.status = Some(response.status().as_u16());
     response
 }
 
@@ -2100,7 +2277,23 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         config.retry_policy_v2 = Some(rp);
         saw_v2 = true;
     }
-    if let Some(tp) = body.toolchain_policy {
+    if let Some(mut tp) = body.toolchain_policy {
+        // The paths name a program this service runs, so whoever can reach the
+        // API must not be the one to choose it. Sending back the value that was
+        // read is fine; leaving it out means "keep", not "clear".
+        let on_disk = current.effective_toolchain_policy();
+        for (key, sent, kept) in [
+            ("ffmpeg_path", &mut tp.ffmpeg_path, on_disk.ffmpeg_path),
+            ("ffprobe_path", &mut tp.ffprobe_path, on_disk.ffprobe_path),
+        ] {
+            if sent.is_some() && *sent != kept {
+                return Err(format!(
+                    "toolchain_policy.{key} can be changed only in config.toml, on the computer \
+                     that runs the service"
+                ));
+            }
+            *sent = kept;
+        }
         config.toolchain_policy = Some(tp);
         saw_v2 = true;
     }
@@ -2111,6 +2304,31 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
     config.initialized = true;
     config.validate()?;
     Ok(config)
+}
+
+/// The settings that differ between two configs, as `section.key=value`.
+///
+/// The `[server]` section is named but its values are not shown: the API token
+/// lives there.
+fn config_changes(old: &AppConfig, new: &AppConfig) -> String {
+    fn walk(prefix: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
+        if let serde_json::Value::Object(map) = b {
+            for (k, v) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                walk(&key, a.get(k).unwrap_or(&serde_json::Value::Null), v, out);
+            }
+        } else if a != b {
+            out.push(if prefix.starts_with("server.") {
+                prefix.to_string()
+            } else {
+                audit_pair(prefix, b)
+            });
+        }
+    }
+    let json = |c| serde_json::to_value(c).unwrap_or_default();
+    let mut out = Vec::new();
+    walk("", &json(old), &json(new), &mut out);
+    out.join(" ")
 }
 
 async fn put_config(
@@ -2139,8 +2357,13 @@ async fn put_config(
             .into_response();
     }
 
+    let detail = AuditDetail(config_changes(&current, &patched));
     *state.config.lock() = patched;
-    Json(serde_json::json!({"success": true})).into_response()
+    (
+        axum::Extension(detail),
+        Json(serde_json::json!({"success": true})),
+    )
+        .into_response()
 }
 
 async fn get_toolchain_status(State(state): State<ServerState>) -> Json<ToolchainStatus> {
@@ -4158,6 +4381,134 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Audit lines written while `run` runs, as `(status, detail)`.
+    async fn audited<F: std::future::Future>(run: F) -> (F::Output, Vec<(u64, String)>) {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = {
+            let _scope = tracing::subscriber::set_default(subscriber);
+            run.await
+        };
+        let text = String::from_utf8(sink.0.lock().clone()).unwrap();
+        let lines = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|l| l["target"] == "audit")
+            .map(|l| {
+                let f = &l["fields"];
+                (f["status"].as_u64().unwrap(), f["detail"].as_str().unwrap().to_string())
+            })
+            .collect();
+        (out, lines)
+    }
+
+    fn audited_router(work: std::time::Duration) -> Router {
+        Router::new()
+            .route(
+                "/api/x",
+                axum::routing::put(move || async move {
+                    tokio::time::sleep(work).await;
+                    StatusCode::OK
+                }),
+            )
+            .layer(axum::middleware::from_fn(audit_changes))
+    }
+
+    fn change(content_type: &str, body: axum::body::Body) -> axum::extract::Request {
+        axum::http::Request::put("/api/x")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(body)
+            .unwrap()
+    }
+
+    /// hyper drops the request when the client hangs up. The change may have
+    /// been made by then, so the line may not depend on an answer.
+    #[tokio::test]
+    async fn a_change_whose_client_went_away_is_still_audited() {
+        use tower::ServiceExt;
+        let app = audited_router(std::time::Duration::from_secs(60));
+        let req = change("application/json", r#"{"trim_in_ms": 40}"#.into());
+        let (_, lines) = audited(async {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), app.oneshot(req)).await;
+        })
+        .await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, 499);
+        assert!(lines[0].1.starts_with("trim_in_ms=40 "), "{lines:?}");
+    }
+
+    /// The body is read outside `TimeoutLayer`, so it needs its own limit.
+    #[tokio::test]
+    async fn a_body_that_never_arrives_does_not_hold_the_request_open() {
+        use tower::ServiceExt;
+        let app = audited_router(std::time::Duration::ZERO);
+        let stalled = axum::body::Body::from_stream(tokio_stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >());
+        let (response, lines) = audited(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.oneshot(change("application/json", stalled)),
+        ))
+        .await;
+        let response = response.expect("answered in time").unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(lines.is_empty(), "it never reached a route: {lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_panicked_is_not_blamed_on_the_client() {
+        use tower::ServiceExt;
+        async fn broken() {
+            panic!("expected by this test")
+        }
+        let app = Router::new()
+            .route("/api/x", axum::routing::put(broken))
+            .layer(axum::middleware::from_fn(audit_changes));
+        let req = change("application/json", "".into());
+        // `spawn_local` keeps the panic, and the log subscriber, on this thread.
+        let local = tokio::task::LocalSet::new();
+        let (joined, lines) = audited(
+            local.run_until(async { tokio::task::spawn_local(app.oneshot(req)).await }),
+        )
+        .await;
+        assert!(joined.unwrap_err().is_panic());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, 500);
+        assert!(lines[0].1.starts_with("handler_panicked"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn every_body_the_handlers_accept_leaves_a_trace_in_the_audit_line() {
+        use tower::ServiceExt;
+        for (content_type, body, detail) in [
+            ("application/json; charset=utf-8", r#"{"rating": "K"}"#, r#"rating="K""#),
+            ("application/vnd.x+json", r#"{"rating": "K"}"#, r#"rating="K""#),
+            ("Application/JSON", r#"{"rating": "K"}"#, r#"rating="K""#),
+            // serde takes a struct as an array too.
+            ("application/json", "[40,80]", "body_not_shown"),
+            ("application/json", "", ""),
+        ] {
+            let app = audited_router(std::time::Duration::ZERO);
+            let (_, lines) = audited(app.oneshot(change(content_type, body.into()))).await;
+            assert_eq!(lines, [(200, detail.to_string())], "{content_type} {body}");
+        }
+    }
+
     fn root() -> &'static Path {
         Path::new(if cfg!(windows) {
             r"C:\app\web-ui\dist"
@@ -4260,6 +4611,11 @@ mod tests {
                 "{p}"
             );
         }
+        assert_eq!(
+            asset_mutation_scope(&Method::POST, "/api/assets/batch"),
+            None,
+            "a read, whatever its method"
+        );
         assert_eq!(
             asset_mutation_scope(&Method::POST, "/api/v2/db/backup"),
             None

@@ -102,6 +102,43 @@ async fn every_uuid_route_is_guarded() {
     assert_eq!(r.status(), 422);
 }
 
+/// The paths name a program the service runs, so the API is not where they are
+/// set. A client that sends back what it read must keep working.
+#[tokio::test]
+async fn the_ffmpeg_paths_cannot_be_changed_through_the_api() {
+    let s = common::spawn_test_server_with(common::TestServerOptions {
+        config: Box::new(|c| {
+            c.toolchain_policy = Some(playout_transcode::config::ToolchainPolicy {
+                ffmpeg_path: Some("C:/tools/ffmpeg.exe".into()),
+                ..Default::default()
+            });
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    for (path, policy) in [
+        ("/api/config", json!({"ffmpeg_path": "C:/Users/Public/evil.exe"})),
+        ("/api/v2/config", json!({"ffprobe_path": "C:/Users/Public/evil.exe"})),
+        ("/api/config", json!({"ffmpeg_path": ""})),
+    ] {
+        let r = s.put_json_confirmed(path, json!({ "toolchain_policy": policy })).await;
+        assert_eq!(r.status(), 422, "{policy}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("config.toml"), "{body}");
+    }
+
+    let read = s.get_json("/api/config").await["toolchain_policy"].clone();
+    for policy in [read, json!({"verify_on_startup": false})] {
+        let r = s.put_json_confirmed("/api/config", json!({ "toolchain_policy": policy })).await;
+        assert_eq!(r.status(), 200, "{policy}");
+        let now = s.get_json("/api/config").await["toolchain_policy"].clone();
+        assert_eq!(now["ffmpeg_path"], "C:/tools/ffmpeg.exe", "{policy}");
+    }
+    let now = s.get_json("/api/config").await["toolchain_policy"].clone();
+    assert_eq!(now["verify_on_startup"], false);
+}
+
 #[tokio::test]
 async fn batch_body_ids_are_validated() {
     let s = spawn_test_server().await;
