@@ -47,7 +47,7 @@
       <div class="tb-link" :title="linkTitle">
         <span class="status-dot" :class="link === 'live' ? 'ok' : 'warn'" />
         <span :class="link === 'live' ? 'text-muted' : 'text-warning'" class="tb-link-label">
-          {{ link === 'live' ? 'Live' : 'Reconnecting' }}
+          {{ link === 'live' ? 'Live' : waitingForToken ? 'Waiting for token' : 'Reconnecting' }}
         </span>
       </div>
 
@@ -86,6 +86,8 @@ const props = defineProps<{
   serviceState?: string
   /** Whether the SSE stream is up. */
   link: LinkState
+  /** Updates are paused, on purpose, until an API token is entered. */
+  waitingForToken?: boolean
   /** A start/stop request is in flight. */
   busy?: boolean
   dl: boolean
@@ -148,6 +150,8 @@ const serviceTextClass = computed(() => {
 const linkTitle = computed(() =>
   props.link === 'live'
     ? 'Live: updates arrive over the event stream'
+    : props.waitingForToken
+    ? 'Paused until the API token is entered below'
     : 'The event stream is down; falling back to polling every 2 s',
 )
 

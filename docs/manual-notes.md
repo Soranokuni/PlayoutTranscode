@@ -13,6 +13,8 @@ written from this list.
 - When the service is on the network, it answers to its IP address and to the PC's own name. If
   Aether or a browser reaches it by another name and gets error 421, add that name to
   `allowed_hosts` under `[server]` in `config.toml` and restart the service.
+- A web UI tab that has no token, or a wrong one, now stops asking the service and waits for you to
+  enter it.
 - A web page from another site can no longer change anything in the service. Reload web UI tabs that
   were open during the upgrade.
 - Scripts that put the API token in the URL (`?token=`) stop working, except for the event stream:

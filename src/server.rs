@@ -245,6 +245,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         )
     };
     let cors = build_cors(&allowed_origins);
+    let failed_attempts = Arc::new(FailedAttempts::default());
 
     if api_token.is_empty() {
         tracing::info!("API token not set; loopback-only mode");
@@ -279,7 +280,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .fallback(serve_spa)
         .layer(axum::middleware::from_fn(require_confirmation))
         .layer(axum::middleware::from_fn(move |req, next| {
-            require_token(api_token.clone(), req, next)
+            require_token(api_token.clone(), failed_attempts.clone(), req, next)
         }))
         .layer(axum::middleware::from_fn(require_client_header))
         .layer(cors)
@@ -810,6 +811,70 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Wrong tokens one address may present per window before it gets a 429.
+///
+/// High enough that an Aether with a mistyped token, which polls the library
+/// every 30 s, keeps getting the 401 it knows how to explain.
+const MAX_FAILED_ATTEMPTS: u32 = 30;
+const FAILED_ATTEMPT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Addresses remembered at once. Bounds the memory a flood can use.
+const MAX_TRACKED_ADDRESSES: usize = 1024;
+
+/// Wrong tokens per client address, in fixed windows (PLAN §4.3).
+///
+/// It is consulted only after the token has been found wrong, so an address
+/// over the limit still gets in with the right one. Otherwise a browser tab
+/// with an old token would lock out the Aether on the same PC.
+#[derive(Default)]
+struct FailedAttempts {
+    seen: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+}
+
+impl FailedAttempts {
+    /// Count one wrong token. `Some(wait)` when the address is over the limit,
+    /// with the time until its window ends, and whether this one crossed it.
+    fn record(
+        &self,
+        ip: std::net::IpAddr,
+        now: std::time::Instant,
+    ) -> Option<(std::time::Duration, bool)> {
+        let ip = match ip.to_canonical() {
+            // One host owns a whole /64, so count that and not the address.
+            std::net::IpAddr::V6(v6) => {
+                std::net::Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into()
+            }
+            v4 => v4,
+        };
+        let fresh = |start: std::time::Instant| now.duration_since(start) < FAILED_ATTEMPT_WINDOW;
+        let mut seen = self.seen.lock();
+        if !seen.contains_key(&ip) && seen.len() >= MAX_TRACKED_ADDRESSES {
+            seen.retain(|_, (start, _)| fresh(*start));
+            if seen.len() >= MAX_TRACKED_ADDRESSES {
+                if let Some(oldest) = seen.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k) {
+                    seen.remove(&oldest);
+                }
+            }
+        }
+        let (start, count) = seen.entry(ip).or_insert((now, 0));
+        if !fresh(*start) {
+            (*start, *count) = (now, 0);
+        }
+        *count = count.saturating_add(1);
+        (*count > MAX_FAILED_ATTEMPTS).then(|| {
+            let wait = FAILED_ATTEMPT_WINDOW.saturating_sub(now.duration_since(*start));
+            (wait, *count == MAX_FAILED_ATTEMPTS + 1)
+        })
+    }
+}
+
+/// The address a request came from, when the listener recorded it.
+fn peer_addr(req: &axum::extract::Request) -> Option<std::net::SocketAddr> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0)
+}
+
 /// Require `server.api_token` on every `/api/**` request except the health
 /// endpoints.
 ///
@@ -818,6 +883,7 @@ fn percent_decode(s: &str) -> String {
 /// takeover, library purge, service stop (F-02).
 async fn require_token(
     expected: Arc<String>,
+    failed_attempts: Arc<FailedAttempts>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -836,6 +902,28 @@ async fn require_token(
         .map(|t| crate::config::tokens_match(&expected, t))
         .unwrap_or(false);
     if !ok {
+        // A request without a token guesses nothing: it is a tab from before
+        // the token was set, and it needs the 401 to know what to ask for.
+        let over_limit = provided
+            .and(peer_addr(&req))
+            .and_then(|peer| Some((peer, failed_attempts.record(peer.ip(), std::time::Instant::now())?)));
+        if let Some((peer, (wait, first))) = over_limit {
+            // Once per window: the point is to stop the flood, not to log it.
+            if first {
+                tracing::warn!("too many wrong API tokens from {}", peer.ip());
+            }
+            let secs = wait.as_secs() + 1;
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, secs.min(FAILED_ATTEMPT_WINDOW.as_secs()).to_string())],
+                Json(serde_json::json!({
+                    "error": "too_many_failed_attempts",
+                    "message": "Too many requests with a wrong API token from this address. \
+                                The right token is accepted at any time.",
+                })),
+            )
+                .into_response();
+        }
         // Never log the presented value.
         tracing::warn!("rejected unauthenticated request to {}", path);
         return (
@@ -4393,6 +4481,28 @@ mod tests {
         assert!(list.contains(&"http://[::1]:4353".to_string()));
         assert!(list.contains(&"http://localhost:5173".to_string()));
         assert!(!list.iter().any(|o| o.contains("evil")));
+    }
+
+    #[test]
+    fn failed_attempts_expire_and_stay_bounded() {
+        let f = FailedAttempts::default();
+        let t0 = std::time::Instant::now();
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            assert!(f.record(ip("192.168.1.5"), t0).is_none());
+        }
+        let (wait, first) = f.record(ip("192.168.1.5"), t0).expect("over the limit");
+        assert!(first && wait <= FAILED_ATTEMPT_WINDOW);
+        assert!(!f.record(ip("192.168.1.5"), t0).expect("still over").1);
+        // The same host over a dual-stack socket.
+        assert!(f.record(ip("::ffff:192.168.1.5"), t0).is_some());
+        assert!(f.record(ip("192.168.1.6"), t0).is_none(), "another address");
+        assert!(f.record(ip("192.168.1.5"), t0 + FAILED_ATTEMPT_WINDOW).is_none());
+
+        for i in 0..(MAX_TRACKED_ADDRESSES as u32 * 2) {
+            f.record(std::net::Ipv4Addr::from(0x0a00_0000 + i).into(), t0);
+        }
+        assert!(f.seen.lock().len() <= MAX_TRACKED_ADDRESSES);
     }
 
     #[test]

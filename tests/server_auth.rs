@@ -107,6 +107,89 @@ async fn query_token_is_accepted_for_sse() {
         .starts_with("text/event-stream"));
 }
 
+// ------------------------------------------------- failed-attempt limit (T1)
+
+async fn status_with(s: &common::TestServer, path: &str, token: Option<&str>) -> reqwest::Response {
+    let mut req = s.client().get(s.url(path));
+    if let Some(t) = token {
+        req = req.header("X-Api-Token", t);
+    }
+    req.send().await.expect("GET")
+}
+
+/// Everything here comes from 127.0.0.1, as a browser tab and Aether on the
+/// same PC do.
+#[tokio::test]
+async fn wrong_tokens_are_limited_and_the_right_one_always_passes() {
+    let s = authed_server().await;
+
+    let mut limited = None;
+    for n in 0..200 {
+        let r = status_with(&s, "/api/jobs", Some("wrong")).await;
+        if r.status() == 429 {
+            limited = Some((n, r));
+            break;
+        }
+        assert_eq!(r.status(), 401);
+    }
+    let (n, r) = limited.expect("a stream of wrong tokens must end in 429");
+    // Aether tells "wrong token" from the first 401, so there must be some.
+    assert!(n >= 10, "limited after only {n} attempts");
+    let wait: u64 = r
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .expect("Retry-After in seconds");
+    assert!((1..=60).contains(&wait), "{wait}");
+    let body: serde_json::Value = r.json().await.expect("json");
+    assert_eq!(body["error"], "too_many_failed_attempts");
+
+    // Aether, same address, right token: never affected, reads and changes.
+    for path in ["/api/v2/assets", "/api/assets", "/api/recycle-bin"] {
+        assert_eq!(status_with(&s, path, Some(TOKEN)).await.status(), 200, "{path}");
+    }
+    let r = s
+        .client()
+        .post(s.url("/api/assets/batch"))
+        .header("X-Api-Token", TOKEN)
+        .json(&json!([]))
+        .send()
+        .await
+        .expect("batch");
+    assert_eq!(r.status(), 200);
+
+    // Its success must not wipe the record of the one that is guessing.
+    assert_eq!(status_with(&s, "/api/jobs", Some("wrong")).await.status(), 429);
+    for path in ["/api/health", "/api/v2/health"] {
+        assert_eq!(status_with(&s, path, Some("wrong")).await.status(), 200, "{path}");
+    }
+}
+
+/// A tab somebody left open before a token was set polls every two seconds. It
+/// guesses nothing, so it spends nothing, and it keeps getting the 401 that
+/// makes the web UI ask for the token.
+#[tokio::test]
+async fn a_forgotten_tab_without_a_token_does_not_count() {
+    let s = authed_server().await;
+    for _ in 0..100 {
+        assert_eq!(status_with(&s, "/api/jobs", None).await.status(), 401);
+        assert_eq!(status_with(&s, "/api/health", None).await.status(), 200);
+    }
+    assert_eq!(status_with(&s, "/api/v2/assets", Some(TOKEN)).await.status(), 200);
+    // And a first typing mistake is still "wrong token", not "too many".
+    assert_eq!(status_with(&s, "/api/jobs", Some("typo")).await.status(), 401);
+}
+
+#[tokio::test]
+async fn health_never_counts_as_a_failed_attempt() {
+    let s = authed_server().await;
+    for _ in 0..100 {
+        assert_eq!(status_with(&s, "/api/v2/health", Some("wrong")).await.status(), 200);
+    }
+    assert_eq!(status_with(&s, "/api/jobs", Some("wrong")).await.status(), 401);
+}
+
 /// A URL ends up in browser history, proxy logs and screenshots. The stream is
 /// the one place that has no alternative; everywhere else a token in the URL is
 /// treated as no token at all.
