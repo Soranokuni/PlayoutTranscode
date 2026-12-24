@@ -1,6 +1,6 @@
 [package]
 name = "playout-transcode"
-version = "1.0.0"
+version = "4.0.0-alpha.0"
 edition = "2021"
 # Matches PlayOutVue (Aether). Checked with `cargo +1.95.0 check --all-targets`;
 # the dependency tree itself needs 1.89 (uuid). The build channel is pinned in
@@ -61,6 +61,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
 ] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 2
 
 [profile.release]
 panic = "unwind"

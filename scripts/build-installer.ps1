@@ -1,10 +1,15 @@
 param(
-    [string]$Version = "1.0.0",
+    # Printed only. Empty means the version in Cargo.toml.
+    [string]$Version = "",
     [string]$OutputDir = "$PSScriptRoot\..\dist\installer"
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath (Join-Path $PSScriptRoot "..")
+
+if (-not $Version) {
+    $Version = [regex]::Match((Get-Content -LiteralPath "Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+}
 
 Write-Host "=== PlayoutTranscode Installer Build ===" -ForegroundColor Cyan
 Write-Host "Version: $Version"

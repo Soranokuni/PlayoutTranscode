@@ -65,6 +65,10 @@ Route definitions: `src/server.rs:52-84`. `PUT /trim` and `PUT /rating` (correct
   "toolchain_ready": true, "service_running": false, "uptime_ms": 12345 }
 ```
 
+`version` is the service's release as a full semver string, pre-release part included
+(`4.0.0-alpha.0`). From 4.0.0 on, PlayOut and the service carry the same number when they were
+tested together, so compare the whole string.
+
 ## 4. Config payload — `GET/PUT /api/config` (`src/server.rs:177-244`)
 
 ```json

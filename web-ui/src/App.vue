@@ -8,6 +8,7 @@
       :link="linkState"
       :dl="downloading"
       :uptime="uptimeMs"
+      :version="health?.version"
       :busy="serviceBusy"
       @start="onStart"
       @stop="askStop"
@@ -401,7 +402,7 @@ const activeTab = ref('dashboard')
 
 const {
   jobs, assets, watchfolder, stats, config, toolchain,
-  serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs,
+  serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs, health,
   fetchConfig, putConfig, startService, stopService, waitForStopped, downloadFFmpeg,
   setLogPolling, clearLogs, retryJob, cancelJob, retryAllFailed, dismissJob, dismissFinishedJobs,
   trashAsset, purgeAsset, clearAssetVerdict,

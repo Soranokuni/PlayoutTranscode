@@ -5,7 +5,7 @@
 !include "FileFunc.nsh"
 
 !define PRODUCT_NAME "PlayoutTranscode"
-!define PRODUCT_VERSION "1.0.0"
+!define PRODUCT_VERSION "4.0.0-alpha.0"
 !define PRODUCT_PUBLISHER "PlayoutTranscode"
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
