@@ -4482,8 +4482,10 @@ mod tests {
         let req = change("application/json", "".into());
         // `spawn_local` keeps the panic, and the log subscriber, on this thread.
         let local = tokio::task::LocalSet::new();
-        let (joined, lines) =
-            audited(local.run_until(tokio::task::spawn_local(app.oneshot(req)))).await;
+        let (joined, lines) = audited(
+            local.run_until(async { tokio::task::spawn_local(app.oneshot(req)).await }),
+        )
+        .await;
         assert!(joined.unwrap_err().is_panic());
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].0, 500);
