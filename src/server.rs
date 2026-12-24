@@ -974,6 +974,21 @@ fn normalize_host_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// A computer name as clients send it in `Host`.
+///
+/// Windows allows a Greek computer name, but on the wire it is the `xn--` form,
+/// and comparing the two would make the service refuse its own name.
+fn host_name_on_the_wire(name: &str) -> String {
+    let name = normalize_host_name(name);
+    if name.is_ascii() {
+        return name;
+    }
+    reqwest::Url::parse(&format!("http://{name}/"))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or(name)
+}
+
 /// Which `Host` headers the service answers to.
 struct HostRules {
     port: u16,
@@ -1030,7 +1045,7 @@ impl HostRules {
 pub fn own_host_names() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |name: String| {
-        let name = normalize_host_name(name.trim());
+        let name = host_name_on_the_wire(name.trim());
         if !name.is_empty() && !out.contains(&name) {
             out.push(name);
         }
@@ -4378,6 +4393,13 @@ mod tests {
         assert!(list.contains(&"http://[::1]:4353".to_string()));
         assert!(list.contains(&"http://localhost:5173".to_string()));
         assert!(!list.iter().any(|o| o.contains("evil")));
+    }
+
+    #[test]
+    fn a_greek_computer_name_is_compared_as_clients_send_it() {
+        assert_eq!(host_name_on_the_wire("MEDIA-PC."), "media-pc");
+        let wire = host_name_on_the_wire("Εκπομπή");
+        assert!(wire.starts_with("xn--") && wire.is_ascii(), "{wire}");
     }
 
     #[test]
