@@ -555,6 +555,18 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
     for _ in 0..3 {
         answers.push(call("PUT", "/api/v2/host-hint", json!({"on_air": true, "headroom": "tight"})).await);
     }
+    let anonymous = {
+        let send = |method: reqwest::Method, path: &str| {
+            client
+                .request(method, format!("{base}{path}"))
+                .json(&json!({"on_air": false}))
+                .send()
+        };
+        [
+            send(reqwest::Method::PUT, "/api/v2/host-hint").await.unwrap().status().as_u16(),
+            send(reqwest::Method::POST, "/api/v2/host-hint/release").await.unwrap().status().as_u16(),
+        ]
+    };
     let live = call("POST", "/api/v2/host-hint/release", json!({})).await;
     // The save goes on behind the answer.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -564,7 +576,8 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
 
     let mut child = start();
     let after = call("GET", "/api/health", json!(null)).await.1["air_guard"].clone();
-    let released = call("POST", "/api/v2/host-hint/release", json!({})).await;
+    let too_soon = call("POST", "/api/v2/host-hint/release", json!({})).await;
+    let off = call("PUT", "/api/v2/host-hint", json!({"on_air": false})).await;
     let end = call("GET", "/api/v2/host-hint", json!(null)).await.1;
     let bad = call("PUT", "/api/v2/host-hint", json!({"headroom": "ok"})).await.0;
     let _ = child.kill();
@@ -584,9 +597,11 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
     assert_eq!((live.0, &live.1["error"]), (409, &json!("aether_is_on_air")));
     assert_eq!(after["mode"], "guarded", "{after}");
     assert_eq!(after["cpu_percent"], 20);
-    assert_eq!(after["contact_lost"], true);
+    assert_eq!(after["contact_lost"], false, "Aether has 15 s to be heard again");
     assert_eq!(after["cpu_limit"], if cfg!(windows) { "applied" } else { "refused" });
-    assert_eq!((released.0, &released.1["air_guard"]["mode"]), (200, &json!("normal")));
+    assert_eq!(anonymous, [401, 401]);
+    assert_eq!((too_soon.0, &too_soon.1["error"]), (409, &json!("aether_is_on_air")));
+    assert_eq!((off.0, &off.1["mode"]), (200, &json!("normal")));
     assert_eq!(end["on_air"], false);
     assert_eq!(bad, 422);
     // Three hints, one change, one line.

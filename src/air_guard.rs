@@ -112,13 +112,15 @@ impl AirGuard {
         self.enforce(&mut st);
     }
 
-    /// Continue where the previous run of the service was. Contact counts as
-    /// lost until Aether is heard again.
+    /// Continue where the previous run of the service was. Aether has the usual
+    /// time to be heard before contact counts as lost: it is most likely there,
+    /// on air, between two hints.
     pub fn restore(&self, saved: &str) {
         match serde_json::from_str::<Heard>(saved) {
             Ok(heard) => {
                 let mut st = self.state.lock();
                 st.heard = Some(heard);
+                st.last_hint = Some(Instant::now());
                 self.enforce(&mut st);
             }
             Err(e) => tracing::warn!("Saved on-air state is not readable, ignored: {}", e),
@@ -158,7 +160,7 @@ impl AirGuard {
         let changed = st.heard != Some(heard);
         st.heard = Some(heard);
         st.last_hint = Some(now);
-        if changed {
+        if changed || st.still_limited() {
             self.enforce(&mut st);
         }
         let enabled = st.settings.enabled;
@@ -211,10 +213,14 @@ impl AirGuard {
             "contact_lost": guarded && st.contact_lost(now),
             "cpu_percent": st.applied.map(|l| l.cpu_percent),
             // "refused": Windows did not take the CPU share; one job at a
-            // time, fewer threads and low priority are what is left.
-            "cpu_limit": st.applied.map(|_| {
-                if st.cpu_refused.is_some() { "refused" } else { "applied" }
-            }),
+            // time, fewer threads and low priority are what is left. "stuck":
+            // it did not take it back, and is asked again at the next hint.
+            "cpu_limit": match (st.applied, &st.cpu_refused) {
+                (Some(_), None) => Some("applied"),
+                (Some(_), Some(_)) => Some("refused"),
+                (None, Some(_)) => Some("stuck"),
+                (None, None) => None,
+            },
         })
     }
 
@@ -233,7 +239,7 @@ impl AirGuard {
                 threads: threads_for(crate::config::available_logical_cores(), percent),
             }
         });
-        if wanted == st.applied {
+        if wanted == st.applied && !st.still_limited() {
             return;
         }
         st.cpu_refused = (self.apply)(wanted).err();
@@ -249,7 +255,11 @@ impl AirGuard {
                 l.threads,
                 why
             ),
-            (None, _) => tracing::info!("On-air limit is off"),
+            (None, None) => tracing::info!("On-air limit is off"),
+            (None, Some(why)) => tracing::warn!(
+                "Aether is off air, but the CPU share could not be lifted: {}",
+                why
+            ),
         }
     }
 }
@@ -261,6 +271,11 @@ impl State {
         } else {
             Mode::Normal
         }
+    }
+
+    /// The limit is over and Windows did not take it off.
+    fn still_limited(&self) -> bool {
+        self.applied.is_none() && self.cpu_refused.is_some()
     }
 
     fn contact_lost(&self, now: Instant) -> bool {
@@ -304,12 +319,16 @@ impl SlotState {
 }
 
 /// Held for as long as a job runs.
-pub struct Slot(Slots);
+///
+/// `None` only in a slot that nobody took, which `hand_out` counts back itself.
+pub struct Slot(Option<Slots>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0 .0.lock().running -= 1;
-        self.0.hand_out();
+        if let Some(slots) = self.0.take() {
+            slots.0.lock().running -= 1;
+            slots.hand_out();
+        }
     }
 }
 
@@ -330,7 +349,7 @@ impl Slots {
         let free = st.has_room() && st.waiting.iter().all(|w| w.is_closed());
         free.then(|| {
             st.running += 1;
-            Slot(self.clone())
+            Slot(Some(self.clone()))
         })
     }
 
@@ -355,9 +374,14 @@ impl Slots {
                 st.running += 1;
                 next
             };
-            // Outside the lock: if the task stopped waiting, the slot comes
-            // back here and is dropped, which takes the lock.
-            let _ = next.send(Slot(self.clone()));
+            // Outside the lock, which a receiver dropping its slot takes. A slot
+            // that comes back is not dropped here: after a stop everybody has
+            // gone, and one drop inside the other for each of them would
+            // overflow the stack.
+            if let Err(mut unwanted) = next.send(Slot(Some(self.clone()))) {
+                unwanted.0 = None;
+                self.0.lock().running -= 1;
+            }
         }
     }
 }
@@ -456,9 +480,11 @@ mod tests {
         after.restore(&saved);
         assert_eq!(after.mode(), Mode::Guarded);
         assert_eq!(percents(&calls), [Some(20)]);
-        assert_eq!(after.status()["contact_lost"], true, "until Aether is heard again");
-        after.hint(hint(true, Some(Headroom::Tight)), true);
-        assert_eq!(after.status()["contact_lost"], false);
+        // Aether is most likely still there, between two hints.
+        assert_eq!(after.release(), Err("aether_is_on_air"));
+        let late = Instant::now() + Duration::from_secs(16);
+        assert_eq!(after.status_at(late)["contact_lost"], true);
+        assert_eq!(after.release_at(late), Ok(true));
 
         let (bad, calls, _) = guard(false);
         bad.restore("not json");
@@ -508,6 +534,49 @@ mod tests {
         assert!(slots.try_acquire().is_none(), "still one at a time");
     }
 
+    /// Windows takes the limit and will not give it back: said, and tried again.
+    #[test]
+    fn a_limit_that_does_not_come_off_is_tried_again() {
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = fails.clone();
+        let g = AirGuard::new(
+            Slots::default(),
+            Box::new(move |l| {
+                if l.is_none() && f.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("busy".into());
+                }
+                Ok(())
+            }),
+        );
+        g.hint(hint(true, None), true);
+        g.hint(hint(false, None), true);
+        assert_eq!(g.status()["cpu_limit"], "stuck");
+        fails.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!g.hint(hint(false, None), true).1, "the same hint as before");
+        assert_eq!(g.status()["cpu_limit"], serde_json::Value::Null);
+    }
+
+    /// The button against the hints of an Aether that is there: never wins.
+    #[test]
+    fn full_speed_cannot_slip_in_between_two_hints() {
+        let (g, _, _) = guard(false);
+        g.hint(hint(true, None), true);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..500 {
+                    let headroom = if i % 2 == 0 { Headroom::Tight } else { Headroom::Ok };
+                    g.hint(hint(true, Some(headroom)), true);
+                }
+            });
+            s.spawn(|| {
+                for _ in 0..500 {
+                    assert!(g.release().is_err());
+                }
+            });
+        });
+        assert_eq!(g.mode(), Mode::Guarded);
+    }
+
     #[test]
     fn the_thread_limit_follows_the_share() {
         assert_eq!(threads_for(12, 40), 5);
@@ -523,6 +592,40 @@ mod tests {
         // TEST-NET-1 belongs to nobody.
         assert!(!is_this_host("192.0.2.7".parse().unwrap()));
         assert!(!is_this_host("0.0.0.0".parse().unwrap()));
+        // Its own address on the network. `connect` on UDP sends nothing.
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if socket.connect("192.0.2.7:9").is_ok() {
+            assert!(is_this_host(socket.local_addr().unwrap().ip()));
+        }
+    }
+
+    /// A stop during a first ingest of a very large folder: the tasks that
+    /// waited are gone, and the running job gives its slot back after them.
+    #[test]
+    fn a_stop_with_very_many_waiting_does_not_overflow_the_stack() {
+        let slots = Slots::default();
+        slots.set_max(1);
+        let running = slots.try_acquire().unwrap();
+        for _ in 0..100_000 {
+            let (tx, _) = oneshot::channel();
+            slots.0.lock().waiting.push_back(tx);
+        }
+        drop(running);
+        let st = slots.0.lock();
+        assert_eq!((st.running, st.waiting.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_job_that_panics_gives_its_slot_back() {
+        let slots = Slots::default();
+        slots.set_max(1);
+        let slot = slots.try_acquire().unwrap();
+        let job = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("on purpose");
+        });
+        assert!(job.join().is_err());
+        assert!(slots.try_acquire().is_some());
     }
 
     /// Going on air with encodes running: they finish, and no new one starts

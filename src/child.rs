@@ -78,9 +78,11 @@ static SHARE_REFUSED: AtomicBool = AtomicBool::new(false);
 /// thread limit is for the next child, and is what is left when the system
 /// refuses the share.
 pub fn limit_children(limits: Option<Limits>) -> Result<(), String> {
-    // Before the share is set and whatever comes of it: a timeout that is too
-    // patient costs a little time, one that is too short kills a good encode.
-    CPU_SHARE.store(limits.map_or(100, |l| l.cpu_percent), Ordering::SeqCst);
+    // Before the share is set, and lifted only after it is: a timeout that is
+    // too patient costs a little time, one too short kills a good encode.
+    if let Some(l) = limits {
+        CPU_SHARE.store(l.cpu_percent, Ordering::SeqCst);
+    }
     THREAD_LIMIT.store(limits.map_or(0, |l| l.threads), Ordering::SeqCst);
     let share = limits.map(|l| l.cpu_percent).filter(|p| *p < 100);
     #[cfg(windows)]
@@ -92,6 +94,9 @@ pub fn limit_children(limits: Option<Limits>) -> Result<(), String> {
         Ok(())
     };
     SHARE_REFUSED.store(set.is_err(), Ordering::SeqCst);
+    if limits.is_none() && set.is_ok() {
+        CPU_SHARE.store(100, Ordering::SeqCst);
+    }
     set
 }
 
@@ -142,10 +147,55 @@ impl Patience {
         self.spent_at(Instant::now(), CPU_SHARE.load(Ordering::SeqCst))
     }
 
-    fn spent_at(&mut self, now: Instant, share: u32) -> Duration {
+    pub(crate) fn spent_at(&mut self, now: Instant, share: u32) -> Duration {
         self.spent += now.saturating_duration_since(self.seen) * share.min(100) / 100;
         self.seen = now;
         self.spent
+    }
+}
+
+/// Notices an encode that makes no progress (PL-03). Progress is media time, so
+/// a slow encode is not a stalled one.
+pub struct StallWatch {
+    media_ms: i64,
+    waited: Patience,
+    since: Instant,
+}
+
+impl Default for StallWatch {
+    fn default() -> Self {
+        Self {
+            media_ms: -1,
+            waited: Patience::default(),
+            since: Instant::now(),
+        }
+    }
+}
+
+impl StallWatch {
+    /// The encode is at `media_ms`. Says how long it has been there, once that
+    /// is longer than allowed: `startup` before the first progress, `stall`
+    /// after it.
+    pub fn stalled(&mut self, media_ms: i64, startup: Duration, stall: Duration) -> Option<Duration> {
+        let share = CPU_SHARE.load(Ordering::SeqCst);
+        self.stalled_at(Instant::now(), share, media_ms, startup, stall)
+    }
+
+    fn stalled_at(
+        &mut self,
+        now: Instant,
+        share: u32,
+        media_ms: i64,
+        startup: Duration,
+        stall: Duration,
+    ) -> Option<Duration> {
+        if media_ms != self.media_ms {
+            self.media_ms = media_ms;
+            self.since = now;
+            self.waited = Patience { spent: Duration::ZERO, seen: now };
+        }
+        let limit = if media_ms > 0 { stall } else { startup };
+        (self.waited.spent_at(now, share) >= limit).then(|| now.saturating_duration_since(self.since))
     }
 }
 
@@ -370,6 +420,25 @@ mod tests {
         assert_eq!(p.spent_at(at(280), 100), Duration::from_secs(120));
     }
 
+    /// The encode watchdog: 120 s without progress, and five times that while
+    /// the children have a fifth of the CPU -- but not for ever.
+    #[test]
+    fn a_capped_encode_is_not_taken_for_a_stalled_one() {
+        let secs = Duration::from_secs;
+        let t0 = Instant::now();
+        let mut w = StallWatch::default();
+        let mut at = |t, share, media| w.stalled_at(t0 + secs(t), share, media, secs(300), secs(120));
+        assert_eq!(at(1, 100, 0), None);
+        assert_eq!(at(290, 100, 0), None, "ffmpeg may take long to start");
+        assert_eq!(at(300, 20, 40), None, "progress starts the count again");
+        assert_eq!(at(800, 20, 40), None);
+        assert_eq!(at(899, 20, 40), None);
+        assert_eq!(at(901, 20, 40), Some(secs(601)), "hung all the same");
+        assert_eq!(at(902, 20, 80), None);
+        assert_eq!(at(1021, 100, 80), None);
+        assert_eq!(at(1023, 100, 80), Some(secs(121)));
+    }
+
     /// One test for the limits, because they belong to the whole process.
     #[test]
     fn the_limits_reach_the_children_and_come_off_again() {
@@ -384,6 +453,12 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(windows_job::cpu_share(), Some(20));
         assert!(running.try_wait().unwrap().is_none(), "nothing is killed");
+        // A hung child has five times as long, and is killed after that.
+        let started = Instant::now();
+        let err = output_with_timeout(&mut sleeper(60), Duration::from_millis(400)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(15), "{took:?}");
 
         limit_children(None).unwrap();
         assert!(thread_limit().is_none() && analysis_thread_args().is_empty());

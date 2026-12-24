@@ -130,3 +130,66 @@ async fn the_on_air_settings_work_without_a_restart() {
     let guard = s.get_json("/api/v2/health").await["air_guard"].clone();
     assert_eq!((&guard["mode"], &guard["enabled"]), (&json!("normal"), &json!(false)));
 }
+
+/// The saves run behind the answers. Whatever order they get their turn in, the
+/// last state is the one on disk.
+#[tokio::test]
+async fn quick_changes_leave_the_newest_on_air_state_saved() {
+    use serde_json::json;
+    let s = common::spawn_test_server().await;
+    for i in 0..40 {
+        let hint = json!({"on_air": i % 2 == 0, "headroom": if i % 3 == 0 { "tight" } else { "ok" }});
+        let r = s.client().put(s.url("/api/v2/host-hint")).json(&hint).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    // i = 39: off air, tight.
+    let newest = r#"{"on_air":false,"headroom":"tight"}"#;
+    let mut saved = None;
+    for _ in 0..100 {
+        saved = playout_transcode::db::meta_get(&s.pool, playout_transcode::db::META_AIR_GUARD)
+            .await
+            .unwrap();
+        if saved.as_deref() == Some(newest) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(saved.as_deref(), Some(newest));
+    // And nothing older comes after it.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let end = playout_transcode::db::meta_get(&s.pool, playout_transcode::db::META_AIR_GUARD)
+        .await
+        .unwrap();
+    assert_eq!(end.as_deref(), Some(newest));
+}
+
+/// Who sent a hint is the address of the connection, and no header.
+#[tokio::test]
+async fn a_hint_from_another_computer_is_told_so() {
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+    let s = common::spawn_test_server().await;
+    let hint = |from: &'static str, claims: &'static str| {
+        let router = playout_transcode::server::build_router(s.port, "127.0.0.1", common::deps_for(&s, |_| {}));
+        let peer: std::net::SocketAddr = from.parse().unwrap();
+        let request = axum::http::Request::put("/api/v2/host-hint")
+            .header("host", format!("127.0.0.1:{}", s.port))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", claims)
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::from(r#"{"on_air":true}"#))
+            .unwrap();
+        async move {
+            let r = router.oneshot(request).await.unwrap();
+            assert_eq!(r.status(), 200);
+            let body = to_bytes(r.into_body(), 10_000).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let other = hint("192.0.2.7:5000", "127.0.0.1").await;
+    assert_eq!(
+        other,
+        serde_json::json!({"applied": false, "mode": "normal", "reason": "different_host"})
+    );
+    assert_eq!(hint("127.0.0.1:5000", "192.0.2.7").await["mode"], "guarded");
+}
