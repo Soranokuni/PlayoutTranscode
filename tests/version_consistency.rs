@@ -1,6 +1,6 @@
 //! Every file that states the release version states the same one.
 //!
-//! PlayOut compares the service's version with its own, and an installer that
+//! PlayOut will compare the version of the service with its own, and an installer that
 //! names another version than the binary it carries makes a return to an older
 //! release guesswork. `Cargo.toml` is the source; the rest have to follow it.
 
