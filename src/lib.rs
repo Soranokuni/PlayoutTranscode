@@ -6,6 +6,7 @@
 //! Axum router and the real handlers, instead of the stub routers the wire
 //! contract tests used to build by hand (F-31).
 
+pub mod air_guard;
 pub mod app;
 pub mod bootstrap;
 pub mod child;

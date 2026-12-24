@@ -1868,10 +1868,8 @@ fn process_file_inner(
         let hb_thread = std::thread::spawn(move || {
             // PL-03 watchdog. The encoder blocks reading ffmpeg's progress
             // pipe, so an ffmpeg wedged on a source share that stopped
-            // answering held its concurrency slot forever. Progress is
-            // measured in media time, so a slow encode is not a stalled one.
-            let mut last_media_ms = -1_i64;
-            let mut last_advance = std::time::Instant::now();
+            // answering held its concurrency slot forever.
+            let mut watch = crate::child::StallWatch::default();
             while hb_stop_rx
                 .recv_timeout(std::time::Duration::from_millis(2000))
                 .is_err()
@@ -1889,25 +1887,21 @@ fn process_file_inner(
                     continue;
                 }
                 if let Some(live) = hb_queue.get(&hb_jid) {
-                    if live.current_time_ms != last_media_ms {
-                        last_media_ms = live.current_time_ms;
-                        last_advance = std::time::Instant::now();
-                    }
+                    let stuck_for = watch.stalled(
+                        live.current_time_ms,
+                        ENCODE_STARTUP_TIMEOUT,
+                        ENCODE_STALL_TIMEOUT,
+                    );
                     // Past the end of the media ffmpeg is relocating the moov
                     // atom for faststart, which reports no progress at all and
                     // can legitimately take minutes on a long programme.
                     let finalizing = live.duration_ms > 0
                         && live.current_time_ms >= live.duration_ms - 1_000;
-                    let limit = if last_media_ms > 0 {
-                        ENCODE_STALL_TIMEOUT
-                    } else {
-                        ENCODE_STARTUP_TIMEOUT
-                    };
-                    if !finalizing && last_advance.elapsed() >= limit {
+                    if let Some(stuck_for) = stuck_for.filter(|_| !finalizing) {
                         tracing::error!(
                             "FFmpeg for job {} made no progress for {}s; killing it",
                             hb_jid,
-                            last_advance.elapsed().as_secs()
+                            stuck_for.as_secs()
                         );
                         hb_stalled.store(true, std::sync::atomic::Ordering::SeqCst);
                         if crate::service_handle::kill_ffmpeg_for_job(

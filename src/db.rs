@@ -1439,6 +1439,29 @@ pub async fn registry_id(pool: &SqlitePool) -> Result<String, sqlx::Error> {
         .await
 }
 
+/// `registry_meta` key of what Aether last said about being on air.
+pub const META_AIR_GUARD: &str = "air_guard";
+
+/// A small piece of service state that outlives a restart.
+pub async fn meta_get(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>("SELECT value FROM registry_meta WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn meta_set(pool: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO registry_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// QC findings that can fail for reasons outside the media.
 ///
 /// The inverse list, and deliberately so. Almost every QC finding is

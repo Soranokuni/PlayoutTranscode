@@ -607,6 +607,7 @@ fn detect_interlace(
     let start = idet_start_secs(duration_secs);
     let mut command = Command::new(&tools.ffmpeg);
     command.args(["-hide_banner", "-nostats", "-nostdin"]);
+    command.args(crate::child::analysis_thread_args());
     if start > 0.0 {
         command.args(["-ss", &format!("{:.3}", start)]);
     }
@@ -982,6 +983,7 @@ impl LoudnessMeasurer for RealLoudnessMeasurer {
         };
 
         let mut command = Command::new(&tools.ffmpeg);
+        command.args(crate::child::analysis_thread_args());
         command.args([
             "-hide_banner",
             "-nostats",
@@ -1037,6 +1039,7 @@ impl LoudnessMeasurer for RealLoudnessMeasurer {
 /// so the two numbers are comparable.
 pub fn measure_output_loudness(tools: &ToolPaths, path: &Path) -> Result<OutputLoudness, String> {
     let mut command = Command::new(&tools.ffmpeg);
+    command.args(crate::child::analysis_thread_args());
     command.args(["-hide_banner", "-nostats", "-nostdin", "-i"]);
     command.arg(path);
     command.args([

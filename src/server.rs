@@ -39,6 +39,8 @@ pub struct ServerState {
     /// request (F-06, F-07).
     toolchain_cache: Arc<Cached<ToolchainStatus>>,
     db_check_cache: Arc<Cached<String>>,
+    /// One save of the on-air state at a time, so the newest is written last.
+    air_guard_save: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Everything `build_router` and `run_server` need, so the argument list stays
@@ -158,6 +160,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
             (*state_toolchain).clone(),
         )),
         db_check_cache: Arc::new(Cached::new(DB_CHECK_TTL)),
+        air_guard_save: Arc::default(),
     };
 
     let api = Router::new()
@@ -179,6 +182,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/service/status", get(get_service_status))
         .route("/service/start", post(post_start_service))
         .route("/service/stop", post(post_stop_service))
+        .route("/host-hint/release", post(post_release_host_hint))
         .route("/download/start", post(post_download_ffmpeg))
         .route("/download/status", get(get_download_status))
         .route("/logs", get(get_logs))
@@ -245,6 +249,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/recycle-bin/auto-purge", post(post_auto_purge))
         .route("/metrics", get(get_metrics_v2))
         .route("/media-root", get(get_media_root_v2))
+        .route("/host-hint", get(get_host_hint).put(put_host_hint))
+        .route("/host-hint/release", post(post_release_host_hint))
         .route("/diagnostics", get(get_diagnostics))
         .route("/db/overview", get(get_db_overview_handler))
         .route("/db/assets", get(get_db_assets_handler))
@@ -868,7 +874,9 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
     use axum::http::Method;
     let path = req.uri().path().to_string();
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch");
+        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch")
+        // Every 5 s; `air_guard_changed` records the ones that change something.
+        || path == "/api/v2/host-hint";
     if reads || !path.starts_with("/api/") {
         return next.run(req).await;
     }
@@ -1715,6 +1723,7 @@ async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "toolchain_ready": toolchain_ready,
         "service_running": state.service_handle.is_running(),
         "ingest_error": ingest_error(&state.service_handle),
+        "air_guard": state.service_handle.air_guard.status(),
         "uptime_ms": uptime_ms,
     }))
 }
@@ -1730,6 +1739,7 @@ async fn health_v2(State(state): State<ServerState>) -> impl IntoResponse {
         "toolchain_ready": toolchain_ready,
         "service_running": state.service_handle.is_running(),
         "ingest_error": ingest_error(&state.service_handle),
+        "air_guard": state.service_handle.air_guard.status(),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -2104,6 +2114,7 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
         "storage_policy": effective_storage,
         "retry_policy_v2": effective_retry,
         "toolchain_policy": effective_toolchain,
+        "air_guard": config.air_guard,
     }))
 }
 
@@ -2137,6 +2148,18 @@ struct ConfigUpdate {
     retry_policy_v2: Option<crate::config::RetryPolicyV2>,
     #[serde(default)]
     toolchain_policy: Option<crate::config::ToolchainPolicy>,
+    #[serde(default)]
+    air_guard: Option<AirGuardConfigUpdate>,
+}
+
+#[derive(Deserialize)]
+struct AirGuardConfigUpdate {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    cpu_percent: Option<u32>,
+    #[serde(default)]
+    cpu_percent_tight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -2319,6 +2342,18 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         }
     }
 
+    if let Some(g) = body.air_guard {
+        if let Some(v) = g.enabled {
+            config.air_guard.enabled = v;
+        }
+        if let Some(v) = g.cpu_percent {
+            config.air_guard.cpu_percent = v;
+        }
+        if let Some(v) = g.cpu_percent_tight {
+            config.air_guard.cpu_percent_tight = v;
+        }
+    }
+
     let mut saw_v2 = false;
     if let Some(ap) = body.audio_policy {
         config.audio_policy = Some(ap);
@@ -2430,6 +2465,7 @@ async fn put_config(
     }
 
     let detail = AuditDetail(config_changes(&current, &patched));
+    state.service_handle.air_guard.configure(&patched.air_guard);
     *state.config.lock() = patched;
     // What was refused is no longer what is configured.
     state.service_handle.clear_start_error(StartBlock::Settings);
@@ -2617,7 +2653,86 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
         // Additive. It is off only because a folder does not answer; the
         // service keeps looking and starts by itself.
         "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
+        "air_guard": state.service_handle.air_guard.status(),
     }))
+}
+
+async fn get_host_hint(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(state.service_handle.air_guard.status())
+}
+
+/// `PUT /api/v2/host-hint`: Aether says whether it is on air, every 5 s and at
+/// each change.
+async fn put_host_hint(
+    State(state): State<ServerState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Json(hint): Json<crate::air_guard::HostHint>,
+) -> Json<crate::air_guard::HintAnswer> {
+    let from = peer.map(|p| p.0 .0.ip());
+    let same_host = from.is_some_and(crate::air_guard::is_this_host);
+    let (answer, changed) = state.service_handle.air_guard.hint(hint, same_host);
+    if changed {
+        state.air_guard_changed(from);
+    }
+    Json(answer)
+}
+
+/// The operator's "Full speed" button, for when Aether went away without saying
+/// that it is off air.
+async fn post_release_host_hint(State(state): State<ServerState>) -> impl IntoResponse {
+    match state.service_handle.air_guard.release() {
+        Ok(changed) => {
+            if changed {
+                state.air_guard_changed(None);
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "success": true,
+                    "air_guard": state.service_handle.air_guard.status(),
+                })),
+            )
+        }
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "success": false, "error": error })),
+        ),
+    }
+}
+
+impl ServerState {
+    /// Save the new on-air state and tell the web UI. In the background: Aether
+    /// is on air and must not wait for a disk.
+    fn air_guard_changed(&self, from: Option<std::net::IpAddr>) {
+        let status = self.service_handle.air_guard.status();
+        // The hint itself stays out of the audit log, or it would be a line
+        // every five seconds. What it changes is recorded here.
+        if let Some(ip) = from {
+            tracing::info!(
+                target: "audit",
+                op = "PUT",
+                path = "/api/v2/host-hint",
+                remote_addr = %ip,
+                status = 200,
+                detail = %format!(
+                    "on_air={} headroom={} mode={}",
+                    status["on_air"], status["headroom"], status["mode"]
+                ),
+                "change"
+            );
+        }
+        self.jobs.broadcast("air_guard", &status.to_string());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _one_at_a_time = this.air_guard_save.lock().await;
+            let Some(saved) = this.service_handle.air_guard.saved() else {
+                return;
+            };
+            if let Err(e) = db::meta_set(&this.pool, db::META_AIR_GUARD, &saved).await {
+                tracing::error!("Could not save the on-air state: {}", e);
+            }
+        });
+    }
 }
 
 async fn post_start_service(State(state): State<ServerState>) -> impl IntoResponse {
