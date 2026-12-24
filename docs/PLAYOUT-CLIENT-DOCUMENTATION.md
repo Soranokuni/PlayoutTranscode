@@ -140,13 +140,16 @@ tp — are **not** gated. Only purge affects you.
 
 ### Also worth knowing
 
-Every destructive request is written to `<data_dir>\logs\audit.log.<date>` with
-the method, path, **caller address** and resulting status:
+Every request that changes something is written to
+`<data_dir>\logs\audit.log.<date>` with the method, path, **caller address**,
+resulting status and the values that were set (`detail`). `client` is the
+`X-Aether-Client` header, when there is one:
 
 ```json
 {"timestamp":"2026-09-16T18:21:41.252824Z","level":"WARN",
  "fields":{"message":"destructive operation","op":"DELETE",
- "path":"/api/recycle-bin/purge","remote_addr":"127.0.0.1:58051","status":200},
+ "path":"/api/recycle-bin/purge","remote_addr":"127.0.0.1:58051","status":200,
+ "client":"","detail":""},
  "target":"audit"}
 ```
 
@@ -826,8 +829,8 @@ A headless install used to discard every log line. Four sinks:
 |---|---|---|
 | stdout | pretty | everything at `logging.level` (interactive runs only) |
 | `<data_dir>\logs\transcode.log.<date>` | JSON, daily rotation | everything at `logging.level` |
-| `<data_dir>\logs\audit.log.<date>` | JSON, daily rotation | destructive operations only |
-| the web UI log panel | plain text | `WARN`, `ERROR` and every audit record |
+| `<data_dir>\logs\audit.log.<date>` | JSON, daily rotation | every change made through the API |
+| the web UI log panel | plain text | `WARN` and `ERROR`, destructive operations included |
 
 `logging.retain_days` (default 14) prunes at startup. Panics are captured with
 their location and backtrace, so a worker thread dying no longer leaves an empty

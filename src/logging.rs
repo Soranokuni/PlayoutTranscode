@@ -14,7 +14,7 @@
 //! | stdout | pretty | everything at the configured level (interactive runs) |
 //! | `<data_dir>/logs/<log_file>.<date>` | JSON, daily | everything at the configured level |
 //! | `<data_dir>/logs/audit.log.<date>` | JSON, daily | `target = "audit"` only |
-//! | the web UI log panel | plain text | `WARN`/`ERROR` and `target = "audit"` |
+//! | the web UI log panel | plain text | `WARN`/`ERROR`, destructive operations among them |
 //!
 //! Files older than `logging.retain_days` are pruned at startup. Rotation is
 //! by date, so a service that runs for months does not accumulate one
@@ -70,14 +70,19 @@ pub fn init_service_logging(
 }
 
 fn filter_for(level: &str) -> EnvFilter {
-    let configured =
-        EnvFilter::try_new(format!("playout_transcode={level},{AUDIT_TARGET}={level}"))
-            .unwrap_or_else(|_| {
-                EnvFilter::new(format!("playout_transcode=info,{AUDIT_TARGET}=info"))
-            });
+    let configured = EnvFilter::try_new(format!("playout_transcode={level}"))
+        .unwrap_or_else(|_| EnvFilter::new("playout_transcode=info"));
     // `RUST_LOG` wins, so a support session can raise the level without editing
     // config.toml and restarting twice.
-    EnvFilter::try_from_default_env().unwrap_or(configured)
+    //
+    // Neither decides whether changes are recorded. The audit log is a record,
+    // not a level of detail, so it is on under `level = "error"` as well.
+    let audit = format!("{AUDIT_TARGET}=info")
+        .parse()
+        .expect("a constant directive");
+    EnvFilter::try_from_default_env()
+        .unwrap_or(configured)
+        .add_directive(audit)
 }
 
 fn install(
@@ -197,7 +202,10 @@ impl<S: tracing::Subscriber> Layer<S> for UiLogLayer {
         let meta = event.metadata();
         let is_audit = meta.target() == AUDIT_TARGET;
         let level = *meta.level();
-        if !is_audit && level > tracing::Level::WARN {
+        // Audit records at INFO (a trim, a rename) are for the file. The panel
+        // holds a few hundred lines, and a day of trims would push out the
+        // errors it is there to show.
+        if level > tracing::Level::WARN {
             return;
         }
 

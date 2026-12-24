@@ -1,5 +1,6 @@
-//! What the API token promises about the running process (T1, F-02): the service
-//! refuses to open the API to the network without one, and never logs it.
+//! What the running process promises about its API (T1, F-02): it refuses to
+//! open it to the network without a token, never logs the token, and keeps a
+//! record of every change.
 //!
 //! `validate()` always said this was refused, and so did the README, but only
 //! the ingest loop asked it: the listener came up on `0.0.0.0` with every route
@@ -253,6 +254,113 @@ async fn a_token_in_the_url_never_reaches_the_log() {
         assert!(!text.contains(TOKEN), "{name}: the token was logged");
         assert!(!text.contains("token="), "{name}: a query string was logged");
     }
+}
+
+#[tokio::test]
+async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
+    let dir = temp_dir("audit");
+    let port = free_port();
+    let config = write_config(&dir, port, "127.0.0.1", TOKEN);
+    // Even a quiet log level keeps the record.
+    let quiet = std::fs::read_to_string(&config).unwrap() + "\n[logging]\nlevel = \"error\"\n";
+    std::fs::write(&config, quiet).unwrap();
+    let mut child = service(&dir, &config)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn service");
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    for _ in 0..200 {
+        if client.get(format!("{base}/api/health")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+    use serde_json::json;
+    let calls = [
+        // Reads, whatever their method, and changes that were refused.
+        ("GET", "/api/assets".to_string(), json!(null), false),
+        ("POST", "/api/assets/batch".into(), json!([id]), false),
+        ("POST", "/api/folders/trash".into(), json!({"folder_path": "/Refused"}), false),
+        // Changes.
+        ("PUT", "/api/folders/colors".into(), json!({"virtual_folder": "/Shows", "color": "red"}), false),
+        ("PUT", format!("/api/assets/{id}/trim"), json!({"trim_in_ms": 40, "trim_out_ms": 80, "password": "s3cret"}), false),
+        ("POST", "/api/folders/trash".into(), json!({"folder_path": "/Old\nshows"}), true),
+        ("POST", "/api/v2/folders/trash".into(), json!({"folder_path": "/Old"}), true),
+        ("DELETE", format!("/api/assets/{id}/purge?delete_file=false&token=s3cret"), json!(null), true),
+        ("PUT", "/api/config".into(), json!({"ingestion": {"max_concurrency": 1}, "server": {"api_token": "s3cret"}}), true),
+    ];
+    let mut statuses = Vec::new();
+    for (method, path, body, confirm) in calls {
+        let mut req = client
+            .request(method.parse().unwrap(), format!("{base}{path}"))
+            .header("X-Api-Token", TOKEN)
+            .header("X-Aether-Client", "web-ui")
+            .json(&body);
+        if confirm {
+            req = req.header("X-Confirm-Destructive", "yes");
+        }
+        statuses.push(req.send().await.expect("send").status().as_u16());
+    }
+    let audit = || {
+        std::fs::read_dir(dir.join("data").join("logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("audit.log"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .collect::<String>()
+    };
+    for _ in 0..50 {
+        if audit().contains("/api/config") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let text = audit();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(statuses, [200, 200, 428, 200, 404, 422, 200, 404, 200], "{text}");
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .map(|l: serde_json::Value| l["fields"].clone())
+        .collect();
+    let seen: Vec<(&str, u64)> = lines
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["status"].as_u64().unwrap()))
+        .collect();
+    let trim = format!("/api/assets/{id}/trim");
+    let purge = format!("/api/assets/{id}/purge");
+    assert_eq!(
+        seen,
+        [
+            ("/api/folders/colors", 200),
+            (trim.as_str(), 404),
+            ("/api/folders/trash", 422),
+            ("/api/v2/folders/trash", 200),
+            (purge.as_str(), 404),
+            ("/api/config", 200),
+        ]
+    );
+    assert!(!text.contains("s3cret") && !text.contains(TOKEN), "{text}");
+    for f in &lines {
+        assert_eq!(f["client"], "web-ui");
+        assert!(f["remote_addr"].as_str().unwrap().starts_with("127.0.0.1:"));
+    }
+    let detail = |i: usize| lines[i]["detail"].as_str().unwrap();
+    assert_eq!(detail(0), r#"virtual_folder="/Shows" color="red""#);
+    assert_eq!(detail(1), "trim_in_ms=40 trim_out_ms=80");
+    assert_eq!(detail(4), "delete_file=false");
+    assert!(detail(5).contains("ingestion.max_concurrency=1"), "{}", detail(5));
+    // Destructive ones keep the message the README documents.
+    assert_eq!(lines[0]["message"], "change");
+    assert_eq!(lines[3]["message"], "destructive operation");
 }
 
 /// The second door: anything that starts the listener without `run_service`.

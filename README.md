@@ -319,6 +319,7 @@ retain_days = 14
 # ---------------------------------------------------------------------------
 
 [toolchain_policy]
+# ffmpeg_path and ffprobe_path can be changed only here, never through the API.
 # Absolute paths to the toolchain. Leave unset to search <data_dir>/bin, then
 # <exe_dir>/bin, then <exe_dir>/Requirements/ffmpeg/bin. PATH is deliberately
 # NOT searched: a writable directory earlier in PATH would let a local user
@@ -398,15 +399,17 @@ was nothing to read. There are now four sinks:
 |---|---|---|
 | stdout | pretty | everything at `logging.level` (interactive runs) |
 | `<data_dir>/logs/transcode.log.<date>` | JSON, rotated daily | everything at `logging.level` |
-| `<data_dir>/logs/audit.log.<date>` | JSON, rotated daily | destructive operations only |
-| the web UI log panel | plain text | `WARN`, `ERROR` and every audit record |
+| `<data_dir>/logs/audit.log.<date>` | JSON, rotated daily | every change made through the API |
+| the web UI log panel | plain text | `WARN` and `ERROR`, destructive operations included |
 
-The audit log is the record of destructive API calls — purge, trash, empty
-recycle bin, retry-all, config write, service stop — with the method, path,
-caller address and resulting status:
+The audit log is the record of every API call that changes something, with the
+method, path, caller address, resulting status and the values that were set.
+Destructive ones (purge, trash, empty recycle bin, retry-all, config write,
+service stop) are `WARN` and say `destructive operation`; the rest are `INFO` and
+say `change`. It does not depend on `logging.level`, and it never holds the token:
 
 ```json
-{"timestamp":"2026-09-16T18:21:41.252824Z","level":"WARN","fields":{"message":"destructive operation","op":"DELETE","path":"/api/recycle-bin/purge","remote_addr":"127.0.0.1:58051","status":200},"target":"audit"}
+{"timestamp":"2026-09-16T18:21:41.252824Z","level":"WARN","fields":{"message":"destructive operation","op":"DELETE","path":"/api/recycle-bin/purge","remote_addr":"127.0.0.1:58051","status":200,"client":"web-ui","detail":""},"target":"audit"}
 ```
 
 ---

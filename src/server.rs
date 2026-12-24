@@ -272,12 +272,13 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         ));
 
     // Layers run outermost-last, so a request is seen by: concurrency limit,
-    // tracing, Host guard, CORS, client header, token, confirmation, then the
-    // route.
+    // tracing, Host guard, CORS, client header, token, confirmation, audit, then
+    // the route. Audit is innermost, so it records changes and not refusals.
     Router::new()
         .merge(events)
         .merge(timed)
         .fallback(serve_spa)
+        .layer(axum::middleware::from_fn(audit_changes))
         .layer(axum::middleware::from_fn(require_confirmation))
         .layer(axum::middleware::from_fn(move |req, next| {
             require_token(api_token.clone(), failed_attempts.clone(), req, next)
@@ -314,7 +315,7 @@ fn request_span(req: &axum::extract::Request) -> tracing::Span {
 /// Which library change a successful mutating request made, if any.
 ///
 /// Returns the asset uuid when the route names exactly one asset, and
-/// `Some(None)` for a change that can touch many (folders, batch, the recycle
+/// `Some(None)` for a change that can touch many (folders, the recycle
 /// bin). `None` for anything that is not a library mutation.
 fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Option<String>> {
     use axum::http::Method;
@@ -337,8 +338,11 @@ fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Optio
     }
     match section {
         "assets" => match parts.next() {
-            // `/assets/batch` edits many rows at once.
-            Some("batch") | None => Some(None),
+            // `POST /assets/batch` only reads. It used to be announced as a
+            // change, so every rundown Aether resolved made each open web UI
+            // fetch the whole library again.
+            Some("batch") => None,
+            None => Some(None),
             Some(uuid) if is_canonical_uuid(uuid) => Some(Some(uuid.to_string())),
             Some(_) => None,
         },
@@ -719,25 +723,140 @@ async fn require_confirmation(
             .into_response();
     }
 
+    next.run(req).await
+}
+
+/// Request fields the audit log may show. A list of what is allowed, so that a
+/// field somebody adds later, or sends by mistake, stays out until it is known
+/// not to be a secret.
+const AUDIT_FIELDS: &[&str] = &[
+    "folder_path",
+    "virtual_folder",
+    "target_folder",
+    "fallback_to_root",
+    "display_name",
+    "trim_in_ms",
+    "trim_out_ms",
+    "rating",
+    "tp",
+    "color",
+    "policy",
+    "max_age_days",
+    "input_path",
+    "delete_file",
+    "state",
+];
+
+/// Longest value the audit log shows. The names are user text.
+const AUDIT_VALUE_CHARS: usize = 200;
+
+/// A handler's own account of what changed, for the audit line. Only `PUT
+/// /config` needs one: its body can hold anything, so it is not quoted.
+#[derive(Clone)]
+struct AuditDetail(String);
+
+/// `key=value` for the audit line. JSON quoting keeps control characters in a
+/// name from forging a second line on the console.
+fn audit_pair(key: &str, value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) if s.chars().count() > AUDIT_VALUE_CHARS => {
+            let cut: String = s.chars().take(AUDIT_VALUE_CHARS).collect();
+            format!("{key}={}...", serde_json::Value::from(cut))
+        }
+        v => format!("{key}={v}"),
+    }
+}
+
+/// Write one line on the `audit` target for every change that reached a route.
+///
+/// Only destructive operations were recorded, so "who moved this trim" had no
+/// answer. Those keep their message and level, which also puts them in the web
+/// UI's log panel; the rest are `INFO` and go to the file only.
+async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::Method;
+    let path = req.uri().path().to_string();
+    let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch");
+    if reads || !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+
     let method = req.method().clone();
-    let remote = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let destructive = is_destructive(&method, &path);
+    let remote = peer_addr(&req).map_or_else(|| "unknown".to_string(), |a| a.to_string());
+    let client: String = req
+        .headers()
+        .get(CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect();
+
+    let mut detail: Vec<String> = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| AUDIT_FIELDS.contains(k))
+        .map(|(k, v)| format!("{k}={}", v.chars().take(AUDIT_VALUE_CHARS).collect::<String>()))
+        .collect();
+
+    // JSON bodies only: they are small and capped, and a future upload must not
+    // be held in memory for the sake of a log line.
+    let is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
+    let req = if is_json {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
+            detail.extend(
+                AUDIT_FIELDS
+                    .iter()
+                    .filter_map(|k| Some((k, map.get(*k)?)))
+                    .filter(|(_, v)| !v.is_object() && !v.is_array() && !v.is_null())
+                    .map(|(k, v)| audit_pair(k, v)),
+            );
+        }
+        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))
+    } else {
+        req
+    };
 
     let response = next.run(req).await;
 
-    // One structured line per destructive operation, on a dedicated target so
-    // T2-3 can route it to its own sink and the UI log bridge can surface it.
-    tracing::warn!(
-        target: "audit",
-        op = %method,
-        path = %path,
-        remote_addr = %remote,
-        status = response.status().as_u16(),
-        "destructive operation"
-    );
+    if let Some(AuditDetail(d)) = response.extensions().get() {
+        detail.push(d.clone());
+    }
+    let detail = detail.join(" ");
+    let status = response.status().as_u16();
+    // `op`, `path`, `remote_addr` and `status` are documented; the rest is new.
+    macro_rules! record {
+        ($level:ident, $message:literal) => {
+            tracing::$level!(
+                target: "audit",
+                op = %method,
+                path = %path,
+                remote_addr = %remote,
+                status,
+                client = %client,
+                detail = %detail,
+                $message
+            )
+        };
+    }
+    if destructive {
+        record!(warn, "destructive operation");
+    } else {
+        record!(info, "change");
+    }
 
     response
 }
@@ -2085,7 +2204,23 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         config.retry_policy_v2 = Some(rp);
         saw_v2 = true;
     }
-    if let Some(tp) = body.toolchain_policy {
+    if let Some(mut tp) = body.toolchain_policy {
+        // The paths name a program this service runs, so whoever can reach the
+        // API must not be the one to choose it. Sending back the value that was
+        // read is fine; leaving it out means "keep", not "clear".
+        let on_disk = current.effective_toolchain_policy();
+        for (key, sent, kept) in [
+            ("ffmpeg_path", &mut tp.ffmpeg_path, on_disk.ffmpeg_path),
+            ("ffprobe_path", &mut tp.ffprobe_path, on_disk.ffprobe_path),
+        ] {
+            if sent.is_some() && *sent != kept {
+                return Err(format!(
+                    "toolchain_policy.{key} can be changed only in config.toml, on the computer \
+                     that runs the service"
+                ));
+            }
+            *sent = kept;
+        }
         config.toolchain_policy = Some(tp);
         saw_v2 = true;
     }
@@ -2096,6 +2231,31 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
     config.initialized = true;
     config.validate()?;
     Ok(config)
+}
+
+/// The settings that differ between two configs, as `section.key=value`.
+///
+/// The `[server]` section is named but its values are not shown: the API token
+/// lives there.
+fn config_changes(old: &AppConfig, new: &AppConfig) -> String {
+    fn walk(prefix: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
+        if let serde_json::Value::Object(map) = b {
+            for (k, v) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                walk(&key, a.get(k).unwrap_or(&serde_json::Value::Null), v, out);
+            }
+        } else if a != b {
+            out.push(if prefix.starts_with("server.") {
+                prefix.to_string()
+            } else {
+                audit_pair(prefix, b)
+            });
+        }
+    }
+    let json = |c| serde_json::to_value(c).unwrap_or_default();
+    let mut out = Vec::new();
+    walk("", &json(old), &json(new), &mut out);
+    out.join(" ")
 }
 
 async fn put_config(
@@ -2124,8 +2284,13 @@ async fn put_config(
             .into_response();
     }
 
+    let detail = AuditDetail(config_changes(&current, &patched));
     *state.config.lock() = patched;
-    Json(serde_json::json!({"success": true})).into_response()
+    (
+        axum::Extension(detail),
+        Json(serde_json::json!({"success": true})),
+    )
+        .into_response()
 }
 
 async fn get_toolchain_status(State(state): State<ServerState>) -> Json<ToolchainStatus> {
@@ -4245,6 +4410,11 @@ mod tests {
                 "{p}"
             );
         }
+        assert_eq!(
+            asset_mutation_scope(&Method::POST, "/api/assets/batch"),
+            None,
+            "a read, whatever its method"
+        );
         assert_eq!(
             asset_mutation_scope(&Method::POST, "/api/v2/db/backup"),
             None
