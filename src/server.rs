@@ -285,11 +285,27 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
             host_guard(loopback_only, port, req, next)
         }))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
             MAX_CONCURRENT_REQUESTS,
         ))
         .with_state(state)
+}
+
+/// The span `TraceLayer` wraps around each request.
+///
+/// The default one records the whole URI, and the SSE streams carry the API
+/// token in their query string, so `RUST_LOG=debug` wrote it to the log files.
+/// Path only, for every route: a client may put a token in any URL. Same target
+/// and level as the default, so existing `RUST_LOG` filters keep working.
+fn request_span(req: &axum::extract::Request) -> tracing::Span {
+    tracing::debug_span!(
+        target: "tower_http::trace",
+        "request",
+        method = %req.method(),
+        path = %req.uri().path(),
+        version = ?req.version(),
+    )
 }
 
 /// Which library change a successful mutating request made, if any.
@@ -732,11 +748,17 @@ fn is_auth_exempt(path: &str) -> bool {
     matches!(path, "/api/health" | "/api/v2/health")
 }
 
+/// The SSE streams, the only routes where a token may arrive in the URL.
+fn is_event_stream(path: &str) -> bool {
+    matches!(path, "/api/events" | "/api/v2/events")
+}
+
 /// Extract a presented token from `X-Api-Token`, `Authorization: Bearer …`, or
 /// a `token=` query parameter.
 ///
 /// The query parameter exists only because `EventSource` cannot set headers, so
-/// the SSE stream has no other way to authenticate.
+/// the SSE stream has no other way to authenticate. The caller passes `query`
+/// for those two routes and `None` everywhere else.
 fn presented_token(headers: &header::HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get("x-api-token").and_then(|v| v.to_str().ok()) {
         if !v.is_empty() {
@@ -805,7 +827,8 @@ async fn require_token(
         return next.run(req).await;
     }
 
-    let provided = presented_token(req.headers(), req.uri().query());
+    let query = req.uri().query().filter(|_| is_event_stream(path));
+    let provided = presented_token(req.headers(), query);
     let ok = provided
         .as_deref()
         .map(|t| crate::config::tokens_match(&expected, t))

@@ -107,6 +107,42 @@ async fn query_token_is_accepted_for_sse() {
         .starts_with("text/event-stream"));
 }
 
+/// A URL ends up in browser history, proxy logs and screenshots. The stream is
+/// the one place that has no alternative; everywhere else a token in the URL is
+/// treated as no token at all.
+#[tokio::test]
+async fn query_token_is_ignored_outside_sse() {
+    let s = authed_server().await;
+
+    for path in [
+        "/api/jobs",
+        "/api/assets",
+        "/api/v2/assets",
+        "/api/config",
+        "/api/v2/diagnostics",
+    ] {
+        let r = s.get(&format!("{path}?token={TOKEN}")).await;
+        assert_eq!(r.status(), 401, "{path} must not accept a token in the URL");
+    }
+    let r = s
+        .client()
+        .get(format!("{}?token={}", s.url("/api/v2/events"), TOKEN))
+        .send()
+        .await
+        .expect("GET /api/v2/events");
+    assert_eq!(r.status(), 200, "both streams still accept it");
+
+    // A token in the URL does not spoil a request that also has the header.
+    let r = s
+        .client()
+        .get(s.url("/api/jobs?token=old"))
+        .header("X-Api-Token", TOKEN)
+        .send()
+        .await
+        .expect("GET");
+    assert_eq!(r.status(), 200);
+}
+
 #[tokio::test]
 async fn sse_without_a_token_is_rejected() {
     let s = authed_server().await;

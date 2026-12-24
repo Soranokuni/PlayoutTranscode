@@ -199,6 +199,11 @@ writes to the whole LAN.
 | `GET /api/health` | Your 5 s liveness poll must work before configuration |
 | `GET /api/v2/health` | same |
 
+**Not in the URL.** `?token=` is read only on `/api/events` and `/api/v2/events`,
+because a browser's `EventSource` cannot set headers. On every other route it is
+ignored and the call returns 401. The service logs request paths without their
+query string, at every log level.
+
 Static files (the bundled web UI) are also exempt. Sending the token to health
 is harmless.
 
