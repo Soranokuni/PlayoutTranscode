@@ -5,7 +5,8 @@ written from this list.
 
 ## 4.0.0
 
-- **Upgrade note.** If `bind_address` is not `127.0.0.1` and there is no API token, the service no
+- **Upgrade note.** If the service is open to the network (`bind_address` is not `127.0.0.1`,
+  `::1` or `localhost`) and there is no valid API token (at least 32 characters, no spaces), it no
   longer starts. The log and the Windows Event Log (Application) say why. Either run
   `PlayoutTranscode gen-token` and enter the token in Aether and in the web UI, or set
   `bind_address = "127.0.0.1"` when everything is on one PC.

@@ -524,11 +524,15 @@ pub async fn run_service(
 /// none until this is fixed.
 fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
     let path = config_path.display();
+    // The installer does not put the program on PATH.
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "PlayoutTranscode".into());
     format!(
         "Refusing to start: {reason}. Nothing was changed. To fix it, do one of these and start \
          the service again. (1) If Aether or a browser on another computer uses this service, \
-         run: PlayoutTranscode gen-token --config \"{path}\" and enter the token it prints in \
-         Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
+         open Command Prompt as administrator, run: \"{exe}\" gen-token --config \"{path}\" and \
+         enter the token it prints in Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
          bind_address = \"127.0.0.1\" under [server]."
     )
 }

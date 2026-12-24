@@ -928,6 +928,26 @@ impl Default for AppConfig {
     }
 }
 
+/// A `toml` error without the source line it quotes.
+///
+/// That line can be the one with the API token, for instance when the quotes
+/// around it were forgotten, and this text reaches the console and the Windows
+/// Event Log. For the token's own line even the short message is left out: it
+/// may name the value it did not like.
+fn describe_parse_error(content: &str, e: &toml::de::Error) -> String {
+    let Some(span) = e.span() else {
+        return e.message().to_string();
+    };
+    let before = &content.as_bytes()[..span.start.min(content.len())];
+    let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+    let source = content.lines().nth(line - 1).unwrap_or("");
+    if source.contains("api_token") {
+        format!("line {line}: the value of api_token must be text in double quotes, on one line")
+    } else {
+        format!("line {line}: {}", e.message().replace('\n', ", "))
+    }
+}
+
 impl AppConfig {
     /// Returns effective AudioPolicy derived in-memory or from explicit V2 settings.
     pub fn effective_audio_policy(&self) -> AudioPolicy {
@@ -1174,8 +1194,13 @@ impl AppConfig {
         let content = fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config '{}': {}", config_path.display(), e))?;
 
-        let config: AppConfig = toml::from_str(&content)
-            .map_err(|e| format!("Failed to parse config '{}': {}", config_path.display(), e))?;
+        let config: AppConfig = toml::from_str(&content).map_err(|e| {
+            format!(
+                "Failed to parse config '{}': {}",
+                config_path.display(),
+                describe_parse_error(&content, &e)
+            )
+        })?;
 
         // serde ignores unknown fields silently, so a typo or a section copied
         // from out-of-date documentation left an operator with a config file
@@ -1838,6 +1863,22 @@ mod bind_tests {
         cfg.server.bind_address = "127.0.0.1".into();
         assert!(cfg.validate().is_ok(), "loopback bind must validate");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Loopback installs start as they always did: a token the API would now
+    /// refuse to store is still theirs to use.
+    #[test]
+    fn a_loopback_bind_is_never_refused_at_startup() {
+        for bind in ["127.0.0.1", "::1", "localhost"] {
+            for token in ["", "short", " padded token "] {
+                assert!(check_exposed_bind(bind, token).is_ok(), "{bind} {token:?}");
+            }
+        }
+        for bind in ["0.0.0.0", "::", "192.168.1.10", "media-pc", ""] {
+            assert!(check_exposed_bind(bind, "").is_err(), "{bind:?}");
+            assert!(check_exposed_bind(bind, "short").is_err(), "{bind:?}");
+            assert!(check_exposed_bind(bind, &gen_api_token()).is_ok(), "{bind:?}");
+        }
     }
 
     #[test]

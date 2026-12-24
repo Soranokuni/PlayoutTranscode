@@ -107,11 +107,15 @@ fn an_open_bind_without_a_token_is_refused_before_the_database_opens() {
 
     // An installation that already runs this way meets the message on its first
     // start after the upgrade, so it has to carry the whole fix.
+    // The log is JSON, with its backslashes and quotes escaped.
+    let log = log.replace("\\\\", "\\");
     for text in [&stderr, &log] {
         for needle in [
             "Refusing to start",
             "0.0.0.0",
             "gen-token",
+            // Not on PATH, so the command has to be the whole one.
+            env!("CARGO_BIN_EXE_PlayoutTranscode"),
             "station.toml",
             "127.0.0.1",
         ] {
@@ -127,6 +131,31 @@ fn an_open_bind_with_an_unusable_token_is_refused_without_printing_it() {
     assert!(stderr.contains("at least 32 characters"), "{stderr}");
     assert!(!stderr.contains("hunter2"), "{stderr}");
     assert!(!log.contains("hunter2"), "{log}");
+}
+
+/// A parse error quotes the line it is about, and a refused service start goes
+/// to the Windows Event Log, which every local user can read.
+#[test]
+fn a_mistyped_token_line_does_not_print_the_token() {
+    for line in [
+        format!("api_token = {TOKEN}"),
+        format!("api_token = \"{TOKEN}"),
+        format!("api_token = '{TOKEN}\""),
+        format!("api_token = [\"{TOKEN}\"]"),
+        "api_token = 123456789".to_string(),
+    ] {
+        let dir = temp_dir("typo");
+        let config = dir.join("station.toml");
+        std::fs::write(&config, format!("[server]\nweb_port = 1\n{line}\n")).expect("config");
+        let out = service(&dir, &config).output().expect("run service");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains("test-token") && !stderr.contains("123456789"), "{stderr}");
+        for needle in ["station.toml", "line 3", "api_token"] {
+            assert!(stderr.contains(needle), "missing {needle:?}: {stderr}");
+        }
+    }
 }
 
 #[tokio::test]
