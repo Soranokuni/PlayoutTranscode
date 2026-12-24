@@ -138,9 +138,9 @@ pub struct ProbeData {
     /// Every audio stream, in order. Empty for probes built by hand in tests;
     /// see [`ProbeData::audio_stream_list`].
     pub audio_streams: Vec<AudioStreamInfo>,
-    /// Set by [`probe_source`] only; output probes trust the container flag.
+    /// [`detect_scan`], for a source only; output probes trust the container flag.
     pub idet: Option<IdetCounts>,
-    /// Set by [`probe_source`] only.
+    /// For a source only: decides whether an HDR one can be tone-mapped.
     pub ffmpeg_caps: Option<FfmpegCaps>,
     /// Set on output probes by the QC re-measure only.
     pub output_loudness: Option<OutputLoudness>,
@@ -547,22 +547,17 @@ pub fn probe_media(tools: &ToolPaths, input_path: &Path) -> Result<ProbeData, St
     })
 }
 
-/// [`probe_media`] plus the analysis only a *source* needs: an idet pass over
-/// real frames, and the ffmpeg capability check that decides whether an HDR
-/// source can be tone-mapped. Output probes skip both.
-pub fn probe_source(tools: &ToolPaths, input_path: &Path) -> Result<ProbeData, String> {
-    let mut probe = probe_media(tools, input_path)?;
-    match detect_interlace(tools, input_path, probe.duration_secs) {
-        Ok(counts) => probe.idet = counts,
-        // Not fatal: the container flag is what V1 always used.
-        Err(e) => tracing::warn!(
+/// The idet pass over real frames, which only a *source* needs. `None` is not
+/// fatal: the container flag is what V1 always used.
+pub fn detect_scan(tools: &ToolPaths, input_path: &Path, duration_secs: f64) -> Option<IdetCounts> {
+    detect_interlace(tools, input_path, duration_secs).unwrap_or_else(|e| {
+        tracing::warn!(
             "idet pass failed for {}: {} -- trusting the container field order",
             input_path.display(),
             e
-        ),
-    }
-    probe.ffmpeg_caps = Some(ffmpeg_caps(tools));
-    Ok(probe)
+        );
+        None
+    })
 }
 
 /// Where the idet pass starts: past the head of a long file, where slates,
@@ -684,41 +679,6 @@ pub fn ffmpeg_caps(tools: &ToolPaths) -> FfmpegCaps {
         *guard = Some((tools.ffmpeg.clone(), caps));
     }
     caps
-}
-
-/// Every audio stream of `input_path`, for the loudness pass (which is handed
-/// only a path and a channel count).
-pub fn probe_audio_streams(
-    tools: &ToolPaths,
-    input_path: &Path,
-) -> Result<Vec<AudioStreamInfo>, String> {
-    #[derive(Deserialize)]
-    struct StreamsOnly {
-        streams: Vec<StreamInfo>,
-    }
-    let mut command = Command::new(&tools.ffprobe);
-    command.args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-select_streams",
-        "a",
-    ]);
-    command.arg(input_path);
-
-    #[cfg(target_os = "windows")]
-    command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-
-    let output = crate::child::output_with_timeout(&mut command, PROBE_TIMEOUT)
-        .map_err(|e| format!("ffprobe exec failed: {}", e))?;
-    if !output.status.success() {
-        return Err("ffprobe failed on audio streams".into());
-    }
-    let parsed: StreamsOnly = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("ffprobe JSON parse failed: {}", e))?;
-    Ok(audio_streams_from(&parsed.streams))
 }
 
 fn resolve_duration(parsed: &FfprobeOutput) -> f64 {
@@ -932,8 +892,7 @@ pub trait LoudnessMeasurer: Send + Sync {
         &self,
         tools: &ToolPaths,
         input_path: &Path,
-        channels: i64,
-        duration_secs: f64,
+        source: &ProbeData,
         policy: &crate::config::AudioPolicy,
     ) -> Result<Option<MeasuredLoudness>, String>;
 }
@@ -946,32 +905,20 @@ impl LoudnessMeasurer for RealLoudnessMeasurer {
         &self,
         tools: &ToolPaths,
         input_path: &Path,
-        channels: i64,
-        duration_secs: f64,
+        source: &ProbeData,
         policy: &crate::config::AudioPolicy,
     ) -> Result<Option<MeasuredLoudness>, String> {
-        if !policy.mode.measures() || channels <= 0 {
+        if !policy.mode.measures() || !source.has_valid_audio() {
             return Ok(None);
         }
+        let duration_secs = source.duration_secs;
 
         let (target_i, target_tp, target_lra) = crate::profiles::resolve_loudness_targets(policy);
 
         // The pass must hear exactly what the encode will: the same stream
         // selection (two mono MXF tracks joined into L/R) and the same
-        // downmix. The trait hands over only a path and a channel count, so
-        // the stream list is re-read here; it costs one ffprobe.
-        let streams = probe_audio_streams(tools, input_path).unwrap_or_default();
-        let streams = if streams.is_empty() {
-            vec![AudioStreamInfo {
-                index: 0,
-                codec: String::new(),
-                channels,
-                channel_layout: String::new(),
-                sample_rate: 48000,
-            }]
-        } else {
-            streams
-        };
+        // downmix.
+        let streams = source.audio_stream_list();
         let source = crate::profiles::select_audio_source(&streams, policy);
         let loudnorm = format!(
             "loudnorm=I={:.2}:TP={:.2}:LRA={:.2}:print_format=json",
@@ -1034,10 +981,47 @@ impl LoudnessMeasurer for RealLoudnessMeasurer {
     }
 }
 
+/// The options that make loudnorm measure without computing the dynamic gain
+/// nobody listens to here, in half the time. It takes that path only when it is
+/// told measurements that allow a plain gain; these are such, and mean nothing.
+/// 192 kHz is where the full analysis measures too, so the true peak is the same.
+const MEASURE_ONLY: &str = "aresample=192000,loudnorm=print_format=json:linear=true:\
+                            measured_I=-23:measured_TP=-30:measured_LRA=5:measured_thresh=-33";
+/// How far from the target the quick measurement may be for it to settle that
+/// the output is within the tolerance of 1 LU.
+const QUICK_MARGIN_LU: f64 = 0.5;
+/// From this length on. The full analysis counts the last 3 s of a programme
+/// twice, which on a clip of 15 s has been worth 0.4 LU.
+const QUICK_MIN_SECS: f64 = 120.0;
+
+fn quick_is_enough(quick: &OutputLoudness, target_lufs: f64) -> bool {
+    // False for a NaN or an infinity.
+    (quick.integrated_lufs - target_lufs).abs() <= QUICK_MARGIN_LU
+}
+
 /// Integrated loudness and true peak of an encoded mezzanine's first audio
 /// stream, for QC (slice 5 #12). Same loudnorm analysis as the source pass,
 /// so the two numbers are comparable.
-pub fn measure_output_loudness(tools: &ToolPaths, path: &Path) -> Result<OutputLoudness, String> {
+///
+/// A long programme that is clearly on target is measured the quick way. The
+/// full analysis has the word on everything else, so no verdict changes.
+pub fn measure_output_loudness(
+    tools: &ToolPaths,
+    path: &Path,
+    duration_secs: f64,
+    target_lufs: f64,
+) -> Result<OutputLoudness, String> {
+    if duration_secs >= QUICK_MIN_SECS {
+        match run_output_loudness(tools, path, MEASURE_ONLY) {
+            Ok(quick) if quick_is_enough(&quick, target_lufs) => return Ok(quick),
+            Err(e) if crate::child::interrupted() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    run_output_loudness(tools, path, "loudnorm=print_format=json")
+}
+
+fn run_output_loudness(tools: &ToolPaths, path: &Path, filter: &str) -> Result<OutputLoudness, String> {
     let mut command = Command::new(&tools.ffmpeg);
     command.args(crate::child::analysis_thread_args());
     command.args(["-hide_banner", "-nostats", "-nostdin", "-i"]);
@@ -1049,7 +1033,7 @@ pub fn measure_output_loudness(tools: &ToolPaths, path: &Path) -> Result<OutputL
         "-sn",
         "-dn",
         "-af",
-        "loudnorm=print_format=json",
+        filter,
         "-f",
         "null",
         "-",
@@ -1112,6 +1096,16 @@ mod tests {
 
     /// The manifest is what a person checks a build against by hand, and it had
     /// drifted from the rules above.
+    #[test]
+    fn the_quick_loudness_settles_only_what_is_clearly_on_target() {
+        let at = |integrated_lufs| {
+            quick_is_enough(&OutputLoudness { integrated_lufs, true_peak_dbtp: -2.0 }, -23.0)
+        };
+        assert!(at(-23.0) && at(-22.6) && at(-23.4));
+        assert!(!at(-22.4) && !at(-23.6), "within the tolerance, but close to its edge");
+        assert!(!at(f64::NEG_INFINITY) && !at(f64::NAN));
+    }
+
     #[test]
     fn the_fixture_manifest_agrees_with_the_rules() {
         let text = std::fs::read_to_string(

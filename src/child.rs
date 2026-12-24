@@ -66,6 +66,50 @@ pub fn interrupted() -> bool {
     INTERRUPT.with(|slot| slot.borrow().as_ref().map(|f| f()).unwrap_or(false))
 }
 
+/// Ends the step that runs beside this one, for when its result is not needed
+/// any more.
+pub struct Beside(Arc<AtomicBool>);
+
+impl Beside {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Two steps of a job, at the same time if `at_once` and else one after the
+/// other, `beside` first.
+///
+/// `beside` runs on a thread of its own, under the interrupt of this one: a
+/// cancel or a stop ends both. `here` can end it too. Its result is `None` if
+/// it panicked.
+pub fn side_by_side<A: Send, B>(
+    at_once: bool,
+    beside: impl FnOnce() -> A + Send,
+    here: impl FnOnce(&Beside) -> B,
+) -> (Option<A>, B) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = Beside(stop.clone());
+    if !at_once {
+        let a = beside();
+        return (Some(a), here(&handle));
+    }
+    let check = also_interrupted_by(stop);
+    std::thread::scope(|s| {
+        let a = s.spawn(move || {
+            let _scope = interrupt_scope(check);
+            beside()
+        });
+        let b = here(&handle);
+        (a.join().ok(), b)
+    })
+}
+
+/// This thread's interrupt, or `stop`, for a thread that works for it.
+pub fn also_interrupted_by(stop: Arc<AtomicBool>) -> InterruptCheck {
+    let mine = INTERRUPT.with(|slot| slot.borrow().clone());
+    Arc::new(move || stop.load(Ordering::SeqCst) || mine.as_ref().is_some_and(|f| f()))
+}
+
 /// CPU share of all children together, in percent. 100 is no limit.
 static CPU_SHARE: AtomicU32 = AtomicU32::new(100);
 /// Threads each child is told to use at most. 0 is no limit.
@@ -254,7 +298,10 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Res
                 format!("child process {} after {:.1}s", what, started.elapsed().as_secs_f64()),
             ));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // An ffprobe takes 50 ms and there are several in a job; a long pass
+        // is asked ten times a second.
+        let pause = started.elapsed() / 10;
+        std::thread::sleep(pause.clamp(Duration::from_millis(5), Duration::from_millis(100)));
     };
 
     Ok(Output {
@@ -479,6 +526,37 @@ mod tests {
         assert!(running.try_wait().unwrap().is_none());
         let _ = running.kill();
         let _ = running.wait();
+    }
+
+    /// Every way the steps of a job can end while they run side by side.
+    #[test]
+    fn steps_side_by_side_end_together() {
+        let pass = || output_with_timeout(&mut sleeper(30), Duration::from_secs(60)).map(|_| ());
+        let kind = |r: std::io::Result<()>| r.unwrap_err().kind();
+        let started = Instant::now();
+
+        // A cancel or a stop reaches both.
+        {
+            let _scope = interrupt_scope(Arc::new(move || started.elapsed().as_millis() > 300));
+            let (a, b) = side_by_side(true, pass, |_| pass());
+            assert_eq!(kind(a.unwrap()), std::io::ErrorKind::Interrupted);
+            assert_eq!(kind(b), std::io::ErrorKind::Interrupted);
+        }
+        // One fails for good, and ends the other.
+        let (a, b) = side_by_side(true, pass, |other| {
+            other.stop();
+            "audio cannot be read"
+        });
+        assert_eq!((kind(a.unwrap()), b), (std::io::ErrorKind::Interrupted, "audio cannot be read"));
+        // One panics, and the other keeps its result.
+        let (a, b) = side_by_side(true, || -> u32 { panic!("on purpose") }, |_| 7);
+        assert_eq!((a, b), (None, 7));
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+
+        // One after the other, in this order.
+        let order = std::sync::Mutex::new(Vec::new());
+        side_by_side(false, || order.lock().unwrap().push(1), |_| order.lock().unwrap().push(2));
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 
     #[test]
