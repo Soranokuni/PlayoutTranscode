@@ -1,6 +1,6 @@
 {
   "name": "playout-transcode-ui",
-  "version": "1.0.0",
+  "version": "4.0.0-alpha.0",
   "description": "PlayoutTranscode Web UI & Ingest Monitor",
   "author": "Alex Fountas (Soranokuni) <fountasalexandros@gmail.com> (https://github.com/Soranokuni)",
   "homepage": "https://github.com/Soranokuni/PlayoutTranscode",

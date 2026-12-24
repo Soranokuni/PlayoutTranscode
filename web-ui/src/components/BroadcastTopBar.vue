@@ -2,6 +2,7 @@
   <header class="top-bar">
     <div class="tb-left">
       <h1 class="tb-title">PlayoutTranscode</h1>
+      <span v-if="version" class="tb-version mono" title="Service version">{{ version }}</span>
       <span class="tb-divider"></span>
 
       <div class="tb-path-block">
@@ -89,6 +90,8 @@ const props = defineProps<{
   busy?: boolean
   dl: boolean
   uptime: number
+  /** The running service's version, from `/api/health`. */
+  version?: string
 }>()
 
 defineEmits<{
@@ -183,6 +186,10 @@ const uptimeText = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.tb-version {
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 .tb-title {
   font-size: 16px;
