@@ -509,7 +509,7 @@ mod tests {
         };
         assert_eq!(state(&here).state, JobState::Pending);
         assert_eq!(state(&gone).state, JobState::Failed);
-        assert_eq!(trim_out().await, 5000, "the migrations ran, after the claim");
+        assert_eq!(trim_out().await, 5000, "the migrations ran");
         assert_eq!(f.starter.handle.deferred(), Deferred::default(), "once is enough");
     }
 }

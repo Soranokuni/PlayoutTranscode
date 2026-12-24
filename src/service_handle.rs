@@ -1523,7 +1523,11 @@ mod lifecycle_tests {
         cfg.paths.target_folder = target.to_string_lossy().to_string();
 
         let handle = ServiceHandle::new();
-        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool.clone(), "ours", no_hooks())
+        let hooks = StartHooks {
+            stops: 0,
+            prepare: &|| panic!("rows are rewritten only for a folder that is ours"),
+        };
+        let err = start_processing_loop(&handle, &cfg, &jobs, &tools, pool.clone(), "ours", hooks)
             .unwrap_err();
         assert!(err.reason.contains("already owned"), "{err:?}");
         assert_eq!(handle.state(), ServiceState::Stopped, "a refused start leaves nothing running");
