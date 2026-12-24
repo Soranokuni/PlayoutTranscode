@@ -14,6 +14,7 @@ pub mod db;
 pub mod encoder;
 pub mod fingerprint;
 pub mod identity;
+pub mod ingest_start;
 pub mod instance_lock;
 pub mod jobs;
 pub mod logging;

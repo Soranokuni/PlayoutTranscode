@@ -2,6 +2,7 @@ use crate::bootstrap::ToolchainStatus;
 use crate::config::AppConfig;
 use crate::db::{self, AssetResponse};
 use crate::jobs::{JobQueue, JobState};
+use crate::ingest_start::IngestStarter;
 use crate::service_handle::{ServiceHandle, StartBlock};
 use axum::{
     extract::{Path, Query, State},
@@ -30,6 +31,7 @@ pub struct ServerState {
     config_file: Arc<Mutex<std::path::PathBuf>>,
     pub toolchain_status: Arc<ToolchainStatus>,
     pub service_handle: ServiceHandle,
+    ingest: IngestStarter,
     pub web_ui_dir: Arc<std::path::PathBuf>,
     pub pool: Arc<SqlitePool>,
     pub started_at: std::time::Instant,
@@ -43,7 +45,9 @@ pub struct ServerState {
 /// one value instead of nine and the test harness can construct it directly.
 pub struct ServerDeps {
     pub jobs: JobQueue,
-    pub config: AppConfig,
+    /// Shared with whoever starts the ingest, so that a folder corrected
+    /// through the API is the one it looks at next.
+    pub config: Arc<Mutex<AppConfig>>,
     pub toolchain_status: ToolchainStatus,
     pub service_handle: ServiceHandle,
     pub web_ui_dir: std::path::PathBuf,
@@ -70,7 +74,7 @@ pub async fn run_server_with_shutdown(
 ) -> Result<(), String> {
     // `run_service` has already refused this. Checked again where the socket is
     // opened, so no other caller can put an unauthenticated API on the network.
-    crate::config::check_exposed_bind(bind_address, &deps.config.server.api_token)
+    crate::config::check_exposed_bind(bind_address, &deps.config.lock().server.api_token)
         .map_err(|e| format!("Refusing to listen: {}", e))?;
 
     let addr = format!("{}:{}", bind_address, port);
@@ -134,7 +138,15 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
     let state_toolchain = Arc::new(toolchain_status);
     let state = ServerState {
         jobs: jobs.clone(),
-        config: Arc::new(Mutex::new(config)),
+        ingest: IngestStarter {
+            handle: service_handle.clone(),
+            config: config.clone(),
+            config_path: config_path.clone(),
+            jobs: jobs.clone(),
+            pool: pool.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        },
+        config,
         config_file: Arc::new(Mutex::new(config_path)),
         toolchain_status: state_toolchain.clone(),
         service_handle,
@@ -1683,9 +1695,14 @@ async fn serve_spa(
 /// to read about it. The reason itself names folders; it is `start_error` in
 /// `/service/status`.
 fn ingest_error(handle: &ServiceHandle) -> Option<&'static str> {
-    handle
-        .start_error()
-        .map(|_| "Ingest did not start. The reason is in the web UI and in the service log.")
+    handle.start_error().map(|_| {
+        if handle.is_waiting_for_folder() {
+            "Ingest is waiting for a folder that does not answer, and starts by itself when it \
+             does. Which one is in the web UI and in the service log."
+        } else {
+            "Ingest did not start. The reason is in the web UI and in the service log."
+        }
+    })
 }
 
 async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
@@ -2320,8 +2337,9 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         saw_v2 = true;
     }
     if let Some(mut tp) = body.toolchain_policy {
-        // The paths name a program this service runs, so whoever can reach the
-        // API must not be the one to choose it. Sending back the value that was
+        // The paths name a program this service runs, and the digest decides
+        // which download it accepts, so whoever can reach the API must not be
+        // the one to choose them. Sending back the value that was
         // read is fine; leaving it out means "keep", not "clear".
         let on_disk = current.effective_toolchain_policy();
         for (key, sent, kept) in [
@@ -2336,6 +2354,16 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
             }
             *sent = kept;
         }
+        // Absent and empty are the same value here, so an empty one is "keep".
+        let sent = tp.download_sha256.trim();
+        if !sent.is_empty() && !sent.eq_ignore_ascii_case(on_disk.download_sha256.trim()) {
+            return Err(
+                "toolchain_policy.download_sha256 can be changed only in config.toml, on the \
+                 computer that runs the service"
+                    .into(),
+            );
+        }
+        tp.download_sha256 = on_disk.download_sha256;
         config.toolchain_policy = Some(tp);
         saw_v2 = true;
     }
@@ -2586,6 +2614,9 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
             .restart_required(&state.config.lock()),
         // Additive. Why the ingest is not running although it was asked to.
         "start_error": state.service_handle.start_error(),
+        // Additive. It is off only because a folder does not answer; the
+        // service keeps looking and starts by itself.
+        "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
     }))
 }
 
@@ -2619,84 +2650,44 @@ async fn post_start_service(State(state): State<ServerState>) -> impl IntoRespon
         );
     }
 
-    // `ensure_toolchain` spawns processes and hashes binaries (F-07).
-    let tools = match tokio::task::spawn_blocking(crate::bootstrap::ensure_toolchain).await {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            state
-                .service_handle
-                .record_start_failure(StartBlock::Toolchain, &e);
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": format!("FFmpeg toolchain: {}", e),
-                })),
-            )
-        }
-        Err(e) => {
-            tracing::error!("toolchain check task failed: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "success": false, "error": "internal_error" })),
-            );
-        }
-    };
-
-    let registry_id = match db::registry_id(&state.pool).await {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!("Could not read this registry's identity: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "success": false, "error": "internal_error" })),
-            );
-        }
-    };
-
-    // Off the runtime (PL-07): starting creates the target folder and writes
-    // the media-root claim into it, and on an SMB target that stops answering
-    // either one held a runtime worker for the whole network timeout.
-    let started = {
-        let handle = state.service_handle.clone();
-        let jobs = state.jobs.clone();
-        let pool = state.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::service_handle::start_processing_loop(
-                &handle,
-                &config,
-                &jobs,
-                &tools,
-                pool,
-                &registry_id,
-            )
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("start task failed: {}", e)))
-    };
+    // Off the runtime (F-07, PL-07): this looks at the folders, which on an SMB
+    // share that stops answering takes the whole network timeout, and runs
+    // FFmpeg. If the request times out meanwhile, the start still goes on.
+    let starter = state.ingest.clone();
+    let started = tokio::task::spawn_blocking(move || starter.start_now()).await;
+    let state_now = state.service_handle.state().as_str();
     match started {
-        Ok(()) => (
+        Ok(Ok(())) => (
             StatusCode::OK,
-            Json(serde_json::json!({
-                "success": true,
-                "state": state.service_handle.state().as_str(),
-            })),
+            Json(serde_json::json!({ "success": true, "state": state_now })),
         ),
-        // The state machine lost a race with another start, or the target
-        // folder could not be created. The former is a conflict; both are
-        // reported the same way the guard above is, so a client has one shape
-        // to handle.
-        Err(e) => {
-            state
-                .service_handle
-                .record_start_failure(StartBlock::Other, &e);
+        // One shape for every refusal, so a client reads the status for the
+        // kind and `error` for the reason: 400 for the settings, 503 for a
+        // missing FFmpeg, 409 for a folder or for another start or stop.
+        Ok(Err(refusal)) => {
+            let (status, error) = match refusal.block {
+                StartBlock::Settings => (StatusCode::BAD_REQUEST, refusal.reason),
+                StartBlock::Toolchain => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("FFmpeg toolchain: {}", refusal.reason),
+                ),
+                StartBlock::Folder | StartBlock::Other => (StatusCode::CONFLICT, refusal.reason),
+            };
             (
-                StatusCode::CONFLICT,
+                status,
                 Json(serde_json::json!({
                     "success": false,
-                    "error": e,
-                    "state": state.service_handle.state().as_str(),
+                    "error": error,
+                    "state": state_now,
+                    "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
                 })),
+            )
+        }
+        Err(e) => {
+            tracing::error!("Start task failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": "internal_error" })),
             )
         }
     }

@@ -22,6 +22,13 @@ written from this list.
 - When the ingest cannot start with the service (a folder that is missing, or inside the program's
   own folder, or FFmpeg not there), an orange line at the top of the web UI and an error in the log
   say why and what to change. It used to stay stopped without a word.
+- When the PC starts before the NAS (after a power cut), the ingest waits for the watch and target
+  folders and starts by itself when they answer. The orange line in the web UI names the folder it is
+  waiting for. **Start** looks again at once.
+- **Start** now checks the folders the same way as the start with the service, and a folder that is
+  only another name (junction, short name) for a system folder is refused too.
+- The checksum of the ffmpeg download (`download_sha256`) can be changed only in `config.toml`, like
+  the ffmpeg paths.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

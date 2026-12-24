@@ -7,13 +7,14 @@
 //! stop, because the Service Control Manager delivers `Stop` through a callback
 //! and not as Ctrl-C.
 
+use crate::ingest_start::{self, Deferred, IngestStarter};
+use crate::media_root::ClaimError;
 use crate::{
-    bootstrap, config, db, identity, instance_lock, jobs, logging, media_root, paths, processor,
-    profiles, server, service_handle,
+    bootstrap, config, db, instance_lock, jobs, logging, paths, profiles, server, service_handle,
 };
 
 use anyhow::Result;
-use service_handle::{ServiceHandle, StartBlock};
+use service_handle::ServiceHandle;
 use std::sync::Arc;
 
 /// A stop request that can be raised from anywhere, including a non-Tokio
@@ -179,14 +180,24 @@ pub async fn run_service(
             );
         }
     }
-    reconcile_pending_jobs(&pool).await;
+
+    let registry_id = db::registry_id(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Could not read this registry's identity: {}", e))?;
+    let folders = ingest_start::look_at_folders(&app_config, &registry_id).await;
+    let mut deferred = Deferred::default();
+    if folders.watch_ready {
+        reconcile_pending_jobs(&pool).await;
+    } else {
+        // Every source would look deleted. Done when the folder answers.
+        deferred.watch = true;
+    }
     // Matches the `prune_old(500)` bound the queue keeps while running.
     if let Ok(existing_jobs) = db::load_durable_jobs_for_queue(&pool, 500).await {
         job_queue.populate(existing_jobs);
     }
 
     let target_root = PathBuf::from(&app_config.paths.target_folder);
-    let _ = std::fs::create_dir_all(&target_root);
 
     // T-3. Before anything can publish into the media folder, establish that it
     // is ours. Two registries sharing one media root is the accident behind
@@ -197,20 +208,28 @@ pub async fn run_service(
     // somebody else's media folder writes files that the other registry will
     // never know about and PlayOut will resolve through whichever of the two it
     // happens to be polling.
+    //
+    // A folder that does not answer is not somebody else's: after a power cut
+    // the NAS is up later than this PC. The service comes up without ingest,
+    // and nothing is published before the claim, which every start makes again.
     if !target_root.to_string_lossy().is_empty() {
-        let registry_id = db::registry_id(&pool)
-            .await
-            .map_err(|e| anyhow::anyhow!("Could not read this registry's identity: {}", e))?;
-        match media_root::claim(&target_root, &registry_id) {
-            Ok(marker) => tracing::info!(
+        match folders.target {
+            Some(Ok(marker)) => tracing::info!(
                 "Media folder {} owned by registry {} since {}",
                 target_root.display(),
                 marker.registry_id,
                 marker.claimed_at
             ),
-            Err(e) => {
+            Some(Err(e @ (ClaimError::Conflict { .. } | ClaimError::Io { .. }))) => {
                 tracing::error!("{}", e);
                 return Err(anyhow::anyhow!("{}", e));
+            }
+            Some(Err(ClaimError::Unreachable { .. })) | None => {
+                tracing::warn!(
+                    "Media folder {} does not answer; starting without it",
+                    target_root.display()
+                );
+                deferred.target = true;
             }
         }
     }
@@ -218,15 +237,26 @@ pub async fn run_service(
     // Only now, with ownership of the media folder established, is it right to
     // rewrite the operator's rows. A start that gets refused above leaves the
     // registry exactly as it found it.
-    db::run_data_migrations(&pool, &paths::database_path())
-        .await
-        .map_err(|e| anyhow::anyhow!("Registry data migration failed: {}", e))?;
+    if !deferred.target {
+        db::run_data_migrations(&pool, &paths::database_path())
+            .await
+            .map_err(|e| anyhow::anyhow!("Registry data migration failed: {}", e))?;
+    }
+    service_handle.set_deferred(deferred);
 
     let config_initialized = app_config.initialized;
 
-    let server_cfg = app_config.clone();
-    let bind_addr = server_cfg.server.bind_address.clone();
-    let port = server_cfg.server.web_port;
+    let bind_addr = app_config.server.bind_address.clone();
+    let port = app_config.server.web_port;
+    let starter = IngestStarter {
+        handle: service_handle.clone(),
+        config: Arc::new(parking_lot::Mutex::new(app_config)),
+        config_path: config_path.clone(),
+        jobs: job_queue.clone(),
+        pool: pool.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let server_cfg = starter.config.clone();
     let sh = service_handle.clone();
     let jq = job_queue.clone();
     let server_pool = pool.clone();
@@ -257,65 +287,8 @@ pub async fn run_service(
     // PlayOut's health light goes green as soon as the socket is up (SB-07)
     // rather than after a filesystem walk and a 25 s hash of the toolchain.
 
-    // One-time move of sidecars written beside their media by earlier versions
-    // into the canonical `<target>/sidecars/` directory (T3-5). Idempotent, so
-    // it costs one directory listing per start after the first -- but that
-    // listing is a `WalkDir` over `<target>/videos`, which on an SMB target is
-    // not free, and it is blocking work that has no business on the runtime.
-    //
-    // Both run on detached OS threads rather than `spawn_blocking`, because
-    // dropping the Tokio runtime waits for blocking tasks to finish and a
-    // 25 s hash would eat most of the 30 s the SCM allows for a stop. Both are
-    // idempotent and both write atomically, so being cut short by a shutdown
-    // only means the next start redoes them.
-    let sidecar_root = target_root.join("videos");
-    std::thread::spawn(move || {
-        let report = identity::migrate_legacy_sidecars(&sidecar_root);
-        if report.moved > 0 || report.failed > 0 {
-            tracing::info!(
-                "Sidecar migration: {} moved, {} already current, {} failed",
-                report.moved,
-                report.already_current,
-                report.failed
-            );
-        }
-    });
-
-    // T-1c. Correct the keyframes on every asset ingested before the parser
-    // was fixed. Every one of them is wrong: the keyframe at pts 0 was dropped,
-    // so `keyframe_safe_start_ms` is one GOP too late, and PlayOut used it as a
-    // floor on the IN point and cut the head off every clip.
-    //
-    // Detached OS thread with the rest of the startup work: each file is an
-    // ffprobe, and on the packet scan that is ~0.1 s apiece, so 35 assets is a
-    // few seconds -- but it is blocking work with no business on the runtime,
-    // and a large library must not hold up the listener.
-    {
-        let backfill_pool = pool.clone();
-        let backfill_handle = tokio::runtime::Handle::current();
-        std::thread::spawn(move || match bootstrap::ensure_toolchain() {
-            Ok(tools) => {
-                processor::backfill_keyframe_offsets(
-                    &backfill_pool,
-                    &backfill_handle,
-                    &tools.ffprobe,
-                );
-            }
-            Err(e) => tracing::warn!(
-                "Keyframe backfill deferred to the next start: no ffprobe yet ({})",
-                e
-            ),
-        });
-    }
-
-    // C-13. Rows published before the asset payload carried the QC report and
-    // loudness get them from their sidecars. File reads, so off the runtime.
-    {
-        let qc_pool = pool.clone();
-        let qc_handle = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
-            processor::backfill_qc_from_sidecars(&qc_pool, &qc_handle);
-        });
+    if !deferred.target {
+        ingest_start::spawn_target_backfills(&pool, &starter.runtime, &target_root);
     }
 
     // T-4. Keep `status` honest about whether the mezzanine is still on disk.
@@ -366,31 +339,9 @@ pub async fn run_service(
     // is up and health is green by now, so silence looks like a working service.
     if !config_initialized {
         tracing::info!("Ingest is not running: the setup in the web UI has not been completed");
-    } else if let Err(reason) = app_config.validate() {
-        service_handle.record_start_failure(
-            StartBlock::Settings,
-            &ingest_refusal(&reason, &config_path),
-        );
     } else {
         service_handle.add_log("info", "Auto-starting service with configured watch folder");
-        match bootstrap::ensure_toolchain() {
-            Ok(tools) => {
-                let registry_id = db::registry_id(&pool).await.map_err(|e| {
-                    anyhow::anyhow!("Could not read this registry's identity: {}", e)
-                })?;
-                if let Err(e) = service_handle::start_processing_loop(
-                    &service_handle,
-                    &app_config,
-                    &job_queue,
-                    &tools,
-                    pool.clone(),
-                    &registry_id,
-                ) {
-                    service_handle.record_start_failure(StartBlock::Other, &e);
-                }
-            }
-            Err(e) => service_handle.record_start_failure(StartBlock::Toolchain, &e),
-        }
+        starter.start_with_service();
     }
 
     // Daily registry snapshot (T2-13). The asset registry is the playout source
@@ -541,15 +492,6 @@ fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
          open Command Prompt as administrator, run: \"{exe}\" gen-token --config \"{path}\" and \
          enter the token it prints in Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
          bind_address = \"127.0.0.1\" under [server]."
-    )
-}
-
-/// Why the ingest did not start with the service, and where to change it.
-fn ingest_refusal(reason: &str, config_path: &std::path::Path) -> String {
-    format!(
-        "{reason}. Change it in the web UI, Configuration, and press Start, \
-         or in {} and restart the service.",
-        config_path.display()
     )
 }
 

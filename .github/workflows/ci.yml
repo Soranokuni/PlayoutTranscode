@@ -73,9 +73,9 @@ jobs:
       - name: Count clippy warnings
         shell: bash
         env:
-          MAX_WARNINGS: 54
+          MAX_WARNINGS: 50
         run: |
-          cargo clippy --all-targets --locked 2>&1 | tee clippy.log
+          cargo clippy --all-targets --locked --color never 2>&1 | tee clippy.log
           count=$(grep -c '^warning' clippy.log || true)
           echo "clippy warning sites: $count (budget $MAX_WARNINGS)"
           if [ "$count" -gt "$MAX_WARNINGS" ]; then

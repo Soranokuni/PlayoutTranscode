@@ -160,7 +160,7 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
 
     let deps = ServerDeps {
         jobs: jobs.clone(),
-        config: config.clone(),
+        config: Arc::new(parking_lot::Mutex::new(config.clone())),
         toolchain_status: ToolchainStatus {
             ffmpeg_found: true,
             ffprobe_found: true,
@@ -228,7 +228,7 @@ pub fn deps_for(s: &TestServer, config: impl FnOnce(&mut AppConfig)) -> ServerDe
     config(&mut cfg);
     ServerDeps {
         jobs: s.jobs.clone(),
-        config: cfg,
+        config: Arc::new(parking_lot::Mutex::new(cfg)),
         toolchain_status: ToolchainStatus {
             ffmpeg_found: true,
             ffprobe_found: true,

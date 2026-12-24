@@ -86,10 +86,10 @@ fn test_golden_config_contract() {
     assert_eq!(json["encoding"]["preset"].as_str().unwrap(), "medium");
     assert_eq!(json["encoding"]["audio_codec"].as_str().unwrap(), "aac");
     assert_eq!(json["encoding"]["audio_bitrate"].as_str().unwrap(), "320k");
-    assert_eq!(json["profiles"]["a"]["enabled"].as_bool().unwrap(), true);
-    assert_eq!(json["profiles"]["b"]["enabled"].as_bool().unwrap(), true);
-    assert_eq!(json["profiles"]["c"]["enabled"].as_bool().unwrap(), true);
-    assert_eq!(json["initialized"].as_bool().unwrap(), true);
+    assert!(json["profiles"]["a"]["enabled"].as_bool().unwrap());
+    assert!(json["profiles"]["b"]["enabled"].as_bool().unwrap());
+    assert!(json["profiles"]["c"]["enabled"].as_bool().unwrap());
+    assert!(json["initialized"].as_bool().unwrap());
 }
 
 #[test]
