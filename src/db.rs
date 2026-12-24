@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sqlx::AssertSqlSafe;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::path::Path;
 
@@ -176,6 +177,11 @@ impl From<MediaAsset> for AssetResponse {
     }
 }
 
+/// `AssertSqlSafe` in this file: every statement put together at run time was
+/// checked for injection. The parts are constants of this file (this list,
+/// `SUBCLIP_PREDICATE`, fixed table and column names, WHERE clauses picked from
+/// a fixed set) and runs of `?`. Whatever comes from a caller is bound. Keep it
+/// so: a value that is formatted into a statement needs a `bind` instead.
 const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json";
 
 /// Find all assets with a given status. Used for startup recovery scans.
@@ -187,7 +193,7 @@ pub async fn find_all_with_status(
         "SELECT {} FROM media_assets WHERE status = ?1 ORDER BY uuid",
         SELECT_COLS
     );
-    sqlx::query_as::<_, MediaAsset>(&sql)
+    sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(status)
         .fetch_all(pool)
         .await
@@ -372,8 +378,8 @@ async fn snapshot_before_migration(
         .await;
 
     let staging = dir.join(format!(".pre-migration-{}.tmp", uuid::Uuid::new_v4()));
-    let escaped = staging.to_string_lossy().replace('\'', "''");
-    if let Err(e) = sqlx::query(&format!("VACUUM INTO '{}'", escaped))
+    if let Err(e) = sqlx::query("VACUUM INTO ?1")
+        .bind(staging.to_string_lossy().into_owned())
         .execute(pool)
         .await
     {
@@ -415,11 +421,8 @@ pub async fn backup_now(pool: &SqlitePool, data_dir: &Path) -> Result<std::path:
         uuid::Uuid::new_v4()
     ));
 
-    // The path is interpolated because SQLite does not accept a bound parameter
-    // here. Single quotes are doubled so a path containing one cannot terminate
-    // the literal; the value is server-generated, never caller-supplied.
-    let escaped = staging.to_string_lossy().replace('\'', "''");
-    if let Err(e) = sqlx::query(&format!("VACUUM INTO '{}'", escaped))
+    if let Err(e) = sqlx::query("VACUUM INTO ?1")
+        .bind(staging.to_string_lossy().into_owned())
         .execute(pool)
         .await
     {
@@ -951,7 +954,7 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
                 col, col_type, default
             )
         };
-        if let Err(e) = sqlx::query(&sql).execute(&pool).await {
+        if let Err(e) = sqlx::query(AssertSqlSafe(sql)).execute(&pool).await {
             tracing::debug!("{} column may already exist: {}", col, e);
         }
     }
@@ -1395,7 +1398,7 @@ pub async fn find_by_uuid(
         "SELECT {} FROM media_assets WHERE uuid = ?1 AND deleted_at IS NULL",
         SELECT_COLS
     );
-    sqlx::query_as::<_, MediaAsset>(&sql)
+    sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -1407,7 +1410,7 @@ pub async fn find_by_uuid_raw(
     uuid: &str,
 ) -> Result<Option<MediaAsset>, sqlx::Error> {
     let sql = format!("SELECT {} FROM media_assets WHERE uuid = ?1", SELECT_COLS);
-    sqlx::query_as::<_, MediaAsset>(&sql)
+    sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -1423,7 +1426,7 @@ pub async fn find_trashed_by_uuid(
         "SELECT {} FROM media_assets WHERE uuid = ?1 AND deleted_at IS NOT NULL",
         SELECT_COLS
     );
-    sqlx::query_as::<_, MediaAsset>(&sql)
+    sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(uuid)
         .fetch_optional(pool)
         .await
@@ -1503,7 +1506,7 @@ pub async fn find_reproducible_qc_failure(
          ORDER BY (qc_verdict_key IS NOT NULL) DESC, rowid DESC",
         SELECT_COLS
     );
-    let rows = sqlx::query_as::<_, MediaAsset>(&sql)
+    let rows = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(verdict_key)
         .bind(legacy_source_sha256)
         .fetch_all(pool)
@@ -1625,7 +1628,7 @@ pub async fn find_by_fingerprint(
          LIMIT 1",
         SELECT_COLS
     );
-    sqlx::query_as::<_, MediaAsset>(&sql)
+    sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(fingerprint)
         .fetch_optional(pool)
         .await
@@ -2372,7 +2375,7 @@ pub async fn recycle_bin_page(
          ORDER BY deleted_at DESC, uuid LIMIT ?1 OFFSET ?2",
         SELECT_COLS
     );
-    let assets = sqlx::query_as::<_, MediaAsset>(&sql)
+    let assets = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         // SQLite reads a negative limit as "no limit".
         .bind(limit.unwrap_or(-1))
         .bind(offset)
@@ -2565,14 +2568,14 @@ pub async fn purge_folder_with_context(
             "SELECT {} FROM media_assets WHERE deleted_at IS NOT NULL",
             SELECT_COLS
         );
-        sqlx::query_as::<_, MediaAsset>(&sql).fetch_all(pool).await?
+        sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql)).fetch_all(pool).await?
     } else {
         let prefix = like_prefix(norm);
         let sql = format!(
             "SELECT {} FROM media_assets WHERE (original_virtual_folder = ?1 OR original_virtual_folder LIKE ?2 ESCAPE '\\' OR virtual_folder = ?1 OR virtual_folder LIKE ?2 ESCAPE '\\') AND deleted_at IS NOT NULL",
             SELECT_COLS
         );
-        sqlx::query_as::<_, MediaAsset>(&sql)
+        sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
             .bind(norm)
             .bind(prefix)
             .fetch_all(pool)
@@ -2682,7 +2685,7 @@ pub async fn auto_purge_expired_with_context(
         "SELECT {} FROM media_assets WHERE deleted_at IS NOT NULL AND deleted_at <= ?1 ORDER BY deleted_at ASC",
         SELECT_COLS
     );
-    let expired: Vec<MediaAsset> = sqlx::query_as::<_, MediaAsset>(&sql)
+    let expired: Vec<MediaAsset> = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql))
         .bind(&cutoff)
         .fetch_all(pool)
         .await?;
@@ -2956,21 +2959,21 @@ pub async fn find_page(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM media_assets WHERE {}", where_clause);
-    let mut count_q = sqlx::query_as::<_, (i64,)>(&count_sql);
+    let mut count_q = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql));
     if bind_status {
         count_q = count_q.bind(status_filter.unwrap_or_default());
     }
     let (total,) = count_q.fetch_one(pool).await?;
 
     let sql = format!(
-        "SELECT {} FROM media_assets WHERE {} ORDER BY uuid LIMIT {} OFFSET {}",
-        SELECT_COLS, where_clause, limit, offset
+        "SELECT {} FROM media_assets WHERE {} ORDER BY uuid LIMIT ? OFFSET ?",
+        SELECT_COLS, where_clause
     );
-    let mut q = sqlx::query_as::<_, MediaAsset>(&sql);
+    let mut q = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql));
     if bind_status {
         q = q.bind(status_filter.unwrap_or_default());
     }
-    let assets = q.fetch_all(pool).await?;
+    let assets = q.bind(limit).bind(offset).fetch_all(pool).await?;
 
     Ok(AssetPage { assets, total })
 }
@@ -2989,7 +2992,7 @@ pub async fn find_all(
             "SELECT {} FROM media_assets WHERE status = ?1 AND deleted_at IS NULL ORDER BY uuid",
             SELECT_COLS
         );
-        sqlx::query_as::<_, MediaAsset>(&filtered)
+        sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(filtered))
             .bind(status)
             .fetch_all(pool)
             .await
@@ -2998,7 +3001,7 @@ pub async fn find_all(
             "SELECT {} FROM media_assets WHERE deleted_at IS NULL ORDER BY uuid",
             SELECT_COLS
         );
-        sqlx::query_as::<_, MediaAsset>(&sql).fetch_all(pool).await
+        sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql)).fetch_all(pool).await
     }
 }
 
@@ -3014,7 +3017,7 @@ pub async fn find_batch(
         "SELECT {} FROM media_assets WHERE uuid IN ({}) AND deleted_at IS NULL",
         SELECT_COLS, placeholders
     );
-    let mut query = sqlx::query_as::<_, MediaAsset>(&sql);
+    let mut query = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(sql));
     for uuid in uuids {
         query = query.bind(uuid);
     }
@@ -3285,7 +3288,7 @@ pub async fn delete_durable_jobs(pool: &SqlitePool, ids: &[String]) -> Result<u6
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("DELETE FROM transcode_jobs WHERE id IN ({})", placeholders);
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(AssertSqlSafe(sql));
         for id in chunk {
             q = q.bind(id);
         }
@@ -3899,7 +3902,7 @@ pub async fn query_db_assets(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM media_assets{}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
     for b in &binds {
         count_q = count_q.bind(b);
     }
@@ -3916,7 +3919,7 @@ pub async fn query_db_assets(
         "SELECT {} FROM media_assets{} ORDER BY COALESCE(deleted_at, '9999') ASC, display_name ASC, uuid ASC LIMIT ? OFFSET ?",
         SELECT_COLS, where_sql
     );
-    let mut page_q = sqlx::query_as::<_, MediaAsset>(&page_sql);
+    let mut page_q = sqlx::query_as::<_, MediaAsset>(AssertSqlSafe(page_sql));
     for b in &binds {
         page_q = page_q.bind(b);
     }
@@ -4131,7 +4134,7 @@ pub async fn query_db_jobs(
     };
 
     let count_sql = format!("SELECT COUNT(*) FROM transcode_jobs{}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql));
     for b in &binds {
         count_q = count_q.bind(b);
     }
@@ -4142,7 +4145,7 @@ pub async fn query_db_jobs(
         "SELECT * FROM transcode_jobs{} ORDER BY created_at DESC LIMIT ? OFFSET ?",
         where_sql
     );
-    let mut page_q = sqlx::query_as::<_, DurableJobRow>(&page_sql);
+    let mut page_q = sqlx::query_as::<_, DurableJobRow>(AssertSqlSafe(page_sql));
     for b in &binds {
         page_q = page_q.bind(b);
     }
@@ -4298,13 +4301,13 @@ pub async fn get_db_schema(pool: &SqlitePool) -> Result<Vec<DbTableSchema>, sqlx
 
     let mut schemas = Vec::new();
     for t_name in table_names {
-        let (row_count,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {}", t_name))
+        let (row_count,): (i64,) = sqlx::query_as(AssertSqlSafe(format!("SELECT COUNT(*) FROM {}", t_name)))
             .fetch_one(pool)
             .await
             .unwrap_or((0,));
 
         let col_rows: Vec<(i64, String, String, i64, Option<String>, i64)> =
-            sqlx::query_as(&format!("PRAGMA table_info({})", t_name))
+            sqlx::query_as(AssertSqlSafe(format!("PRAGMA table_info({})", t_name)))
                 .fetch_all(pool)
                 .await
                 .unwrap_or_default();
@@ -5529,10 +5532,10 @@ mod tests {
                 .collect()
         }
 
-        let all: Vec<MediaAsset> = sqlx::query_as(&format!(
+        let all: Vec<MediaAsset> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {} FROM media_assets",
             SELECT_COLS
-        ))
+        )))
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -6225,7 +6228,7 @@ mod tests {
             "trg_media_assets_ready_requires_mezzanine_insert",
             "trg_media_assets_ready_requires_mezzanine_update",
         ] {
-            sqlx::query(&format!("DROP TRIGGER {t}"))
+            sqlx::query(AssertSqlSafe(format!("DROP TRIGGER {t}")))
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -6280,9 +6283,25 @@ mod tests {
         .await
         .unwrap();
 
-        run_data_migrations(&pool, &dir.join("test.db")).await.unwrap();
+        // Spelled to break a statement that has the path formatted into it.
+        let home = dir.join("Σταθμός 'α'");
+        run_data_migrations(&pool, &home.join("test.db")).await.unwrap();
 
         let trim = |a: MediaAsset| (a.trim_in_ms, a.trim_out_ms);
+
+        // The snapshot is there and holds the rows as they were. A failed one is
+        // only logged, so nothing else would notice.
+        let snapshot = std::fs::read_dir(backup_dir(&home))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .next()
+            .expect("a snapshot from before the migration");
+        let copy = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&snapshot))
+            .await
+            .unwrap();
+        assert_eq!(trim(find_by_uuid(&copy, "legacy").await.unwrap().unwrap()), (0, 0));
+        copy.close().await;
         assert_eq!(trim(find_by_uuid(&pool, "legacy").await.unwrap().unwrap()), (0, 60_000));
         assert_eq!(trim(find_by_uuid(&pool, "sub").await.unwrap().unwrap()), (10_000, 60_000));
         assert_eq!(trim(find_by_uuid(&pool, "gone").await.unwrap().unwrap()), (0, 30_000));

@@ -22,12 +22,6 @@ ignore = [
     # 2026-12-24. No fixed release exists; the crate is unmaintained, not
     # vulnerable. Replacing it touches every timestamp we write.
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no safe upgrade" },
-    # 2026-12-24. SQLite reads stale memory when a database is opened next to a
-    # crafted -wal file of another page size. The registry sits in the service's
-    # own data directory, and whoever can plant a -wal there can already replace
-    # the registry itself. The fixed SQLite needs sqlx 0.9, which first needs the
-    # review of our dynamic SQL. Remove this entry with that upgrade.
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys: fixed only by sqlx 0.9" },
 ]
 
 [licenses]
