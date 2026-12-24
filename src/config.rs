@@ -117,6 +117,9 @@ fn is_within(child: &str, parent: &str) -> bool {
 /// (F-03). System trees are forbidden outright; the profile containers are
 /// forbidden only as exact roots, because `C:\Users\op\Media\Ingest` is a
 /// perfectly ordinary place to put a watch folder.
+///
+/// Each is listed under the name it was found by and under its real path, so
+/// that neither a short name nor a junction on either side hides a match.
 fn forbidden_roots() -> Vec<(String, bool)> {
     let mut roots: Vec<(String, bool)> = Vec::new();
     for var in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)"] {
@@ -162,9 +165,21 @@ fn forbidden_roots() -> Vec<(String, bool)> {
             roots.push((r.to_string(), false));
         }
     }
+    let real: Vec<(String, bool)> = roots
+        .iter()
+        .map(|(root, exact)| (real_dir(Path::new(root)), *exact))
+        .filter(|(root, _)| !is_drive_or_fs_root(root))
+        .collect();
+    roots.extend(real);
     roots.sort();
     roots.dedup();
     roots
+}
+
+/// Where a path really leads, normalised: short names, junctions, mapped and
+/// substituted drives resolved, as far as the path exists.
+fn real_dir(p: &Path) -> String {
+    normalize_dir(&crate::paths::canonicalize_existing_prefix(p))
 }
 
 /// Reject a media root that is a drive/filesystem root, a system location, or
@@ -187,12 +202,25 @@ fn validate_media_root(label: &str, raw: &str) -> Result<String, String> {
     }) {
         return Err(format!("{} must not contain '.' or '..': '{}'", label, raw));
     }
+    // The name can look harmless and lead somewhere else (a junction, a short
+    // name), and it is the real folder that gets watched, and emptied when
+    // `clean_source_after_success` is on.
+    let real = real_dir(path);
+    let system_drive = std::env::var("SystemDrive")
+        .map(|d| normalize_dir(Path::new(&d)))
+        .unwrap_or_default();
+    // Another drive reached through a mount folder is a normal place for media.
+    if real == system_drive {
+        return Err(format!("{label} '{raw}' leads to the root of the system drive"));
+    }
     for (root, exact_only) in forbidden_roots() {
-        let hit = if exact_only {
-            norm == root
-        } else {
-            is_within(&norm, &root)
-        };
+        let hit = [&norm, &real].into_iter().any(|dir| {
+            if exact_only {
+                *dir == root
+            } else {
+                is_within(dir, &root)
+            }
+        });
         if hit {
             return Err(format!(
                 "{label} '{raw}' is not allowed: '{root}' belongs to Windows, to this program or \
@@ -1326,7 +1354,28 @@ impl AppConfig {
         Ok(config)
     }
 
+    /// Everything a configuration has to satisfy, including a watch folder that
+    /// is there now.
     pub fn validate(&self) -> Result<(), String> {
+        self.check_settings()?;
+        self.check_watch_folder()
+    }
+
+    /// Apart from [`Self::check_settings`] because the answer can change by
+    /// itself: a NAS that is still starting is not a wrong setting.
+    pub fn check_watch_folder(&self) -> Result<(), String> {
+        if Path::new(self.paths.watch_folder.trim()).is_dir() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Watch folder does not exist: {}",
+                self.paths.watch_folder
+            ))
+        }
+    }
+
+    /// The settings themselves, whether or not the folders answer right now.
+    pub fn check_settings(&self) -> Result<(), String> {
         // Binding anywhere other than loopback exposes every mutating route to
         // the LAN, so it is allowed only with an API token set (F-02).
         check_exposed_bind(&self.server.bind_address, &self.server.api_token)
@@ -1379,24 +1428,12 @@ impl AppConfig {
                     .into(),
             );
         }
-        // If both already exist, compare their canonical forms too, so symlinks
-        // and 8.3 short names cannot hide the overlap.
-        let watch = Path::new(self.paths.watch_folder.trim());
-        let target = Path::new(self.paths.target_folder.trim());
-        if let (Ok(cw), Ok(ct)) = (watch.canonicalize(), target.canonicalize()) {
-            let cw = normalize_dir(&cw);
-            let ct = normalize_dir(&ct);
-            if is_within(&ct, &cw) || is_within(&cw, &ct) {
-                return Err(
-                    "watch_folder and target_folder resolve to overlapping directories".into(),
-                );
-            }
-        }
-        if !watch.exists() || !watch.is_dir() {
-            return Err(format!(
-                "Watch folder does not exist: {}",
-                self.paths.watch_folder
-            ));
+        // The real paths too, so symlinks and 8.3 short names cannot hide the
+        // overlap.
+        let cw = real_dir(Path::new(self.paths.watch_folder.trim()));
+        let ct = real_dir(Path::new(self.paths.target_folder.trim()));
+        if is_within(&ct, &cw) || is_within(&cw, &ct) {
+            return Err("watch_folder and target_folder resolve to overlapping directories".into());
         }
         // `validate()` is pure: the target directory is created by
         // `start_processing_loop`, not as a side effect of validating an
@@ -2078,6 +2115,84 @@ mod validation_tests {
             }
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder link: a junction on Windows (no privilege needed), a symlink
+    /// elsewhere.
+    fn link_dir(link: &Path, to: &Path) {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+
+    /// The rule is about the folder that gets watched and emptied, not about
+    /// what it is called.
+    #[test]
+    fn a_link_does_not_hide_a_forbidden_folder() {
+        let dir = tmp_dir("links");
+        let system = if cfg!(windows) {
+            PathBuf::from(std::env::var("SystemRoot").unwrap())
+        } else {
+            PathBuf::from("/etc")
+        };
+        let root = system.ancestors().last().unwrap().to_path_buf();
+        link_dir(&dir.join("to_system"), &system);
+        link_dir(&dir.join("to_root"), &root);
+        fs::create_dir_all(dir.join("media")).unwrap();
+        link_dir(&dir.join("to_media"), &dir.join("media"));
+
+        for bad in ["to_system", "to_system/not/there/yet", "to_root"] {
+            let mut cfg = good_config(&dir);
+            cfg.paths.target_folder = dir.join(bad).to_string_lossy().to_string();
+            assert!(cfg.check_settings().is_err(), "{bad}");
+        }
+        let mut cfg = good_config(&dir);
+        cfg.paths.target_folder = dir.join("to_media").to_string_lossy().to_string();
+        assert_eq!(cfg.check_settings(), Ok(()), "a link to an ordinary folder is fine");
+        // The target does not exist yet, and still it is inside the watch folder.
+        cfg.paths.watch_folder = dir.join("media").to_string_lossy().to_string();
+        cfg.paths.target_folder = dir.join("to_media/out").to_string_lossy().to_string();
+        assert!(cfg.check_settings().is_err(), "overlap through a link");
+
+        // The links first: removing a tree must not go through them.
+        for link in ["to_system", "to_root", "to_media"] {
+            let link = dir.join(link);
+            let _ = if cfg!(windows) { fs::remove_dir(&link) } else { fs::remove_file(&link) };
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The program's own folder under its 8.3 name, where the volume has them.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_does_not_hide_a_forbidden_folder() {
+        for short in ["C:/PROGRA~1/Media", "C:/PROGRA~2/Media"] {
+            if !Path::new(short).parent().unwrap().exists() {
+                continue;
+            }
+            assert!(validate_media_root("watch_folder", short).is_err(), "{short}");
+        }
+    }
+
+    /// A NAS that is still starting is not a wrong setting.
+    #[test]
+    fn a_missing_watch_folder_is_told_apart_from_a_wrong_setting() {
+        let dir = tmp_dir("missing_watch");
+        let mut cfg = good_config(&dir);
+        cfg.paths.watch_folder = dir.join("nas").to_string_lossy().to_string();
+        assert_eq!(cfg.check_settings(), Ok(()));
+        assert!(cfg.check_watch_folder().is_err());
+        assert!(cfg.validate().is_err(), "saving it is still refused");
         let _ = fs::remove_dir_all(&dir);
     }
 
