@@ -25,6 +25,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/jobs/pending` | GET | — | `JobRecord[]` (state `Pending`, oldest first) |
 | `/api/jobs/{id}/retry` | POST | `optional {"input_path": string}` | `{"success": true}`; `404` unknown job; `422` no input; `409` service not running/queue full |
 | `/api/jobs/retry-failed` | POST | — | `{"submitted": n, "source_missing": n, "errors": n}` |
+| `/api/recycle-bin` | GET | optional `?limit=&offset=` | `AssetResponse[]`, latest deletion first. Whole list without the parameters; the total is always in `X-Total-Count` |
 | `/api/config` | GET | — | `ConfigPayload` (§4) |
 | `/api/config` | PUT | partial `ConfigPayload` sections | `{"success": true}`; `422` validation error; `500` save failure |
 | `/api/toolchain` | GET | — | `ToolchainStatus` (§6) |
