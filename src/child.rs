@@ -71,6 +71,9 @@ static CPU_SHARE: AtomicU32 = AtomicU32::new(100);
 /// Threads each child is told to use at most. 0 is no limit.
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static SHARE_REFUSED: AtomicBool = AtomicBool::new(false);
+/// The job object carries a CPU share now.
+#[cfg(windows)]
+static SHARE_SET: AtomicBool = AtomicBool::new(false);
 
 /// Hold every child, running or still to come, to `limits`; `None` lifts them.
 ///
@@ -86,7 +89,16 @@ pub fn limit_children(limits: Option<Limits>) -> Result<(), String> {
     THREAD_LIMIT.store(limits.map_or(0, |l| l.threads), Ordering::SeqCst);
     let share = limits.map(|l| l.cpu_percent).filter(|p| *p < 100);
     #[cfg(windows)]
-    let set = windows_job::set_cpu_share(share);
+    let set = if share.is_some() || SHARE_SET.load(Ordering::SeqCst) {
+        windows_job::set_cpu_share(share)
+    } else {
+        // It was never taken, so there is nothing to lift that could fail.
+        Ok(())
+    };
+    #[cfg(windows)]
+    if set.is_ok() {
+        SHARE_SET.store(share.is_some(), Ordering::SeqCst);
+    }
     #[cfg(not(windows))]
     let set = if share.is_some() {
         Err("only Windows can limit the CPU share".to_string())

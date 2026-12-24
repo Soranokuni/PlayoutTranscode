@@ -242,6 +242,7 @@ impl AirGuard {
         if wanted == st.applied && !st.still_limited() {
             return;
         }
+        let tried_before = st.still_limited();
         st.cpu_refused = (self.apply)(wanted).err();
         st.applied = wanted;
         self.slots.one_at_a_time(wanted.is_some());
@@ -256,6 +257,8 @@ impl AirGuard {
                 why
             ),
             (None, None) => tracing::info!("On-air limit is off"),
+            // Said once, not at every hint.
+            (None, Some(_)) if tried_before => {}
             (None, Some(why)) => tracing::warn!(
                 "Aether is off air, but the CPU share could not be lifted: {}",
                 why
