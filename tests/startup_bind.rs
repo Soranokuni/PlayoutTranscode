@@ -368,7 +368,10 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
 /// was green, the web UI said "stopped", and the log had nothing.
 #[tokio::test]
 async fn a_folder_that_stops_the_ingest_is_named_in_the_log_and_the_api() {
-    let dir = temp_dir("refused-folder");
+    // The rule compares spellings, and the service has the long one of its data
+    // folder. The temp folder of a CI runner is a short one (`RUNNER~1`).
+    let dir = temp_dir("refused-folder").canonicalize().unwrap();
+    let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
     let port = free_port();
     let config = write_config(&dir, port, "127.0.0.1", TOKEN);
     let text = std::fs::read_to_string(&config).unwrap();
