@@ -290,6 +290,7 @@ export function useEventStream() {
     schedulePolling()
     // The library is otherwise fetched on load, where it was refused.
     void fetchAssets()
+    void followRunningDownload()
     await fetchAll()
     return { ok: true }
   }
@@ -1075,6 +1076,15 @@ export function useEventStream() {
     }, 2000)
   }
 
+  /** A download already in flight when the tab opened, or when it was paused for
+   *  a token, still has to be followed to its end. */
+  async function followRunningDownload() {
+    const ds = await apiGet<{ status: string }>('/download/status')
+    if (!ds) return
+    downloading.value = ds.status === 'downloading'
+    if (downloading.value) startDownloadPolling()
+  }
+
   function onVisibilityChange() {
     if (document.visibilityState === 'visible' && !isAuthRequired()) {
       void fetchLive()
@@ -1157,14 +1167,7 @@ export function useEventStream() {
     schedulePolling()
     document.addEventListener('visibilitychange', onVisibilityChange)
 
-    // A download already in flight when the tab opened still has to be
-    // followed to its end.
-    void apiGet<{ status: string }>('/download/status').then((ds) => {
-      if (ds?.status === 'downloading') {
-        downloading.value = true
-        startDownloadPolling()
-      }
-    })
+    void followRunningDownload()
   })
 
   onUnmounted(() => {

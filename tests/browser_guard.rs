@@ -122,6 +122,8 @@ async fn the_baseline_aether_works_unchanged() {
             "/api/health",
             "/api/v2/assets?limit=500&offset=0",
             "/api/assets?limit=500&offset=0",
+            "/api/v2/assets/3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+            "/api/assets/3f2504e0-4f89-41d3-9a0c-0305e82c3301",
             "/api/recycle-bin",
             "/api/folders/colors",
             "/api/v2/media-root",
@@ -215,6 +217,14 @@ async fn a_network_bind_answers_to_addresses_its_own_name_and_the_listed_names()
         "x.ingest.station.example",
         "192.168.1.20.evil.example",
         "[evil.example]",
+        "127.0.0.1@evil.example",
+        "127.0.0.1:80@evil.example",
+        "0x7f.1",
+        "0177.0.0.1",
+        "127.0.0.1%00.evil.example",
+        "127.0.0.1:",
+        "127.0.0.1:99999",
+        "..",
         "a b",
     ] {
         let line = host_status(&s, bad).await;
