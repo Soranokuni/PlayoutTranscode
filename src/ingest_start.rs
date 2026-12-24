@@ -40,8 +40,18 @@ pub struct Refusal {
     pub reason: String,
 }
 
+impl From<ClaimError> for Refusal {
+    fn from(e: ClaimError) -> Self {
+        let block = match e {
+            ClaimError::Unreachable { .. } => StartBlock::Folder,
+            ClaimError::Conflict { .. } | ClaimError::Io { .. } => StartBlock::Other,
+        };
+        Self::new(block, e.to_string())
+    }
+}
+
 impl Refusal {
-    fn new(block: StartBlock, reason: impl Into<String>) -> Self {
+    pub fn new(block: StartBlock, reason: impl Into<String>) -> Self {
         Self {
             block,
             reason: reason.into(),
@@ -115,18 +125,20 @@ impl IngestStarter {
     /// Start with the service. Returns at once; the outcome is in the service
     /// handle.
     pub fn start_with_service(&self) {
-        self.keep_trying(Duration::ZERO);
+        self.keep_trying(self.handle.stops(), Duration::ZERO);
     }
 
     /// Start because the operator asked. A folder that does not answer is
     /// reported as the reason, and the service keeps looking for it.
     pub fn start_now(&self) -> Result<(), Refusal> {
-        let outcome = self.try_start(None);
+        let stops = self.handle.stops();
+        let outcome = self.try_start(stops);
         if let Err(refusal) = &outcome {
-            self.handle
-                .record_start_failure(refusal.block, &refusal.reason);
-            if refusal.block == StartBlock::Folder {
-                self.keep_trying(WAIT_FIRST);
+            let stands = self
+                .handle
+                .record_unless_stopped(stops, refusal.block, &refusal.reason);
+            if stands && refusal.block == StartBlock::Folder {
+                self.keep_trying(stops, WAIT_FIRST);
             }
         }
         outcome
@@ -134,8 +146,8 @@ impl IngestStarter {
 
     /// Try until it starts, until something other than a folder refuses it, or
     /// until a stop ends the wait. One such thread at a time.
-    fn keep_trying(&self, first_delay: Duration) {
-        let Some(token) = self.handle.begin_wait() else {
+    fn keep_trying(&self, stops: u64, first_delay: Duration) {
+        let Some(token) = self.handle.begin_wait(stops) else {
             return;
         };
         let this = self.clone();
@@ -143,7 +155,7 @@ impl IngestStarter {
             let mut delay = first_delay;
             let mut said: Option<String> = None;
             while this.handle.wait_continues_after(token, delay) {
-                match this.try_start(Some(token)) {
+                match this.try_start(stops) {
                     Ok(()) => {
                         if said.is_some() || !first_delay.is_zero() {
                             tracing::info!("The folders answer again; the ingest started by itself");
@@ -153,9 +165,9 @@ impl IngestStarter {
                     Err(refusal) => {
                         let waiting = refusal.block == StartBlock::Folder;
                         // Once per reason, not once per try.
-                        if this.handle.is_waiting(token) && said.as_ref() != Some(&refusal.reason) {
+                        if said.as_ref() != Some(&refusal.reason) {
                             this.handle
-                                .record_start_failure(refusal.block, &refusal.reason);
+                                .record_unless_stopped(stops, refusal.block, &refusal.reason);
                             said = Some(refusal.reason);
                         }
                         if !waiting {
@@ -174,7 +186,9 @@ impl IngestStarter {
     }
 
     /// Check everything a start needs, in order, and start.
-    fn try_start(&self, wait: Option<u64>) -> Result<(), Refusal> {
+    ///
+    /// `stops` is [`ServiceHandle::stops`] when the start was asked for.
+    fn try_start(&self, stops: u64) -> Result<(), Refusal> {
         let config = self.config.lock().clone();
         config
             .check_settings()
@@ -192,19 +206,10 @@ impl IngestStarter {
                     format!("Could not read this registry's identity: {e}"),
                 )
             })?;
-        match media_root::claim(Path::new(config.paths.target_folder.trim()), &registry_id) {
-            Ok(_) => {}
-            Err(e @ ClaimError::Unreachable { .. }) => {
-                return Err(Refusal::new(
-                    StartBlock::Folder,
-                    self.how_it_goes_on(&format!(
-                        "Target folder cannot be used: {}",
-                        e.to_string().trim_end_matches('.')
-                    )),
-                ))
-            }
-            Err(e) => return Err(Refusal::new(StartBlock::Other, e.to_string())),
-        }
+        // Again in the start itself. Here so that a folder that is somebody
+        // else's is named before FFmpeg is looked at.
+        media_root::claim(Path::new(config.paths.target_folder.trim()), &registry_id)
+            .map_err(|e| self.about_the_target(e.into()))?;
 
         let tools = bootstrap::ensure_toolchain()
             .map_err(|e| Refusal::new(StartBlock::Toolchain, e))?;
@@ -216,11 +221,22 @@ impl IngestStarter {
             self.pool.clone(),
             &registry_id,
             StartHooks {
-                wait,
+                stops,
                 prepare: &|| self.do_deferred(&config),
             },
         )
-        .map_err(|e| Refusal::new(StartBlock::Other, e))
+        .map_err(|e| self.about_the_target(e))
+    }
+
+    fn about_the_target(&self, refusal: Refusal) -> Refusal {
+        if refusal.block != StartBlock::Folder {
+            return refusal;
+        }
+        let reason = refusal.reason.trim_end_matches('.');
+        Refusal::new(
+            StartBlock::Folder,
+            self.how_it_goes_on(&format!("Target folder cannot be used: {reason}")),
+        )
     }
 
     /// The part of the service start that had to wait for a folder. Runs once
@@ -400,7 +416,8 @@ mod tests {
         assert_eq!(refusal.block, StartBlock::Folder);
         assert!(refusal.reason.contains("by itself"), "{}", refusal.reason);
         assert!(handle.is_waiting_for_folder());
-        assert!(handle.begin_wait().is_none(), "one wait at a time");
+        assert!(handle.begin_wait(handle.stops()).is_none(), "one wait at a time");
+        let asked = handle.stops();
         assert!(!f.root.join("target").exists(), "nothing is claimed meanwhile");
 
         stop_processing(handle);
@@ -409,7 +426,7 @@ mod tests {
         // The start the wait was about to make loses to the stop.
         std::fs::create_dir_all(f.root.join("watch")).unwrap();
         let starter = f.starter.clone();
-        let late = tokio::task::spawn_blocking(move || starter.try_start(Some(1)))
+        let late = tokio::task::spawn_blocking(move || starter.try_start(asked))
             .await
             .unwrap();
         assert!(late.is_err());
@@ -432,7 +449,8 @@ mod tests {
         assert_eq!(refusal.block, StartBlock::Other);
         assert!(refusal.reason.contains("already owned"), "{}", refusal.reason);
         assert!(!f.starter.handle.is_waiting_for_folder());
-        assert!(f.starter.handle.begin_wait().is_some(), "no wait is going on");
+        let handle = &f.starter.handle;
+        assert!(handle.begin_wait(handle.stops()).is_some(), "no wait is going on");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -459,9 +477,24 @@ mod tests {
                 .push(JobRecord::new(&p.to_string_lossy(), "pending"));
         }
         f.starter.handle.set_deferred(Deferred {
-            target: false,
+            target: true,
             watch: true,
         });
+        // What the row migrations correct: no OUT point on a published clip.
+        let trim_out = || async {
+            sqlx::query_scalar::<_, i64>("SELECT trim_out_ms FROM media_assets WHERE uuid = 'old'")
+                .fetch_one(f.starter.pool.as_ref())
+                .await
+                .unwrap()
+        };
+        sqlx::query(
+            "INSERT INTO media_assets (uuid, fingerprint, current_path, status, duration_ms)
+             VALUES ('old', 1, 'a', 'error', 5000)",
+        )
+        .execute(f.starter.pool.as_ref())
+        .await
+        .unwrap();
+        assert_eq!(trim_out().await, 0);
         let starter = f.starter.clone();
         let config = f.starter.config.lock().clone();
         tokio::task::spawn_blocking(move || starter.do_deferred(&config))
@@ -476,6 +509,7 @@ mod tests {
         };
         assert_eq!(state(&here).state, JobState::Pending);
         assert_eq!(state(&gone).state, JobState::Failed);
+        assert_eq!(trim_out().await, 5000, "the migrations ran, after the claim");
         assert_eq!(f.starter.handle.deferred(), Deferred::default(), "once is enough");
     }
 }

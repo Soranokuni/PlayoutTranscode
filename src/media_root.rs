@@ -133,6 +133,11 @@ pub fn claim(target_root: &Path, registry_id: &str) -> Result<RegistryMarker, Cl
             );
             Ok(marker)
         }
+        // Read, and not text: somebody's marker all the same.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(ClaimError::Io {
+            path: marker_path,
+            message: format!("the ownership marker is not readable: {}", e),
+        }),
         Err(e) => Err(ClaimError::Unreachable {
             path: marker_path,
             message: e.to_string(),
@@ -181,6 +186,17 @@ mod tests {
             std::env::temp_dir().join(format!("pt_media_root_{}_{}", tag, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Notepad can save it as UTF-16. It is damaged, not away: waiting for it
+    /// to answer would never end.
+    #[test]
+    fn a_marker_that_is_not_text_is_refused_and_not_waited_for() {
+        let root = temp_root("utf16");
+        std::fs::write(root.join(MARKER_FILE_NAME), b"\xff\xfe{\x00}\x00").unwrap();
+        let err = claim(&root, "registry-a").unwrap_err();
+        assert!(matches!(err, ClaimError::Io { .. }), "{err:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
