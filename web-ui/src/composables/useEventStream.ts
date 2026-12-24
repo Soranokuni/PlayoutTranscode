@@ -122,7 +122,7 @@ export interface AirGuardStatus {
   contact_lost: boolean
   cpu_percent: number | null
   /** `refused`: Windows did not take the CPU share. */
-  cpu_limit: 'applied' | 'refused' | null
+  cpu_limit: 'applied' | 'refused' | 'stuck' | null
 }
 
 /** One line of the log ring, keyed by the server's monotonic cursor. */
