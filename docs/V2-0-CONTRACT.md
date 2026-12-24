@@ -32,7 +32,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/events` | GET | — | SSE stream (§7) |
 | `/api/stats` | GET | — | `{"pending","active","completed","failed","total": int}` |
 | `/api/watchfolder` | GET | — | `{"watch_folder","target_folder","settle_secs","poll_secs","stable_polls_min","retry_policy","max_concurrency"}` |
-| `/api/service/status` | GET | — | `{"running": bool}` |
+| `/api/service/status` | GET | — | `{"running": bool, "state": string, "generation": int, "restart_required": bool, "start_error": string \| null}` |
 | `/api/service/start` | POST | — | `{"success": true}` or `{"success": false, "error": "..."}` |
 | `/api/service/stop` | POST | — | `{"success": true}` |
 | `/api/download/start` | POST | — | `{"success": bool}` |
@@ -63,8 +63,13 @@ Route definitions: `src/server.rs:52-84`. `PUT /trim` and `PUT /rating` (correct
 
 ```json
 { "status": "ok", "service": "PlayoutTranscode", "version": "1.0.0",
-  "toolchain_ready": true, "service_running": false, "uptime_ms": 12345 }
+  "toolchain_ready": true, "service_running": false, "ingest_error": null, "uptime_ms": 12345 }
 ```
+
+`ingest_error` is a short sentence when the ingest should be running and did not start, else `null`.
+Health needs no token, so it names no folder: the full reason, with what to change, is `start_error`
+in `/api/service/status`, in the log and at the top of the web UI. `status` stays `ok`; it means the
+service can be reached.
 
 `version` is the service's release as a full semver string, pre-release part included
 (`4.0.0-alpha.0`). From 4.0.0 on, PlayOut and the service carry the same number when they were

@@ -31,6 +31,11 @@
       </button>
     </div>
 
+    <div v-if="serviceStatus?.start_error" class="restart-banner" role="alert">
+      <span class="restart-glyph" aria-hidden="true">⚠</span>
+      <span>{{ serviceStatus.start_error }}</span>
+    </div>
+
     <nav class="tab-bar" role="tablist" aria-label="Sections" @keydown="onTabKeydown">
       <button
         v-for="t in tabs"

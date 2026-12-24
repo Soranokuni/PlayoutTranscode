@@ -1679,6 +1679,15 @@ async fn serve_spa(
     }
 }
 
+/// Health answers without a token, so it says that something is wrong and where
+/// to read about it. The reason itself names folders; it is `start_error` in
+/// `/service/status`.
+fn ingest_error(handle: &ServiceHandle) -> Option<&'static str> {
+    handle
+        .start_error()
+        .map(|_| "Ingest did not start. The reason is in the web UI and in the service log.")
+}
+
 async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
     let uptime_ms = state.started_at.elapsed().as_millis() as u64;
     let toolchain_ready = state.toolchain_ready().await;
@@ -1688,6 +1697,7 @@ async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "toolchain_ready": toolchain_ready,
         "service_running": state.service_handle.is_running(),
+        "ingest_error": ingest_error(&state.service_handle),
         "uptime_ms": uptime_ms,
     }))
 }
@@ -1702,6 +1712,7 @@ async fn health_v2(State(state): State<ServerState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "toolchain_ready": toolchain_ready,
         "service_running": state.service_handle.is_running(),
+        "ingest_error": ingest_error(&state.service_handle),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -2392,6 +2403,8 @@ async fn put_config(
 
     let detail = AuditDetail(config_changes(&current, &patched));
     *state.config.lock() = patched;
+    // What was refused is no longer what is configured.
+    state.service_handle.set_start_error(None);
     (
         axum::Extension(detail),
         Json(serde_json::json!({"success": true})),
@@ -2571,6 +2584,8 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
         "restart_required": state
             .service_handle
             .restart_required(&state.config.lock()),
+        // Additive. Why the ingest is not running although it was asked to.
+        "start_error": state.service_handle.start_error(),
     }))
 }
 

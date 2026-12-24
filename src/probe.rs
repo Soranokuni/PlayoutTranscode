@@ -1107,6 +1107,48 @@ impl ProbeData {
 mod tests {
     use super::*;
 
+    /// The manifest is what a person checks a build against by hand, and it had
+    /// drifted from the rules above.
+    #[test]
+    fn the_fixture_manifest_agrees_with_the_rules() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/manifest.json"),
+        )
+        .unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for f in manifest["fixtures"].as_array().unwrap() {
+            let (name, probe) = (f["name"].as_str().unwrap(), &f["expected_probe"]);
+            let expected = &f["expected_classification"];
+
+            let ext = name.rsplit('.').next().unwrap();
+            let offered = crate::watcher::is_extension_allowed(ext, &[], &[]);
+            assert_eq!(expected["expected_status"] == "ignored", !offered, "{name}");
+
+            if probe["has_video"] == true {
+                let n = |key: &str| probe[key].as_i64().unwrap_or(0);
+                let data = ProbeData {
+                    width: n("width"),
+                    height: n("height"),
+                    fps_num: n("fps_num"),
+                    fps_den: n("fps_den"),
+                    avg_fps_num: n("avg_fps_num"),
+                    avg_fps_den: n("avg_fps_den"),
+                    field_order: if f["class"] == "interlaced_tff" {
+                        "tt".into()
+                    } else {
+                        "progressive".into()
+                    },
+                    ..Default::default()
+                };
+                assert_eq!(
+                    expected["profile"],
+                    format!("{:?}", data.profile_id()),
+                    "{name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_snap_fps_pal() {
         assert_eq!(snap_fps_rational(25, 1), (25, 1));

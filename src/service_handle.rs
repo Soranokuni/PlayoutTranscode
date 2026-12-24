@@ -140,6 +140,9 @@ pub struct ServiceHandle {
     /// Hash of the config the processing loop was started with (T2-12).
     /// `None` when it has never been started.
     started_config_hash: Arc<Mutex<Option<u64>>>,
+    /// Why the ingest is not running although it was asked to. `None` once it
+    /// runs, or once what stood in the way has been changed.
+    start_error: Arc<Mutex<Option<String>>>,
     pub download_status: Arc<Mutex<Option<String>>>,
     pub log_lines: Arc<Mutex<std::collections::VecDeque<LogLine>>>,
     pub active_pids: ActivePids,
@@ -154,12 +157,25 @@ impl ServiceHandle {
             cmd_tx: Arc::new(Mutex::new(None)),
             retry_tx: Arc::new(StdMutex::new(None)),
             started_config_hash: Arc::new(Mutex::new(None)),
+            start_error: Arc::new(Mutex::new(None)),
             download_status: Arc::new(Mutex::new(None)),
             log_lines: Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(
                 LOG_RING_CAPACITY,
             ))),
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_start_error(&self, reason: Option<String>) {
+        *self.start_error.lock() = reason;
+    }
+
+    /// Never set while the ingest runs, whatever was refused before.
+    pub fn start_error(&self) -> Option<String> {
+        if self.is_running() {
+            return None;
+        }
+        self.start_error.lock().clone()
     }
 
     /// Submit a manual retry for an input file. Fails if the service is not running.
@@ -518,6 +534,7 @@ pub fn start_processing_loop(
     // into the closure, only the closure can clear it on stop.
     let cleanup_retry_tx = handle_for_thread.retry_tx.clone();
 
+    handle.set_start_error(None);
     handle.add_log("info", "Transcoding service started");
 
     let per_encode_threads = config
@@ -912,6 +929,8 @@ pub fn poll_download_status(handle: &ServiceHandle) -> Option<String> {
         if msg == "ok" {
             *s = None;
             drop(s);
+            // The only start error a download can follow is the missing FFmpeg.
+            handle.set_start_error(None);
             let (_, status) = crate::bootstrap::audit_toolchain();
             let ver = status.ffmpeg_version.unwrap_or_default();
             handle.add_log("info", &format!("FFmpeg {} downloaded and ready", ver));
