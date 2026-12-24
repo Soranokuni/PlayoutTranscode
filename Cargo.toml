@@ -62,6 +62,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
 ] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 2
+
 [profile.release]
 panic = "unwind"
 codegen-units = 1
