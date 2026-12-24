@@ -14,6 +14,13 @@
 #
 # Installs nothing and needs no elevation. The numbers are only comparable on
 # the same machine, with nothing else running.
+#
+# The "(service)" rows are the time in which no tool ran. They hold the hashing,
+# and also what surrounds it: queries, QC, rename, sidecar, the up to 100 ms
+# child.rs takes to notice that a tool ended, 200 ms of flush wait after an
+# encode. The source was just copied, so it is probably hashed from the disk cache.
+# A build that hashes while a tool runs shows less there without doing less
+# work: compare "Outside encode s" and the CPU columns for that.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$FfmpegDir,
@@ -153,6 +160,7 @@ try {
         Write-Host "Idle: $($idle.one_core_pct)% of one core, $($idle.working_set_mb) MB"
     }
 
+    $aborted = $null
     $results = foreach ($f in $media) {
         Write-Host "Ingest $($f.Name) ..." -NoNewline
         $staged = Join-Path $staging $f.Name
@@ -167,12 +175,14 @@ try {
         $job = $null
         $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
         while (-not $job) {
-            if ((Get-Date) -gt $deadline) { throw "$($f.Name) did not finish in $TimeoutMinutes minutes" }
-            if ($svc.HasExited) { throw "The service exited during $($f.Name)" }
+            # The files already measured are still reported.
+            if ((Get-Date) -gt $deadline) { $aborted = "$($f.Name) did not finish in $TimeoutMinutes minutes"; break }
+            if ($svc.HasExited) { $aborted = "The service exited during $($f.Name)"; break }
             Start-Sleep -Milliseconds 500
             $job = @(Invoke-RestMethod "$base/api/jobs") | ForEach-Object { $_ } |
                 Where-Object { $_.input_path -eq $source -and $_.phase -in "completed", "failed", "skipped" } | Select-Object -First 1
         }
+        if ($aborted) { Write-Host " $aborted"; break }
         Start-Sleep -Milliseconds 500 # the last log line and the shim line
         $after = Get-Counters $svc.Id
 
@@ -189,10 +199,15 @@ try {
                 $wall = ($g.Group | ForEach-Object { $_.end_ms - $_.start_ms } | Measure-Object -Sum).Sum
                 & $add $g.Name $wall ($g.Group | Measure-Object cpu_ms -Sum).Sum $g.Count
             }
+            # Tools may overlap, so a gap starts at the latest end so far.
             $gaps = 0
-            for ($i = 1; $i -lt $calls.Count; $i++) { $gaps += [math]::Max(0, $calls[$i].start_ms - $calls[$i - 1].end_ms) }
+            $lastEnd = $calls[0].end_ms
+            foreach ($c in $calls) {
+                $gaps += [math]::Max(0, $c.start_ms - $lastEnd)
+                $lastEnd = [math]::Max($lastEnd, $c.end_ms)
+            }
             & $add "between processes (service)" $gaps 0 0
-            if ($doneMs) { & $add "hash output and publish (service)" ($doneMs - $calls[-1].end_ms) 0 0 }
+            if ($doneMs) { & $add "hash output and publish (service)" ($doneMs - $lastEnd) 0 0 }
         }
 
         $outMb = 0
@@ -203,11 +218,15 @@ try {
         if (-not $KeepMedia) { Remove-Item -LiteralPath $source -ErrorAction SilentlyContinue }
 
         $endMs = if ($doneMs) { $doneMs } else { [DateTimeOffset]::Parse($job.finished_at, $inv).ToUnixTimeMilliseconds() }
+        $encodeMs = ($calls | Where-Object { (Get-Stage $_ $source) -eq "encode" } | ForEach-Object { $_.end_ms - $_.start_ms } | Measure-Object -Sum).Sum
+        # `completed` also covers a failed QC: only the asset says so.
+        $asset = if ($job.uuid) { try { Invoke-RestMethod "$base/api/v2/assets/$($job.uuid)" } catch { $null } }
         $toolCpu = ($calls | Measure-Object cpu_ms -Sum).Sum / 1000
         $workS = ($endMs - $(if ($readyMs) { $readyMs } else { $dropMs })) / 1000
-        Write-Host " $($job.phase), profile $($job.profile), $([math]::Round($workS, 1)) s"
+        Write-Host " $($job.phase), asset $($asset.status), profile $($job.profile), $([math]::Round($workS, 1)) s"
         [pscustomobject]@{
-            file = $f.Name; phase = $job.phase; error = $job.error; profile = $job.profile
+            file = $f.Name; phase = $job.phase; error = $job.error; asset_status = $asset.status; warnings = @($asset.warnings)
+            outside_encode_s = [math]::Round($workS - $encodeMs / 1000, 1); profile = $job.profile
             duration_s = [math]::Round($job.duration_secs, 1)
             source_mb = [math]::Round($f.Length / 1MB, 1); output_mb = $outMb
             total_s = [math]::Round(($endMs - $dropMs) / 1000, 1); work_s = [math]::Round($workS, 1)
@@ -234,7 +253,7 @@ $report = [ordered]@{
     exe_sha256 = (Get-FileHash -LiteralPath $Exe).Hash.ToLower()
     ffmpeg_sha256 = (Get-FileHash -LiteralPath (Join-Path $FfmpegDir "ffmpeg.exe")).Hash.ToLower()
     machine = [ordered]@{ cpu = $cpu.Name.Trim(); cores = $cpu.NumberOfLogicalProcessors; ram_gb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) }
-    startup_ms = $startupMs; idle = $idle; files = @($results)
+    aborted = $aborted; startup_ms = $startupMs; idle = $idle; files = @($results)
 }
 $report | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $OutDir "results.json") -Encoding UTF8
 
@@ -243,14 +262,15 @@ $n = { param($v) ([double]$v).ToString("0.##", $inv) }
 $md = @("# Ingest cost: $Label", "",
     "$($report.machine.cpu), $($report.machine.cores) cores, $($report.machine.ram_gb) GB. Service $($health.version), up in $startupMs ms.")
 if ($idle) { $md += "Idle for $($idle.seconds) s: $(& $n $idle.one_core_pct)% of one core, $(& $n $idle.working_set_mb) MB working set, $(& $n $idle.private_mb) MB private." }
-$md += "", "| File | Profile | Result | Length s | Source MB | Output MB | Work s | x realtime | ffmpeg / ffprobe | Tools CPU s | Service CPU s | Service read MB | Avg cores | ffmpeg peak MB |",
-    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+$md += "", "| File | Profile | Result | Length s | Source MB | Output MB | Work s | Outside encode s | x realtime | ffmpeg / ffprobe | Tools CPU s | Service CPU s | Service read MB | Avg cores | ffmpeg peak MB |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 foreach ($r in $results) {
-    $md += "| $($r.file) | $($r.profile) | $($r.phase) | $(& $n $r.duration_s) | $(& $n $r.source_mb) | $(& $n $r.output_mb) | $(& $n $r.work_s) | $(& $n $r.x_realtime) | $($r.ffmpeg_calls) / $($r.ffprobe_calls) | $(& $n $r.tools_cpu_s) | $(& $n $r.service_cpu_s) | $(& $n $r.service_read_mb) | $(& $n $r.avg_cores) | $($r.ffmpeg_peak_mb) |"
+    $md += "| $($r.file) | $($r.profile) | $(if ($r.asset_status) { $r.asset_status } else { $r.phase }) | $(& $n $r.duration_s) | $(& $n $r.source_mb) | $(& $n $r.output_mb) | $(& $n $r.work_s) | $(& $n $r.outside_encode_s) | $(& $n $r.x_realtime) | $($r.ffmpeg_calls) / $($r.ffprobe_calls) | $(& $n $r.tools_cpu_s) | $(& $n $r.service_cpu_s) | $(& $n $r.service_read_mb) | $(& $n $r.avg_cores) | $($r.ffmpeg_peak_mb) |"
 }
 $order = "wait for a stable file", "hash source (service)", "probe source", "scan detection", "tool capabilities", "probe audio tracks", "loudness source",
     "encode", "probe output", "loudness output", "keyframes", "between processes (service)", "hash output and publish (service)"
-$md += "", "Seconds per stage, with CPU seconds in brackets where a child process did the work:", "",
+if ($aborted) { $md += "", "**Stopped early:** $aborted" }
+$md += "", "Seconds per stage, with CPU seconds in brackets where a child process did the work. The (service) rows are the time no tool ran: hashing, and the queries, QC, renames and polling around it.", "",
     ("| Stage | " + (($results | ForEach-Object file) -join " | ") + " |"), ("|---|" + ("---|" * @($results).Count))
 foreach ($s in $order) {
     $cells = foreach ($r in $results) {

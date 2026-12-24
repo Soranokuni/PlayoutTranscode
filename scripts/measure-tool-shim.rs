@@ -37,6 +37,16 @@ struct MemoryCounters {
     rest: [usize; 6],
 }
 
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 64-bit layout. Only the flags are used.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    process_time: i64,
+    job_time: i64,
+    flags: u32,
+    rest: [u64; 15],
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetProcessTimes(
@@ -46,11 +56,43 @@ extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
+    fn CreateJobObjectW(
+        security: *const std::ffi::c_void,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        job: *mut std::ffi::c_void,
+        class: i32,
+        info: *const JobLimits,
+        size: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        job: *mut std::ffi::c_void,
+        process: *mut std::ffi::c_void,
+    ) -> i32;
     fn K32GetProcessMemoryInfo(
         process: *mut std::ffi::c_void,
         counters: *mut MemoryCounters,
         size: u32,
     ) -> i32;
+}
+
+/// The service ends a tool that takes too long by killing this process. The real
+/// tool has to end with it, or it would go on using CPU next to later stages.
+/// The job handle is left open on purpose: Windows closes it when we die.
+fn die_with_us(process: *mut std::ffi::c_void) {
+    const _: () = assert!(std::mem::size_of::<JobLimits>() == 144);
+    let limits = JobLimits {
+        flags: 0x2000, // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ..Default::default()
+    };
+    // SAFETY: `process` is a live child handle and `limits` outlives the calls.
+    let ok = unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        SetInformationJobObject(job, 9, &limits, std::mem::size_of::<JobLimits>() as u32) != 0
+            && AssignProcessToJobObject(job, process) != 0
+    };
+    assert!(ok, "the real tool could not be tied to this process");
 }
 
 fn now_ms() -> u128 {
@@ -85,6 +127,7 @@ fn main() {
         .args(&args)
         .spawn()
         .expect("the real tool must start");
+    die_with_us(child.as_raw_handle() as *mut std::ffi::c_void);
     let status = child.wait().expect("the real tool must be waitable");
     let end = now_ms();
 
