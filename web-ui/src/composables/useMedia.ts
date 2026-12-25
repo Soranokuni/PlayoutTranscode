@@ -2,7 +2,7 @@
  * Pictures of the service. An `<img>` cannot send the token, so they are
  * fetched and shown as a `blob:`, which is let go when nothing shows it.
  */
-import { onUnmounted, ref, watch, type Ref } from 'vue'
+import { onScopeDispose, ref, watch, type Ref } from 'vue'
 import { apiFetch } from '../api/auth'
 
 interface Held {
@@ -11,27 +11,31 @@ interface Held {
 }
 const held = new Map<string, Held>()
 
-/** A long library asks for many at once, and a page has six connections. */
-const AT_ONCE = 4
-let busy = 0
-const waiting: (() => void)[] = []
-async function inTurn<T>(work: () => Promise<T>): Promise<T> {
-  if (busy >= AT_ONCE) await new Promise<void>((go) => waiting.push(go))
-  busy++
-  try {
-    return await work()
-  } finally {
-    busy--
-    waiting.shift()?.()
+function turns(atOnce: number) {
+  let busy = 0
+  const waiting: (() => void)[] = []
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (busy >= atOnce) await new Promise<void>((go) => waiting.push(go))
+    busy++
+    try {
+      return await work()
+    } finally {
+      busy--
+      waiting.shift()?.()
+    }
   }
 }
+/** A long library asks for many at once, and a page has six connections. */
+const pictures = turns(4)
+/** The service makes one at a time, up to 20 s each: nothing else waits for them. */
+const films = turns(1)
 
 /** Only an address on this service: the token goes with it. */
 const ours = (path: string) => path.startsWith('/api/')
 
 async function load(path: string, wanted: () => boolean): Promise<string | null> {
   try {
-    return await inTurn(async () => {
+    return await (path.endsWith('/film') ? films : pictures)(async () => {
       if (!wanted()) return null
       const r = await apiFetch(path)
       if (!r.ok) return null
@@ -84,6 +88,6 @@ export function useMedia(path: () => string | null | undefined, on: Ref<boolean>
     },
     { immediate: true },
   )
-  onUnmounted(drop)
+  onScopeDispose(drop)
   return url
 }

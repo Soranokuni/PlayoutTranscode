@@ -1,5 +1,5 @@
 <template>
-  <div class="meter-row">
+  <div :class="['meter-row', { tall }]">
     <div
       :class="['meter', { tall, film }]"
       :style="film ? { backgroundImage: `url(${film})` } : undefined"
@@ -57,6 +57,10 @@ const text = computed(() =>
   color: var(--text-secondary);
   font-size: var(--fs-xs);
   white-space: nowrap;
+}
+/* The room of the film, also before it is there: nothing moves when it comes. */
+.meter-row.tall {
+  min-height: 44px;
 }
 .meter {
   flex: 1;

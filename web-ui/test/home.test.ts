@@ -1,6 +1,8 @@
+import { effectScope, ref } from 'vue'
 import { expect, it, vi } from 'vitest'
 import { asset, button, calls, FakeEvents, job, mountApp, open, overview, routes, settle, status } from './helpers'
 import { setApiToken } from '../src/api/auth'
+import { useMedia } from '../src/composables/useMedia'
 import { CARDS, showCard } from '../src/lib/homeCards'
 import { en } from '../src/i18n/en'
 import { el } from '../src/i18n/el'
@@ -210,4 +212,22 @@ it('lays the progress over the film of the file, asked for once, and stays a pla
   await settle()
   // The third has no length yet, so nothing could be drawn.
   expect(calls.filter((c) => c.path.endsWith('/film')).map((c) => c.path)).toEqual(['/api/v2/jobs/job-1/film', '/api/v2/jobs/job-2/film'])
+})
+
+it('does not let films that take long hold up the other pictures', async () => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x')
+  const asked: string[] = []
+  vi.stubGlobal('fetch', (path: string) => {
+    asked.push(path)
+    return path.endsWith('/film') ? new Promise(() => {}) : Promise.resolve(new Response('x'))
+  })
+  const scope = effectScope()
+  scope.run(() => {
+    for (let i = 0; i < 6; i++) useMedia(() => `/api/v2/jobs/slow-${i}/film`, ref(true))
+    useMedia(() => '/api/v2/assets/slow/thumbnail', ref(true))
+  })
+  await settle()
+  expect(asked).toEqual(['/api/v2/jobs/slow-0/film', '/api/v2/assets/slow/thumbnail'])
+  scope.stop()
+  vi.unstubAllGlobals()
 })
