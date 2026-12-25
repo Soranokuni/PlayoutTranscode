@@ -191,6 +191,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/service/start", post(post_start_service))
         .route("/service/stop", post(post_stop_service))
         .route("/host-hint/release", post(post_release_host_hint))
+        .route("/previews/start", post(post_start_previews))
+        .route("/previews/stop", post(post_stop_previews))
         .route("/download/start", post(post_download_ffmpeg))
         .route("/download/status", get(get_download_status))
         .route("/logs", get(get_logs))
@@ -268,6 +270,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/media-root", get(get_media_root_v2))
         .route("/host-hint", get(get_host_hint).put(put_host_hint))
         .route("/host-hint/release", post(post_release_host_hint))
+        .route("/previews/start", post(post_start_previews))
+        .route("/previews/stop", post(post_stop_previews))
         .route("/diagnostics", get(get_diagnostics))
         .route("/db/overview", get(get_db_overview_handler))
         .route("/db/assets", get(get_db_assets_handler))
@@ -1778,7 +1782,7 @@ async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
-        "previews": state.service_handle.previews.status(),
+        "previews": state.service_handle.previews_status(),
         "uptime_ms": uptime_ms,
     }))
 }
@@ -1796,7 +1800,7 @@ async fn health_v2(State(state): State<ServerState>) -> impl IntoResponse {
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
-        "previews": state.service_handle.previews.status(),
+        "previews": state.service_handle.previews_status(),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -2756,7 +2760,7 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
         "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
-        "previews": state.service_handle.previews.status(),
+        "previews": state.service_handle.previews_status(),
     }))
 }
 
@@ -2886,6 +2890,29 @@ async fn put_host_hint(
         state.air_guard_changed(from);
     }
     Json(answer)
+}
+
+/// Previews and findings of old files, where no Aether says when it is on air:
+/// only when the operator asks, and until they stop it.
+async fn post_start_previews(State(state): State<ServerState>) -> Response {
+    catch_up(&state, true)
+}
+
+async fn post_stop_previews(State(state): State<ServerState>) -> Response {
+    catch_up(&state, false)
+}
+
+fn catch_up(state: &ServerState, on: bool) -> Response {
+    match state.service_handle.catch_up(on) {
+        Ok(()) => Json(serde_json::json!({
+            "success": true,
+            "previews": state.service_handle.previews_status(),
+        }))
+        .into_response(),
+        Err(error) => {
+            (StatusCode::CONFLICT, Json(serde_json::json!({ "success": false, "error": error }))).into_response()
+        }
+    }
 }
 
 /// The operator's "Full speed" button, for when Aether went away without saying

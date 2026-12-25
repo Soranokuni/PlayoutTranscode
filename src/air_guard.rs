@@ -214,6 +214,12 @@ impl AirGuard {
         st.mode() == Mode::Guarded && st.heard.is_some_and(|h| h.headroom == Headroom::Tight)
     }
 
+    /// Whether an Aether ever reported to this registry, in an earlier run too.
+    /// Until then nobody knows whether something is on air.
+    pub fn was_ever_heard(&self) -> bool {
+        self.state.lock().heard.is_some()
+    }
+
     /// The weaker question, for the full profile: nothing says that Aether is
     /// on air.
     pub fn aether_is_not_known_on_air(&self) -> bool {
