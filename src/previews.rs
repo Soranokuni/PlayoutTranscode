@@ -59,7 +59,12 @@ const LATER_IF_GONE: Duration = Duration::from_secs(60 * 60);
 
 /// How fast a waveform may read an old file, in times real time. About 40 MB/s
 /// at the usual bitrate, on a disk that CasparCG may be playing from.
-const BACKLOG_READ_RATE: &str = "20";
+const BACKLOG_SOUND_RATE: u32 = 20;
+const SOUND_BYTES_PER_SEC: u64 = 48_000 * 4;
+/// The same for a whole decode, which FFmpeg paces itself. From about 7 up, a
+/// wait makes it fall behind by more than the 0.3 s it allows (FFmpeg 8): it
+/// starts to count anew at every packet, and comes down to real time.
+const BACKLOG_DECODE_RATE: &str = "5";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -713,7 +718,7 @@ impl Maker<'_> {
     }
 
     fn findings(&self, a: &MediaAsset) -> Result<crate::analysis::Analysis, Failure> {
-        let mut args = vec!["-readrate".to_string(), BACKLOG_READ_RATE.to_string()];
+        let mut args = vec!["-readrate".to_string(), BACKLOG_DECODE_RATE.to_string()];
         args.extend(crate::analysis::args_for_a_file(&a.current_path));
         let timeout = Duration::from_secs(600) + Duration::from_millis(a.duration_ms.max(0) as u64 * 2);
         let (_, log) = self.ffmpeg_and_log(&args, timeout, read_all)?;
@@ -833,24 +838,12 @@ impl Maker<'_> {
 
     /// `false` for a file without sound.
     fn waveform(&self, a: &MediaAsset, file: &Path) -> Result<bool, Failure> {
-        let mut args: Vec<String> = Vec::new();
-        if self.gently {
-            args.extend(["-readrate", BACKLOG_READ_RATE].map(String::from));
-        }
         // `?`: no sound is not an error of the file.
-        args.extend(["-vn", "-i", &a.current_path, "-map", "0:a:0?", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from));
+        let args = ["-vn", "-i", &a.current_path, "-map", "0:a:0?", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from);
         let duration_ms = a.duration_ms;
+        let rate = self.gently.then_some(BACKLOG_SOUND_RATE);
         let timeout = Duration::from_secs(300) + Duration::from_millis(duration_ms.max(0) as u64 / 2);
-        let read = self.ffmpeg(&args, timeout, move |mut pipe| {
-            let mut sound = Sound::new(duration_ms);
-            let mut buf = vec![0u8; 1 << 16];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => return sound,
-                    Ok(n) => sound.push(&buf[..n]),
-                }
-            }
-        });
+        let read = self.ffmpeg(&args, timeout, move |pipe| read_sound(pipe, duration_ms, rate));
         let sound = match read {
             Ok(s) => s,
             Err(Failure::Bad(e)) if e.contains("does not contain any stream") => return Ok(false),
@@ -877,6 +870,26 @@ fn read_all(mut pipe: std::process::ChildStdout) -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = pipe.read_to_end(&mut buf);
     buf
+}
+
+/// With a rate, FFmpeg gets no further ahead than the pipe holds.
+fn read_sound(mut pipe: impl Read, duration_ms: i64, rate: Option<u32>) -> Sound {
+    let mut sound = Sound::new(duration_ms);
+    let mut buf = vec![0u8; 1 << 16];
+    let (started, mut bytes) = (Instant::now(), 0u64);
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => return sound,
+            Ok(n) => {
+                sound.push(&buf[..n]);
+                bytes += n as u64;
+            }
+        }
+        if let Some(rate) = rate {
+            let due = Duration::from_micros(bytes * 1_000_000 / SOUND_BYTES_PER_SEC / u64::from(rate));
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+        }
+    }
 }
 
 fn secs(ms: i64) -> String {
@@ -1271,6 +1284,19 @@ mod tests {
         drop(run);
         let _run = Working::new(&handle.previews, true);
         assert_eq!(handle.catch_up(true), Err("light"));
+    }
+
+    /// FFmpeg's own `-readrate 20` came down to real time on long files.
+    #[test]
+    fn the_sound_of_an_old_file_is_read_at_its_rate() {
+        let ten_seconds = vec![0u8; 10 * SOUND_BYTES_PER_SEC as usize];
+        let took = |rate| {
+            let started = Instant::now();
+            read_sound(&ten_seconds[..], 10_000, rate);
+            started.elapsed()
+        };
+        let paced = took(Some(20));
+        assert!(paced >= Duration::from_millis(500) && paced < Duration::from_secs(4), "{paced:?}");
     }
 
     #[test]
