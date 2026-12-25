@@ -236,7 +236,9 @@ impl Films {
         if called_off.load(Ordering::SeqCst) || cut_short {
             return None;
         }
-        tracing::info!(job = %run.job, "No film of this job: {}", why);
+        // What FFmpeg says has the path of the file in it.
+        tracing::info!(job = %run.job, "No film of this job");
+        tracing::debug!(job = %run.job, "No film: {}", why);
         Some(Film::None)
     }
 
