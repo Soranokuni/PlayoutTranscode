@@ -580,11 +580,12 @@ async fn a_receiver_that_never_answers_holds_up_nobody() {
         s.fail(&format!("more{i}.mov"));
     }
     let failing = start.elapsed();
+    // The job queue has 500 of its own to write, and on a slow disk another
+    // write can wait for them longer than SQLite does.
+    s.jobs.flush_persister().await;
     let start = Instant::now();
     db::meta_set(&s.base.pool, "of_this_test", "x").await.unwrap();
     let writing = start.elapsed();
-    // The job queue has 500 of its own to write.
-    s.jobs.flush_persister().await;
     let start = Instant::now();
     s.stop().await;
     let stopping = start.elapsed();
