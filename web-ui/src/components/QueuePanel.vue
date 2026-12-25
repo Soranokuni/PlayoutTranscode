@@ -205,6 +205,9 @@
           <span v-if="job.phase === 'skipped' && job.uuid" class="muted small">
             {{ t('queue.duplicateOf', { id: job.uuid.slice(0, 8) }) }}
           </span>
+          <button v-if="noGood(job) && readyOf(job)" type="button" class="btn btn--sm btn--ghost" @click="go('library', `all/${readyOf(job)}`)">
+            {{ t('clip.newer') }}
+          </button>
           <span class="push" />
           <span v-if="job.duration_secs" class="muted small num">{{ clock(job.duration_secs * 1000) }}</span>
           <span class="muted small num">{{ when(job.finished_at) }}</span>
@@ -241,15 +244,18 @@ import { t } from '../i18n'
 import { clock, fileName, number, stage, when } from '../lib/format'
 import { describeErrorCategory } from '../lib/errorCategories'
 import { cancelling, phaseOf, waitsFor } from '../lib/jobs'
+import { go } from '../lib/route'
 import { useActions } from '../composables/useActions'
 import { useBusy } from '../composables/useBusy'
 import { useJobLists } from '../composables/useJobLists'
 import { useKeptFocus } from '../composables/useKeptFocus'
 import { useQueueOrder } from '../composables/useQueueOrder'
+import { useSameFile } from '../composables/useSameFile'
 import { useRowDrag } from '../composables/useRowDrag'
 import { useStream, type JobPriority, type JobRecord } from '../composables/useEventStream'
 
-const { jobs, assets } = useStream()
+const { jobs } = useStream()
+const { noGood, readyOf } = useSameFile()
 const { paused, retryingAll, setPriority, retry, cancel, dismiss, clearFailed, askRetryAll } = useActions()
 
 const root = ref<HTMLElement | null>(null)
@@ -330,9 +336,6 @@ function outcome(job: JobRecord): string {
   if (noGood(job)) return t(job.phase === 'skipped' ? 'queue.historyFailed' : 'error.validation_failure')
   return t(job.phase === 'skipped' ? 'queue.historySkipped' : 'queue.historyDone')
 }
-/** Made but not good, or the same as one that is not. */
-const bad = computed(() => new Set(assets.value.filter((a) => a.status === 'error').map((a) => a.uuid)))
-const noGood = (job: JobRecord) => job.state === 'Completed' && !!job.uuid && bad.value.has(job.uuid)
 
 const { busy, run } = useBusy()
 

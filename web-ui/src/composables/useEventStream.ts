@@ -25,6 +25,8 @@ export interface JobRecord {
   duration_secs: number
   error?: string
   error_category?: string
+  /** Of the source file. As long as the service has not read it, absent. */
+  fingerprint?: number
   /** Verbose diagnostic tail (ffmpeg stderr). Rendered inside a collapsible widget in the UI. */
   stderr_log?: string[]
   /** Retry attempt counter (0 = first try, 1 = first retry, ...). */
