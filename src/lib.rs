@@ -12,6 +12,7 @@ pub mod bootstrap;
 pub mod child;
 pub mod config;
 pub mod db;
+pub mod disk;
 pub mod encoder;
 pub mod fingerprint;
 pub mod identity;

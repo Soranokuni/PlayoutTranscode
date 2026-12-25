@@ -1069,6 +1069,21 @@ pub async fn insert_processing(
     Ok(())
 }
 
+/// The source hash of a row whose ingest began before the file was read to the
+/// end.
+pub async fn set_source_sha256(
+    pool: &SqlitePool,
+    uuid: &str,
+    source_sha256: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_assets SET source_sha256 = ?2 WHERE uuid = ?1")
+        .bind(uuid)
+        .bind(source_sha256)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Warning on an asset whose trim no longer fits its re-encoded file (C-17).
 pub const TRIM_RESET_AFTER_REENCODE: &str = "trim_reset_after_reencode";
 /// Warning on a sub-clip whose window is not inside its parent's re-encoded

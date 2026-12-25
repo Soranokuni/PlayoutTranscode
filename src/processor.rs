@@ -973,6 +973,102 @@ const ENCODE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// input opened with `-analyzeduration 500M`, which on a share is slow.
 const ENCODE_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Runs a database call while the service may be stopping.
+///
+/// Not `handle.block_on`: by then the worker runtime a job runs on is shutting
+/// down, and sqlx's timer panics on it ("A Tokio 1.x context was found, but it
+/// is being shutdown"), which skips everything after it. A throwaway runtime on
+/// its own thread is not tied to the stopping one; the pool's SQLite
+/// connections run on their own threads. `None` when that did not work either.
+fn block_on_apart<T: Send>(future: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .map(|rt| rt.block_on(future))
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
+}
+
+/// The full hash of the source, possibly still being computed on a thread of its
+/// own while the file is analysed.
+struct SourceHash<'a> {
+    value: std::cell::OnceCell<Option<String>>,
+    pending: std::cell::Cell<Option<std::thread::JoinHandle<Result<String, String>>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    path: &'a Path,
+    /// Called once, with a hash that came from the thread, unless the job is
+    /// to stop.
+    keep: Box<dyn Fn(&str) + 'a>,
+}
+
+impl<'a> SourceHash<'a> {
+    /// Starts the thread if the hash is not `known` and may be `read` this way.
+    /// It stops with the job: by this thread's interrupt, or when this is dropped.
+    fn new(known: Option<String>, read: bool, path: &'a Path, keep: impl Fn(&str) + 'a) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pending = (known.is_none() && read).then(|| {
+            let check = crate::child::also_interrupted_by(stop.clone());
+            let path = path.to_path_buf();
+            std::thread::spawn(move || {
+                let _scope = crate::child::interrupt_scope(check);
+                fingerprint::compute_full_sha256(&path)
+            })
+        });
+        let value = std::cell::OnceCell::new();
+        if pending.is_none() {
+            let _ = value.set(known);
+        }
+        Self {
+            value,
+            pending: std::cell::Cell::new(pending),
+            stop,
+            path,
+            keep: Box::new(keep),
+        }
+    }
+
+    /// Waits for the thread. `None` when the file could not be read or the job
+    /// was interrupted.
+    fn get(&self) -> Option<&str> {
+        self.value
+            .get_or_init(|| {
+                let result = self.pending.take()?.join();
+                match result.unwrap_or_else(|_| Err("Full hash panicked".into())) {
+                    Ok(_) if crate::child::interrupted() => None,
+                    Ok(h) => {
+                        (self.keep)(&h);
+                        Some(h)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Full hash failed for {}: {} -- treating as not-a-duplicate",
+                            self.path.display(),
+                            e
+                        );
+                        None
+                    }
+                }
+            })
+            .as_deref()
+    }
+}
+
+impl Drop for SourceHash<'_> {
+    fn drop(&mut self) {
+        // The file may be moved or deleted next, so the thread lets go first.
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.pending.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn process_file_inner(
     queue: &jobs::JobQueue,
     tools: &bootstrap::ToolPaths,
@@ -1212,7 +1308,8 @@ fn process_file_inner(
     // path, has been through here before (PL-05).
     let hash_was_cached = std::cell::Cell::new(false);
     let source_path_str = input_path.to_string_lossy().into_owned();
-    let mut full_hash_of_source = || -> Option<String> {
+    // `read` off: only what is known without reading the file.
+    let mut full_hash_of_source = |read: bool| -> Option<String> {
         if source_sha256.is_none() {
             if let (Some(size), Some(mtime)) = (initial_source_size, initial_source_mtime) {
                 if let Ok(Some(h)) = handle.block_on(db::cached_source_sha256(
@@ -1226,6 +1323,9 @@ fn process_file_inner(
                     source_sha256 = Some(h);
                     return source_sha256.clone();
                 }
+            }
+            if !read {
+                return None;
             }
             match fingerprint::compute_full_sha256(input_path) {
                 Ok(h) => {
@@ -1267,7 +1367,7 @@ fn process_file_inner(
         let confirmed = usable
             && is_confirmed_duplicate(
                 existing.source_sha256.as_deref(),
-                full_hash_of_source().as_deref(),
+                full_hash_of_source(true).as_deref(),
                 &existing.uuid,
             );
 
@@ -1306,7 +1406,7 @@ fn process_file_inner(
         // correctly, because their failure surfaces as a failed *job*, which
         // the retry classifier calls `Permanent`. This is the same verdict for
         // a failure that happens to surface as a warning on a completed one.
-        if let Some(our_hash) = full_hash_of_source() {
+        if let Some(our_hash) = full_hash_of_source(true) {
             let verdict_key = qc_verdict_key(&our_hash, config);
             match handle.block_on(db::find_reproducible_qc_failure(
                 pool,
@@ -1389,9 +1489,14 @@ fn process_file_inner(
         }
     }
 
-    // Computed here if the dedup path never needed it, so every new row
-    // carries one and the next ingest has something to confirm against.
-    let source_sha256 = full_hash_of_source();
+    // Every new row carries a hash, so the next ingest has something to confirm
+    // against. If the dedup path never needed it, the file is read for it here,
+    // or beside the analysis where several reads at once cost nothing. Not while
+    // Aether is on air: CasparCG may be reading from the same disk.
+    let at_once =
+        || crate::child::thread_limit().is_none() && crate::disk::reads_side_by_side(input_path);
+    let read_beside = at_once();
+    let source_sha256 = full_hash_of_source(!read_beside);
     if crate::child::interrupted() {
         // Nothing has been created yet. A cancel already closed a queued
         // record, a stop leaves it for the next start's offer, and a record
@@ -1536,21 +1641,8 @@ fn process_file_inner(
         // next start's adoption key on.
         queue.requeue_interrupted(&job.id);
         publisher.cleanup_staging(&staged_output_path);
-        // Not `handle.block_on`: by now the worker runtime this job runs on is
-        // shutting down, and sqlx's timer panics on it ("A Tokio 1.x context
-        // was found, but it is being shutdown"), which skipped everything
-        // after it. A throwaway runtime on its own thread is not tied to the
-        // stopping one; the pool's SQLite connections run on their own threads.
-        let purged = std::thread::scope(|s| {
-            s.spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map(|rt| rt.block_on(db::purge_row_by_uuid(pool, &metadata_uuid)))
-            })
-            .join()
-        });
-        if !matches!(purged, Ok(Ok(Ok(_)))) {
+        let purged = block_on_apart(db::purge_row_by_uuid(pool, &metadata_uuid));
+        if !matches!(purged, Some(Ok(_))) {
             tracing::warn!(
                 "Could not remove the row of interrupted job {}; startup recovery will",
                 job.id
@@ -1583,9 +1675,31 @@ fn process_file_inner(
         }))
     };
 
-    let probe_data = match probe::probe_source(tools, input_path) {
+    let source_sha256 = SourceHash::new(source_sha256, read_beside, input_path, |h| {
+        if let (Some(size), Some(mtime)) = (initial_source_size, initial_source_mtime) {
+            let stored = block_on_apart(db::store_source_sha256(
+                pool,
+                &source_path_str,
+                size,
+                mtime,
+                fingerprint,
+                h,
+            ));
+            if !matches!(stored, Some(Ok(_))) {
+                tracing::debug!("Could not cache the source hash: {:?}", stored);
+            }
+        }
+        let set = block_on_apart(db::set_source_sha256(pool, &metadata_uuid, h));
+        if !matches!(set, Some(Ok(_))) {
+            tracing::warn!("Could not record the source hash of {}: {:?}", metadata_uuid, set);
+        }
+    });
+
+    let mut probe_data = match probe::probe_media(tools, input_path) {
         Ok(p) => p,
         Err(e) => {
+            // The verdict below is kept under the hash of the file.
+            let source_sha256 = source_sha256.get();
             // An interrupted probe is not a verdict on the media: recording it
             // as one would mark the file permanently failed (`probe:` is a
             // Permanent class) because somebody pressed Stop.
@@ -1611,7 +1725,7 @@ fn process_file_inner(
                 &handle,
                 pool,
                 &metadata_uuid,
-                source_sha256.as_deref(),
+                source_sha256,
                 config,
                 &format!("Probe: {}", e),
                 false,
@@ -1621,10 +1735,47 @@ fn process_file_inner(
         }
     };
 
+    let audio_policy = config.effective_audio_policy();
+    let measure = |probe: &probe::ProbeData| measurer.measure_loudness(tools, input_path, probe, &audio_policy);
+    let scan = |probe: &probe::ProbeData| probe::detect_scan(tools, input_path, probe.duration_secs);
+    // The scan decides the profile, and a file whose profile is switched off is
+    // refused before its audio is measured. With all of them on there is no
+    // reason to wait for it.
+    let all_profiles_on = [
+        profiles::ProfileId::ProfileA,
+        profiles::ProfileId::ProfileB,
+        profiles::ProfileId::ProfileC,
+    ]
+    .into_iter()
+    .all(|id| profiles::EncodingProfile::by_id(id).config_for(config).enabled);
+    let mut early_loudness = None;
+    probe_data.idet = if probe_data.has_valid_audio() && all_profiles_on && at_once() {
+        let (idet, loudness) = crate::child::side_by_side(
+            true,
+            || scan(&probe_data),
+            |scanning| {
+                let loudness = measure(&probe_data);
+                if loudness.is_err() {
+                    scanning.stop();
+                }
+                loudness
+            },
+        );
+        early_loudness = Some(loudness);
+        idet.flatten()
+    } else {
+        scan(&probe_data)
+    };
+    probe_data.ffmpeg_caps = Some(probe::ffmpeg_caps(tools));
+
     let profile_id = probe_data.profile_id();
     let profile_name = profile_id.to_string();
     let profile = profiles::EncodingProfile::by_id(profile_id);
     if !profile.config_for(config).enabled {
+        let source_sha256 = source_sha256.get();
+        if stop_now() {
+            return;
+        }
         let _ = queue.transition(
             &job.id,
             jobs::JobPhase::Failed,
@@ -1643,7 +1794,7 @@ fn process_file_inner(
             &handle,
             pool,
             &metadata_uuid,
-            source_sha256.as_deref(),
+            source_sha256,
             config,
             "Profile disabled",
             false,
@@ -1656,19 +1807,13 @@ fn process_file_inner(
         return;
     }
 
-    let audio_policy = config.effective_audio_policy();
     let measured_loudness = if !probe_data.has_valid_audio() {
         None
     } else {
-        match measurer.measure_loudness(
-            tools,
-            input_path,
-            probe_data.audio_channels,
-            probe_data.duration_secs,
-            &audio_policy,
-        ) {
+        match early_loudness.unwrap_or_else(|| measure(&probe_data)) {
             Ok(m) => m,
             Err(e) => {
+                let source_sha256 = source_sha256.get();
                 // Same as the probe: "audio measurement failed" is Permanent,
                 // and a killed pass says nothing about the audio.
                 if stop_now() {
@@ -1693,7 +1838,7 @@ fn process_file_inner(
                     &handle,
                     pool,
                     &metadata_uuid,
-                    source_sha256.as_deref(),
+                    source_sha256,
                     config,
                     &format!("Audio measurement failed: {}", e),
                     false,
@@ -1703,6 +1848,12 @@ fn process_file_inner(
             }
         }
     };
+
+    // Read to the end before the encode starts reading it again.
+    let source_sha256 = source_sha256.get();
+    if stop_now() {
+        return;
+    }
 
     let retry_policy = config.effective_retry_policy();
     let max_attempts = (retry_policy.max_attempts as usize).max(1);
@@ -2040,25 +2191,59 @@ fn process_file_inner(
             }
         }
 
+        // A stop or a cancel ends the probe above, which says nothing about the
+        // encode.
+        if stop_now() {
+            return;
+        }
+
         if validation_ok {
             let mut output_probe = final_probe.unwrap();
-            output_probe.output_loudness = remeasure_output_loudness(
-                tools,
-                &result.output_path,
-                measured_loudness.as_ref(),
-                &audio_policy,
+            // Three passes over the staged file, which nothing changes until it
+            // is renamed. None of them can fail the job alone: QC reports a
+            // missing loudness or keyframe list, and says which.
+            let at_once = crate::child::thread_limit().is_none()
+                && crate::disk::reads_side_by_side(&staged_output_path);
+            // One keyframe scan, not two: the safe start is simply the first
+            // offset that scan already returned.
+            let (sha256, (keyframe_scan, output_loudness)) = crate::child::side_by_side(
+                at_once,
+                || fingerprint::compute_full_sha256(&staged_output_path).ok(),
+                |_| {
+                    crate::child::side_by_side(
+                        at_once,
+                        || {
+                            extract_keyframe_offsets_ms(
+                                tools.ffprobe.to_str().unwrap_or(""),
+                                &result.output_path,
+                            )
+                        },
+                        |_| {
+                            remeasure_output_loudness(
+                                tools,
+                                &result.output_path,
+                                output_probe.duration_secs,
+                                measured_loudness.as_ref(),
+                                &audio_policy,
+                            )
+                        },
+                    )
+                },
             );
+            // Asked before the results are used: a pass that was cut short is
+            // not a finding, and would have been published as one.
+            if stop_now() {
+                return;
+            }
+            let sha256 = sha256.flatten();
+            let keyframe_scan = keyframe_scan
+                .unwrap_or_else(|| KeyframeScan::Failed("the scan panicked".to_string()));
+            output_probe.output_loudness = output_loudness;
             let total_frames = output_probe.frame_count;
             let fps = output_probe.fps();
             let duration_ms = (output_probe.duration_secs * 1000.0).round() as i64;
             let gop_frames = compute_gop_from_fps(fps);
 
-            // One keyframe scan, not two: the safe start is simply the first
-            // offset that scan already returned.
-            let keyframe_scan = extract_keyframe_offsets_ms(
-                tools.ffprobe.to_str().unwrap_or(""),
-                &result.output_path,
-            );
             let keyframe_scan_failed = keyframe_scan.is_failed();
             let keyframe_offsets = keyframe_scan.into_offsets();
             let keyframe_safe_start_ms = keyframe_offsets.first().copied().unwrap_or(0);
@@ -2165,7 +2350,6 @@ fn process_file_inner(
                 queue.prune_old(500);
             };
 
-            let sha256 = compute_file_sha256(&staged_output_path).ok();
             let file_size_bytes = std::fs::metadata(&staged_output_path).ok().map(|m| m.len());
 
             // Checked again here (T2-9). The publish itself is a same-volume
@@ -2326,9 +2510,7 @@ fn process_file_inner(
             let publish_verdict_key = if mezzanine_ok || !reproducible {
                 None
             } else {
-                source_sha256
-                    .as_deref()
-                    .map(|h| qc_verdict_key(h, config))
+                source_sha256.map(|h| qc_verdict_key(h, config))
             };
 
             // Retried, because this is the last write of a job that may have
@@ -2506,7 +2688,7 @@ fn process_file_inner(
                 &handle,
                 pool,
                 &metadata_uuid,
-                source_sha256.as_deref(),
+                source_sha256,
                 config,
                 &last_error,
                 is_val_fail,
@@ -2599,6 +2781,7 @@ fn verify_closed_gop(keyframe_offsets: &[i64], gop_frames: i64, fps: f64) -> boo
 fn remeasure_output_loudness(
     tools: &bootstrap::ToolPaths,
     path: &Path,
+    duration_secs: f64,
     measured: Option<&probe::MeasuredLoudness>,
     policy: &config::AudioPolicy,
 ) -> Option<probe::OutputLoudness> {
@@ -2609,7 +2792,7 @@ fn remeasure_output_loudness(
     if m.is_silent || m.is_short {
         return None;
     }
-    match probe::measure_output_loudness(tools, path) {
+    match probe::measure_output_loudness(tools, path, duration_secs, m.target_i) {
         Ok(l) => Some(l),
         Err(e) => {
             tracing::warn!("Output loudness re-measure failed for {}: {}", path.display(), e);
@@ -3094,23 +3277,6 @@ pub fn check_disk_space(target_dir: &Path, min_bytes_required: u64) -> Result<()
     }
     let _ = (target_dir, min_bytes_required);
     Ok(())
-}
-
-pub fn compute_file_sha256(path: &Path) -> Result<String, std::io::Error> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 pub fn cleanup_orphan_staging_files(target_dir: &Path, max_age_secs: u64) -> usize {
@@ -4131,8 +4297,7 @@ mod tests {
             &self,
             _tools: &bootstrap::ToolPaths,
             _input_path: &Path,
-            _channels: i64,
-            _duration_secs: f64,
+            _source: &probe::ProbeData,
             _policy: &config::AudioPolicy,
         ) -> Result<Option<probe::MeasuredLoudness>, String> {
             self.calls_seen
@@ -4143,6 +4308,314 @@ mod tests {
             } else {
                 Ok(None)
             }
+        }
+    }
+
+    /// Encodes by writing a few bytes, and can have something happen after it.
+    struct AfterEncode(Box<dyn Fn() + Send + Sync>);
+
+    impl TranscodeRunner for AfterEncode {
+        fn run_transcode(
+            &self,
+            _tools: &bootstrap::ToolPaths,
+            _config: &config::AppConfig,
+            _input_path: &Path,
+            _source_probe: &probe::ProbeData,
+            _profile_id: profiles::ProfileId,
+            output_path: &Path,
+            _metadata_uuid: &str,
+            _progress_tx: std::sync::mpsc::Sender<encoder::EncodeProgress>,
+            _job_id: &str,
+            _active_pids: Option<crate::service_handle::ActivePids>,
+            _audio_policy: &config::AudioPolicy,
+            _measured_loudness: Option<&probe::MeasuredLoudness>,
+        ) -> encoder::EncodeResult {
+            std::fs::write(output_path, b"encoded").unwrap();
+            (self.0)();
+            encoder::EncodeResult {
+                output_path: output_path.to_path_buf(),
+                success: true,
+                error: None,
+                stderr_tail: Vec::new(),
+                exit_pid: None,
+            }
+        }
+    }
+
+    /// Stand-ins for ffprobe and ffmpeg with fixed answers. With a file `slow`
+    /// next to them, ffmpeg takes half a minute.
+    fn stub_tools(dir: &Path) -> bootstrap::ToolPaths {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("probe.json"),
+            r#"{"streams":[
+                {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+                 "r_frame_rate":"25/1","avg_frame_rate":"25/1","duration":"10.0",
+                 "field_order":"progressive","pix_fmt":"yuv420p"},
+                {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2}],
+               "format":{"duration":"10.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stderr.txt"),
+            r#"[Parsed_idet_0 @ 1] Multi frame detection: TFF: 0 BFF: 0 Progressive: 250 Undetermined: 0
+[Parsed_loudnorm_0 @ 1]
+{ "input_i" : "-23.00", "input_tp" : "-3.00", "input_lra" : "5.00", "input_thresh" : "-33.00", "target_offset" : "0.00" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("keys.txt"), "0.000000,K__\n2.000000,K__\n4.000000,K__\n6.000000,K__\n8.000000,K__\n").unwrap();
+        #[cfg(windows)]
+        {
+            // The keyframe scan is the one that asks with `-v error`.
+            std::fs::write(
+                dir.join("ffprobe.cmd"),
+                "@if \"%~2\"==\"error\" (type \"%~dp0keys.txt\") else (type \"%~dp0probe.json\")\r\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("ffmpeg.cmd"),
+                "@if exist \"%~dp0slow\" ping -n 30 127.0.0.1 >nul\r\n@type \"%~dp0stderr.txt\" 1>&2\r\n",
+            )
+            .unwrap();
+            bootstrap::ToolPaths {
+                ffmpeg: dir.join("ffmpeg.cmd"),
+                ffprobe: dir.join("ffprobe.cmd"),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = |name: &str, body: &str| {
+                let path = dir.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\n{body}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            bootstrap::ToolPaths {
+                ffmpeg: script("ffmpeg", "[ -e slow ] && sleep 30\ncat stderr.txt >&2"),
+                ffprobe: script("ffprobe", "if [ \"$2\" = error ]; then cat keys.txt; else cat probe.json; fi"),
+            }
+        }
+    }
+
+    struct Measurer(Box<dyn Fn() -> Result<Option<probe::MeasuredLoudness>, String> + Send + Sync>);
+
+    impl probe::LoudnessMeasurer for Measurer {
+        fn measure_loudness(
+            &self,
+            _tools: &bootstrap::ToolPaths,
+            _input_path: &Path,
+            _source: &probe::ProbeData,
+            _policy: &config::AudioPolicy,
+        ) -> Result<Option<probe::MeasuredLoudness>, String> {
+            (self.0)()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_passes_side_by_side_end_well_in_every_way() {
+        the_passes_end_well(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_passes_one_by_one_end_well_in_every_way() {
+        the_passes_end_well(false).await;
+    }
+
+    /// The passes around the encode, driven through a whole job.
+    async fn the_passes_end_well(beside: bool) {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Then {
+            Nothing,
+            StopInAnalysis,
+            CancelInAnalysis,
+            SourceGrowsInAnalysis,
+            Stop,
+            Cancel,
+            LoudnessFails,
+            ProfileOff,
+        }
+        for then in [
+            Then::Nothing,
+            Then::StopInAnalysis,
+            Then::CancelInAnalysis,
+            Then::SourceGrowsInAnalysis,
+            Then::Stop,
+            Then::Cancel,
+            Then::LoudnessFails,
+            Then::ProfileOff,
+        ] {
+            let (queue, pool, mut cfg, root) = adoption_fixture("beside").await;
+            cfg.profile_a.enabled = then != Then::ProfileOff;
+            // With one of them off, the loudness waits for the scan, and a stop
+            // in it meets the finished hash.
+            cfg.profile_c.enabled = then != Then::StopInAnalysis;
+            cfg.ingestion.clean_source_after_success = then == Then::SourceGrowsInAnalysis;
+            let tools = stub_tools(&root.join("tools"));
+            let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
+            std::fs::write(&src, b"the source").unwrap();
+            let hash = fingerprint::compute_full_sha256(&src).unwrap();
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+            // Like the runtime of the ingest, it goes away when the service is
+            // stopped, with the job still at it.
+            let worker = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let on = worker.handle().clone();
+            let worker = std::sync::Arc::new(std::sync::Mutex::new(Some(worker)));
+
+            let started = std::time::Instant::now();
+            tokio::task::spawn_blocking({
+                let (queue, pool, cfg, root) = (queue.clone(), pool.clone(), cfg.clone(), root.clone());
+                let (running, worker, src) = (running.clone(), worker.clone(), src.clone());
+                move || {
+                    let _on = on.enter();
+                    crate::disk::ASSUMED.set(Some(beside));
+                    let (q, r) = (queue.clone(), running.clone());
+                    let slow = root.join("tools").join("slow");
+                    // From here the output's loudness pass hangs, and what comes
+                    // next comes while it and the others are at it.
+                    let runner = AfterEncode(Box::new(move || {
+                        if !matches!(then, Then::Stop | Then::Cancel) {
+                            return;
+                        }
+                        std::fs::write(&slow, b"").unwrap();
+                        let (q, r) = (q.clone(), r.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            if then == Then::Stop {
+                                r.store(false, std::sync::atomic::Ordering::SeqCst);
+                            } else {
+                                let id = q.all()[0].id.clone();
+                                q.request_cancel(&id).unwrap();
+                            }
+                        });
+                    }));
+                    let measured = probe::MeasuredLoudness {
+                        input_i: -20.0,
+                        input_tp: -3.0,
+                        input_lra: 5.0,
+                        input_thresh: -30.0,
+                        target_offset: 0.0,
+                        is_linear: true,
+                        target_i: -23.0,
+                        target_tp: -1.0,
+                        target_lra: 7.0,
+                        is_silent: false,
+                        is_short: false,
+                    };
+                    let measurer = Measurer(Box::new({
+                        let (queue, running, src) = (queue.clone(), running.clone(), src.clone());
+                        move || {
+                            // The hash of so small a file is long there.
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            match then {
+                                Then::StopInAnalysis => {
+                                    running.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    worker.lock().unwrap().take().unwrap().shutdown_background();
+                                    std::thread::sleep(std::time::Duration::from_millis(300));
+                                    Err("interrupted".into())
+                                }
+                                Then::CancelInAnalysis => {
+                                    queue.request_cancel(&queue.all()[0].id).unwrap();
+                                    Err("interrupted".into())
+                                }
+                                Then::SourceGrowsInAnalysis => {
+                                    std::fs::write(&src, b"the source, and more of it").unwrap();
+                                    Ok(Some(measured.clone()))
+                                }
+                                Then::LoudnessFails => Err("no decoder".into()),
+                                _ => Ok(Some(measured.clone())),
+                            }
+                        }
+                    }));
+                    let running: StillRunning =
+                        std::sync::Arc::new(move || running.load(std::sync::atomic::Ordering::SeqCst));
+                    process_file_sync_with_runner_and_measurer(
+                        &queue,
+                        &tools,
+                        Path::new(&cfg.paths.target_folder),
+                        &src,
+                        &cfg,
+                        &pool,
+                        crate::service_handle::ActivePids::default(),
+                        None,
+                        &runner,
+                        &measurer,
+                        running,
+                    );
+                }
+            })
+            .await
+            .unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{then:?}");
+            if let Some(worker) = worker.lock().unwrap().take() {
+                worker.shutdown_background();
+            }
+
+            let job = queue.all().remove(0);
+            let rows: Vec<(String, Option<String>)> =
+                sqlx::query_as("SELECT status, source_sha256 FROM media_assets")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let files: Vec<_> = std::fs::read_dir(Path::new(&cfg.paths.target_folder).join("videos"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            match then {
+                // What was hashed is not what is there now, so it stays.
+                Then::SourceGrowsInAnalysis => {
+                    assert!(src.exists());
+                    let cached: Vec<(i64, String)> =
+                        sqlx::query_as("SELECT size_bytes, sha256 FROM source_hash_cache")
+                            .fetch_all(&pool)
+                            .await
+                            .unwrap();
+                    assert_eq!(cached, [(b"the source".len() as i64, hash)]);
+                }
+                Then::ProfileOff => {
+                    assert_eq!(job.error.as_deref(), Some("Profile disabled"));
+                    assert_eq!((rows[0].0.as_str(), rows[0].1.as_deref()), ("error", Some(hash.as_str())));
+                }
+                Then::Nothing => {
+                    assert_eq!(job.phase, jobs::JobPhase::Completed, "{:?}", job.error);
+                    assert_eq!(rows[0].1.as_deref(), Some(hash.as_str()));
+                    let sidecar = std::fs::read_dir(Path::new(&cfg.paths.target_folder).join("sidecars"))
+                        .unwrap()
+                        .flatten()
+                        .next()
+                        .unwrap();
+                    let sidecar = std::fs::read_to_string(sidecar.path()).unwrap();
+                    use sha2::Digest;
+                    let output = format!("{:x}", sha2::Sha256::digest(b"encoded"));
+                    assert!(sidecar.contains(&output), "the hash of the output: {sidecar}");
+                    assert!(!sidecar.contains("output_loudness_unverified"), "{sidecar}");
+                    assert!(!sidecar.contains("keyframe_scan_failed"), "{sidecar}");
+                }
+                // No half row and no file; the next start takes the source again.
+                Then::Stop | Then::StopInAnalysis => {
+                    assert_eq!(job.phase, jobs::JobPhase::Queued, "{then:?}");
+                    assert!(rows.is_empty() && files.is_empty(), "{rows:?} {files:?}");
+                }
+                Then::Cancel | Then::CancelInAnalysis => {
+                    assert_eq!(job.phase, jobs::JobPhase::Cancelled);
+                    assert!(rows.is_empty() && files.is_empty(), "{rows:?} {files:?}");
+                }
+                // Says which step, and is kept under the hash of the source.
+                Then::LoudnessFails => {
+                    assert_eq!(job.phase, jobs::JobPhase::Failed);
+                    assert_eq!(job.error.as_deref(), Some("Audio measurement failed: no decoder"));
+                    assert_eq!((rows[0].0.as_str(), rows[0].1.as_deref()), ("error", Some(hash.as_str())));
+                }
+            }
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 
@@ -5045,8 +5518,12 @@ mod tests {
                     ffprobe: PathBuf::new(),
                 },
                 Path::new("in.mp4"),
-                2,
-                10.0,
+                &probe::ProbeData {
+                    audio_sample_rate: 48000,
+                    audio_channels: 2,
+                    duration_secs: 10.0,
+                    ..Default::default()
+                },
                 &policy,
             )
             .unwrap();
@@ -5070,8 +5547,11 @@ mod tests {
                     ffprobe: PathBuf::new(),
                 },
                 Path::new("in.mp4"),
-                0, // 0 audio channels
-                10.0,
+                &probe::ProbeData {
+                    audio_channels: 0,
+                    duration_secs: 10.0,
+                    ..Default::default()
+                },
                 &policy,
             )
             .unwrap();
@@ -5105,7 +5585,7 @@ mod tests {
         let test_file = temp_dir.join("test.txt");
         std::fs::write(&test_file, b"hello playout transcode").unwrap();
 
-        let hash = compute_file_sha256(&test_file).unwrap();
+        let hash = fingerprint::compute_full_sha256(&test_file).unwrap();
         // SHA-256 of "hello playout transcode"
         assert_eq!(
             hash,
