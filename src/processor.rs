@@ -801,6 +801,10 @@ fn reproducible_qc_reason(warnings_json: &str) -> String {
     }
 }
 
+/// How a skip starts that is no duplicate: the same bytes failed before, and
+/// nobody has the clip. `web-ui/src/composables/useSameFile.ts` reads it.
+const ALREADY_FAILED: &str = "Skipped: this media already failed QC";
+
 /// Identify a QC verdict: *which bytes* were judged, and *under what settings*.
 ///
 /// Both halves matter, and the second is the one that makes a permanent skip
@@ -1103,6 +1107,10 @@ fn process_file_inner(
     // no event, nothing in /api/jobs, and an operator watching a folder saw
     // their file disappear with no explanation (F-26). Now every early return
     // leaves a visible terminal record, adopted or created.
+    //
+    // The fingerprint goes on it as soon as it is known: with the path, it tells
+    // the page that a file which failed is there now.
+    let seen_as: std::cell::Cell<Option<i64>> = Default::default();
     let terminate_early = |phase: jobs::JobPhase,
                            category: Option<&str>,
                            message: &str,
@@ -1111,7 +1119,9 @@ fn process_file_inner(
         let cat = category.map(|c| c.to_string());
         let stage = phase.as_str().to_string();
         let uuid = asset_uuid.map(|u| u.to_string());
+        let fingerprint = seen_as.get();
         let apply = move |job: &mut jobs::JobRecord| {
+            job.fingerprint = fingerprint.or(job.fingerprint);
             // A skip points at the asset that already holds this content, so
             // the UI can link straight to it.
             if uuid.is_some() {
@@ -1318,6 +1328,7 @@ fn process_file_inner(
             return Processed::Done;
         }
     };
+    seen_as.set(Some(fingerprint));
 
     // Held to the end. Before this, the second of two identical files that came
     // together deleted the row of the first while it was being encoded: the
@@ -1473,11 +1484,7 @@ fn process_file_inner(
                     skip_or_ignore(
                         hash_was_cached.get(),
                         &failed.uuid,
-                        &format!(
-                            "Skipped: this media already failed QC on {} under the current \
-                             settings",
-                            reason
-                        ),
+                        &format!("{ALREADY_FAILED} on {reason} under the current settings"),
                     );
                     return Processed::Done;
                 }
@@ -5146,6 +5153,9 @@ mod tests {
         run(job);
         let skipped = queue.get(&id).unwrap();
         assert_eq!(skipped.phase, jobs::JobPhase::Skipped);
+        // How the page knows it from a file that is there already.
+        assert!(skipped.error.as_deref().unwrap().starts_with("Skipped: this media already failed"));
+        assert_eq!(skipped.fingerprint, Some(bytes));
         assert!(["known", "other"].contains(&skipped.uuid.as_deref().unwrap()));
 
         for knows in [skipped.uuid.clone(), None, Some("a row that is gone".into())] {

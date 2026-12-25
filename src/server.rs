@@ -1,5 +1,5 @@
 use crate::bootstrap::ToolchainStatus;
-use crate::config::AppConfig;
+use crate::config::{listen_ip, AppConfig};
 use crate::db::{self, AssetResponse};
 use crate::jobs::{JobQueue, JobState};
 use crate::ingest_start::IngestStarter;
@@ -86,7 +86,7 @@ pub async fn run_server_with_shutdown(
     crate::config::check_exposed_bind(bind_address, &deps.config.lock().server.api_token)
         .map_err(|e| format!("Refusing to listen: {}", e))?;
 
-    let addr = format!("{}:{}", bind_address, port);
+    let addr = format!("{}:{}", crate::config::listen_host(bind_address)?, port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("Failed to bind to {}: {}", addr, e))?;
@@ -2721,7 +2721,7 @@ fn patch_checked(current: &AppConfig, body: &ConfigUpdate, running: &Running) ->
         match v.as_str() {
             Some(a) if a == current.server.bind_address => {}
             Some(a) => {
-                let to = listen_ip(a.trim());
+                let to = listen_ip(a);
                 // Another way to write the one that is there changes nothing.
                 if to.is_none() || to != listen_ip(&current.server.bind_address) {
                     config.server.bind_address = to.map_or_else(|| a.trim().to_string(), |ip| ip.to_string());
@@ -2864,19 +2864,11 @@ fn clean_extension(sent: &str) -> Option<String> {
     good.then(|| e.to_ascii_lowercase())
 }
 
-/// An address the start can listen on, with or without the brackets of a v6
-/// one. No scope (`fe80::1%5`): its number can be another after a restart.
-fn listen_ip(address: &str) -> Option<std::net::IpAddr> {
-    match address.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
-        Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok().map(Into::into),
-        None => address.parse().ok(),
-    }
-}
-
 /// Why the service could not listen there at its next start.
 ///
 /// `port` is `None` if that is wrong already and only the address is asked.
 fn listen_problem(address: &str, new_address: bool, port: Option<u16>, running: &Running) -> Option<&'static str> {
+    // No scope from here (`fe80::1%5`): its number can be another after a restart.
     let Some(to) = listen_ip(address) else {
         // A name that somebody wrote in the file keeps working; it is not looked
         // up here.

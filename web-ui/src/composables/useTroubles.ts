@@ -1,6 +1,6 @@
 /** What needs somebody: what failed, why, and the button that helps. */
 import { computed } from 'vue'
-import { t, type Key } from '../i18n'
+import { isKey, t, type Key } from '../i18n'
 import { copyText } from '../lib/clipboard'
 import { describeErrorCategory } from '../lib/errorCategories'
 import { faultOf, sayFinding } from '../lib/findings'
@@ -11,6 +11,7 @@ import { toast } from '../lib/toast'
 import { useActions } from './useActions'
 import { useJobLists } from './useJobLists'
 import { useStream, type AssetRecord, type JobRecord } from './useEventStream'
+import { failedOn, useSameFile } from './useSameFile'
 
 export interface Fix {
   label: string
@@ -81,16 +82,14 @@ export function useTroubles() {
     return null
   }
 
-  const byUuid = computed(() => new Map(assets.value.map((a) => [a.uuid, a])))
-
-  /** Done for the queue, and still nothing that can play: made but not good, or
-   *  a copy of a file that had failed and was not looked at again. */
-  const noGood = computed(() => finished.value.filter((j) => j.uuid && byUuid.value.get(j.uuid)?.status === 'error'))
+  const { byUuid, readyOf, noGood: isNoGood } = useSameFile()
+  const noGood = computed(() => finished.value.filter(isNoGood))
 
   function ofFailed(job: JobRecord): Trouble {
     const asset = job.uuid ? byUuid.value.get(job.uuid) : undefined
     const own = job.error_category && !['validation_failure', 'transcode_failure'].includes(job.error_category)
-    const fault = own ? null : faultOf(asset)
+    const code = failedOn(job)
+    const fault = own ? null : (faultOf(asset) ?? (code && isKey(`qc.${code}`) ? { code } : null))
     const said = fault ? sayFinding(fault) : null
     const about = describeErrorCategory(job.error_category)
     const helps = way(fault?.code ?? '', job.input_path) ?? way(job.error_category ?? '', job.input_path)
@@ -98,11 +97,11 @@ export function useTroubles() {
     const again: Fix = job.phase === 'completed'
       ? { label: t('fix.lookOne'), run: () => go('library', 'error') }
       : { label: t('queue.retry'), run: () => retry(job.id) }
-    const same = noGood.value.filter((j) => j.id !== job.id && j.uuid === job.uuid)
+    const same = noGood.value.filter((j) => j.id !== job.id && !!j.uuid && j.uuid === job.uuid)
     return {
       id: job.id,
       tone: 'bad',
-      what: said?.what ?? about.label,
+      what: said?.what ?? (job.phase === 'skipped' ? t('queue.historyFailed') : about.label),
       name: fileName(job.input_path),
       path: job.input_path,
       why: [said?.why || about.hint, about.quarantined ? t('queue.quarantine') : ''].filter(Boolean).join(' '),
@@ -152,10 +151,11 @@ export function useTroubles() {
       why: t('trouble.folder.hint'),
       fixes: [{ label: t('fix.folders'), run: () => go('settings', 'folders') }],
     }))
+    // One card for a clip and its copies, and none once the file is ready.
     const told = new Set(failed.value.map((j) => j.uuid))
     const copies = noGood.value.filter((j) => !told.has(j.uuid) && told.add(j.uuid))
-    const latest = [...failed.value, ...copies].sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
-    out.push(...latest.map(ofFailed))
+    const open = [...failed.value, ...copies].filter((j) => !readyOf(j)).sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
+    out.push(...open.map(ofFailed))
 
     const gone = assets.value.filter((a) => a.status === 'missing')
     if (gone[0]) {

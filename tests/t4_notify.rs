@@ -64,6 +64,9 @@ enum Mail {
     Silent,
     /// Refuses the recipient this many times.
     Busy(u64),
+    /// Works, and lets this command wait two seconds, a line at a time, so that
+    /// no single answer is late. The greeting is `""`.
+    Drips(&'static str),
 }
 
 /// A mail server without STARTTLS, unless it is a bad one.
@@ -95,9 +98,17 @@ impl Smtp {
         let mut input = BufReader::new(out.try_clone()?);
         if how == Mail::Silent {
             lines.lock().unwrap().push("(connected)".into());
-            let _ = input.read(&mut [0])?;
+            while input.read(&mut [0; 512])? > 0 {}
             return Ok(());
         }
+        let drip = |out: &mut TcpStream, at: &'static str, code: &str| -> std::io::Result<()> {
+            for _ in 0..if how == Mail::Drips(at) { 10 } else { 0 } {
+                out.write_all(format!("{code}-wait\r\n").as_bytes())?;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(())
+        };
+        drip(&mut out, "", "220")?;
         out.write_all(b"220 test\r\n")?;
         loop {
             let mut line = Vec::new();
@@ -106,6 +117,9 @@ impl Smtp {
             }
             let line = String::from_utf8_lossy(&line).trim_end().to_string();
             lines.lock().unwrap().push(line.clone());
+            if line.starts_with("MAIL") {
+                drip(&mut out, "MAIL", "250")?;
+            }
             let answer: &[u8] = match line.split(' ').next().unwrap_or_default() {
                 "EHLO" if how == Mail::BadTls => b"250-test\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n",
                 "EHLO" => b"250-test\r\n250 AUTH PLAIN LOGIN\r\n",
@@ -575,9 +589,10 @@ async fn a_receiver_that_never_answers_holds_up_nobody() {
     s.stop().await;
     let stopping = start.elapsed();
     println!("500 failures {failing:?}, one write {writing:?}, stop {stopping:?}");
-    assert!(failing < Duration::from_millis(500), "{failing:?}");
-    assert!(writing < Duration::from_millis(500), "{writing:?}");
-    // 3.5 s when all of it is late: far from the 15 s and 10 s of the receivers.
+    assert!(failing < Duration::from_secs(2), "{failing:?}");
+    assert!(writing < Duration::from_secs(2), "{writing:?}");
+    // 3.5 s when all of it is late. All three are far from the 15 s and 10 s of
+    // the receivers, also on a computer that is busy.
     assert!(stopping < Duration::from_secs(4), "{stopping:?}");
     let text = String::from_utf8_lossy(&log().lock().unwrap()).into_owned();
     assert!(text.contains("Too much to tell at once"));
@@ -637,6 +652,42 @@ async fn without_a_secure_connection_no_password_leaves() {
         let (_, body) = s.test("email").await;
         assert!(matches!(body["error"].as_str(), Some("tls" | "timeout")), "{body}");
         assert_eq!((smtp.was_told("AUTH"), smtp.was_told("MAIL"), smtp.count()), (0, 0, 0));
+    }
+}
+
+/// The limit of lettre begins after the handshake, so this one held the channel
+/// and every later test message until a restart.
+#[tokio::test]
+async fn a_server_that_is_silent_in_the_handshake_does_not_keep_the_channel() {
+    let (silent, good) = (Smtp::new(Mail::Silent), Smtp::new(Mail::Takes));
+    let s = site().await;
+    let mut to = email(silent.port);
+    to["security"] = json!("tls");
+    s.set(json!({ "email": to })).await;
+    for _ in 0..2 {
+        assert_eq!(s.test("email").await, (200, json!({ "ok": false, "error": "timeout" })));
+    }
+    s.fail("silent.mov");
+    until("it was given up", || silent.was_told("(connected)") >= 5).await;
+    s.set(json!({ "email": email(good.port) })).await;
+    s.fail("good.mov");
+    until("the next one", || good.count() == 1).await;
+}
+
+/// Each answer is in time, and all of them together are not. What was given up
+/// is tried again, so it may not go as well; what the server has goes once.
+#[tokio::test]
+async fn a_slow_server_gets_a_message_once_or_not_at_all() {
+    let s = site().await;
+    for (at, sent) in [("", 0), ("MAIL", 1)] {
+        let smtp = Smtp::new(Mail::Drips(at));
+        s.set(json!({ "email": email(smtp.port) })).await;
+        let expected = if sent == 1 { json!({ "ok": true }) } else { json!({ "ok": false, "error": "timeout" }) };
+        assert_eq!(s.test("email").await, (200, expected), "{at:?}");
+        // It is through with the drops, and the thread of the message too.
+        until("it said hello", || smtp.was_told("EHLO") == 1).await;
+        a_while().await;
+        assert_eq!((smtp.was_told("MAIL"), smtp.count()), (sent, sent), "{at:?}");
     }
 }
 

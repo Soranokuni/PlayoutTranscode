@@ -219,7 +219,7 @@ it('does not call it well when a file was skipped because the same one failed', 
   expect(said('4.mov').textContent).not.toContain('Ξαναδοκίμασε')
   await open('/queue')
   const chips = [...document.querySelectorAll('.history .chip')].map((c) => c.textContent!.trim())
-  expect(chips.sort()).toEqual(['Δεν πέρασε τον έλεγχο ποιότητας', 'Είχε ήδη αποτύχει', 'Είχε ήδη αποτύχει', 'Υπάρχει ήδη'])
+  expect(chips.sort()).toEqual(['Δεν πέρασε τον έλεγχο ποιότητας', 'Το ίδιο αρχείο είχε αποτύχει', 'Το ίδιο αρχείο είχε αποτύχει', 'Υπάρχει ήδη'])
   await open('/home')
   calls.length = 0
   button(/1\.mov/.test(trouble().map((e) => e.textContent).join()) ? 'Αγνόησέ το: 1.mov' : 'Αγνόησέ το: 2.mov').click()
@@ -227,6 +227,76 @@ it('does not call it well when a file was skipped because the same one failed', 
   expect(calls.filter((c) => c.path.startsWith('/api/jobs/job-')).map((c) => c.path).sort()).toEqual(expect.arrayContaining([
     expect.stringContaining('job-1'), expect.stringContaining('job-2'),
   ]))
+})
+
+const ALREADY = 'Skipped: this media already failed QC on source_probe_failed under the current settings'
+const files = (n: number) => job(n, 'Completed', { phase: 'skipped', uuid: 'gone', fingerprint: 77, error: ALREADY })
+const history = () => [...document.querySelectorAll('.history li')].map((c) => c.textContent!.replace(/\s+/g, ' ').trim())
+
+it('knows the copies of a file that failed, also when the first failure is gone', async () => {
+  await mountApp({
+    'GET /api/jobs': [
+      job(1, 'Failed', { uuid: 'uuid-9', fingerprint: 77, error_category: 'probe_failure' }),
+      files(2),
+      files(3),
+      job(4, 'Completed', { phase: 'skipped', uuid: 'uuid-4', fingerprint: 5, error: 'Skipped: an identical asset is already ingested' }),
+    ],
+    'GET /api/assets': [asset(4)],
+  })
+  // The first one, and one for its two copies.
+  expect(trouble()).toHaveLength(2)
+  expect(trouble().filter((x) => x.textContent!.includes('Ξαναδοκίμασε'))).toHaveLength(2)
+  await open('/queue')
+  expect(history().filter((x) => x.startsWith('Το ίδιο αρχείο είχε αποτύχει'))).toHaveLength(2)
+  expect(history().filter((x) => x.startsWith('Υπάρχει ήδη'))).toEqual([expect.stringContaining('4.mov')])
+})
+
+const PATH = 'D:/in/again.mov'
+const made = (n: number, day: number, over = {}) =>
+  job(n, 'Completed', { phase: 'completed', uuid: `uuid-${n}`, fingerprint: 77, finished_at: `2026-12-0${day}T10:00:00Z`, ...over })
+const bad = { status: 'error', warnings: ['output_loudness_off_target'] }
+
+it('asks for nothing more once the same file is ready, and says so where it failed', async () => {
+  await mountApp({
+    'GET /api/jobs': [
+      made(1, 1, { input_path: PATH }),
+      made(2, 2, { phase: 'skipped', uuid: 'uuid-1', error: ALREADY }),
+      made(3, 3, { input_path: PATH }),
+      made(4, 1, { fingerprint: 78 }),
+    ],
+    'GET /api/assets': [asset(1, bad), asset(3), asset(4, bad)],
+  })
+  expect(trouble().map((x) => x.querySelector('.name')!.textContent)).toEqual(['4.mov'])
+  await open('/queue')
+  expect(history().filter((x) => x.includes('Υπάρχει νεότερη έκδοση'))).toHaveLength(2)
+  await open('/library/all/uuid-4')
+  expect(document.querySelector('.detail')!.textContent).not.toContain('Υπάρχει νεότερη')
+  await open('/library/all/uuid-1')
+  expect(document.querySelector('.detail')!.textContent).toContain('Υπάρχει νεότερη έκδοση, έτοιμη')
+  button('Δες τη').click()
+  await settle()
+  expect(location.hash).toContain('uuid-3')
+})
+
+it('hides no failure for a clip that is older, or of a file that only looks the same', async () => {
+  await mountApp({
+    'GET /api/jobs': [
+      // Ready first, and the same place failed afterwards.
+      made(1, 1, { input_path: PATH }),
+      made(2, 2, { input_path: PATH }),
+      // Another cut of the same master: the same three pieces, another name.
+      made(3, 1),
+      made(4, 3),
+      made(5, 2),
+      job(6, 'Failed', { fingerprint: 77, error_category: 'probe_failure', finished_at: '2026-12-02T10:00:00Z' }),
+    ],
+    'GET /api/assets': [asset(1), asset(2, bad), asset(3, bad), asset(4), asset(5, bad)],
+  })
+  expect(trouble().map((x) => x.querySelector('.name')!.textContent!.trim()).sort()).toEqual(['3.mov', '5.mov', '6.mov', 'again.mov'])
+  await open('/queue')
+  expect(document.querySelector('.history')!.textContent).not.toContain('Υπάρχει νεότερη')
+  await open('/library/all/uuid-2')
+  expect(document.querySelector('.detail')!.textContent).not.toContain('Υπάρχει νεότερη')
 })
 
 it('lays the progress over the film of the file, asked for once, and stays a plain bar without one', async () => {

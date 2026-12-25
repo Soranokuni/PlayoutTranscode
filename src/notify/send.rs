@@ -10,7 +10,9 @@ use lettre::transport::smtp::client::{SmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use std::error::Error;
 use std::io::ErrorKind;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -27,7 +29,94 @@ pub const NOT_SET_UP: Outcome = Outcome::Failed { code: "not_set_up", status: No
 /// Longest answer of a server that goes to the log.
 const LOGGED_CHARS: usize = 200;
 
-pub fn email(to: &Email, login: Option<&Login>, m: &Message, limit: Duration, go_on: &dyn Fn() -> bool) -> Outcome {
+/// How long the server may take until it can be given the message, in limits of
+/// one answer.
+const UNTIL_GIVEN: u32 = 3;
+/// And from then on, for each recipient and these: MAIL, DATA and the text.
+const GIVING: u32 = 4;
+
+const WAITS: u8 = 0;
+const GIVEN: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+/// Tries at one server that never came back, and how long each counts.
+const HANGING: (usize, Duration) = (20, Duration::from_secs(24 * 3600));
+
+/// Where a try is under way, and since when.
+static UNDER_WAY: parking_lot::Mutex<Vec<(String, Instant)>> = parking_lot::Mutex::new(Vec::new());
+
+struct UnderWay(String, Instant);
+
+impl UnderWay {
+    /// `None`: too many of them hang there. Each has a thread and a connection
+    /// that nothing here can end.
+    fn begin(at: String) -> Option<Self> {
+        let mut all = UNDER_WAY.lock();
+        if all.iter().filter(|(a, since)| *a == at && since.elapsed() < HANGING.1).count() >= HANGING.0 {
+            return None;
+        }
+        let new = Self(at, Instant::now());
+        all.push((new.0.clone(), new.1));
+        Some(new)
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut all = UNDER_WAY.lock();
+        if let Some(i) = all.iter().position(|(at, since)| *at == self.0 && *since == self.1) {
+            all.swap_remove(i);
+        }
+    }
+}
+
+/// [`talk`] with an end. `limit` is for one answer, and lettre sets it only after
+/// the TLS handshake: a server that takes the connection and says nothing held
+/// the channel until the next start of the service.
+pub fn email(
+    to: &Email,
+    login: Option<&Login>,
+    m: &Message,
+    limit: Duration,
+    go_on: impl Fn() -> bool + Send + 'static,
+) -> Outcome {
+    let timeout = Outcome::Failed { code: "timeout", status: None, again: true };
+    let Some(under_way) = UnderWay::begin(format!("{}:{}", to.host, to.port)) else {
+        tracing::warn!("Email not sent: the last {} tries at this server never ended", HANGING.0);
+        return timeout;
+    };
+    let recipients = to.to.len() as u32;
+    let state = Arc::new(AtomicU8::new(WAITS));
+    let (tx, rx) = mpsc::channel();
+    let (to, login, m, late) = (to.clone(), login.cloned(), m.clone(), state.clone());
+    let thread = std::thread::Builder::new().name("notify-smtp".into()).spawn(move || {
+        let _under_way = under_way;
+        // A message that was given up is tried again, so this one may not go.
+        let in_time = || late.compare_exchange(WAITS, GIVEN, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        let _ = tx.send(talk(&to, login.as_ref(), &m, limit, &|| go_on() && in_time()));
+    });
+    if let Err(e) = thread {
+        tracing::warn!("No thread to send an email: {}", e);
+        return Outcome::Failed { code: "unreachable", status: None, again: true };
+    }
+    let mut came = rx.recv_timeout(limit * UNTIL_GIVEN);
+    let given = || state.compare_exchange(WAITS, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst).is_err();
+    if came == Err(mpsc::RecvTimeoutError::Timeout) && given() {
+        // Not to be sent twice: it has the message, or gets it now.
+        came = rx.recv_timeout(limit * (GIVING + recipients));
+    }
+    match came {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            tracing::info!("Email not sent, timeout: the server took too long");
+            timeout
+        }
+        // It panicked.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Failed { code: "unreachable", status: None, again: false },
+    }
+}
+
+fn talk(to: &Email, login: Option<&Login>, m: &Message, limit: Duration, go_on: &dyn Fn() -> bool) -> Outcome {
     let recipients: Vec<_> = to.to.iter().filter_map(|a| address(a)).collect();
     let Some(from) = address(&to.from).filter(|_| !to.host.is_empty() && !recipients.is_empty()) else {
         return NOT_SET_UP;
@@ -109,6 +198,7 @@ pub fn email(to: &Email, login: Option<&Login>, m: &Message, limit: Duration, go
         return failed("message", if is_network(&e) { "unreachable" } else { "rejected" }, e);
     }
     // It has the message: what it says to the goodbye changes nothing.
+    let _ = connection.set_timeout(Some(limit.min(Duration::from_secs(1))));
     let _ = connection.quit();
     Outcome::Sent
 }
@@ -206,6 +296,46 @@ fn words(e: &(dyn Error + 'static), host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify::settings::{Language, Settings};
+    use crate::notify::text::{message, Item};
+    use crate::notify::Kind;
+
+    fn silent() -> (std::net::TcpListener, Email, Message) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = Email {
+            host: "127.0.0.1".into(),
+            port: server.local_addr().unwrap().port(),
+            security: Security::Tls,
+            from: "service@example.test".into(),
+            to: vec!["nikos@example.test".into()],
+            ..Settings::default().email
+        };
+        let item = Item { kind: Kind::Test, key: String::new(), name: String::new(), reason: "test".into(), at: String::new() };
+        (server, to, message(Kind::Test, &[item], Language::En))
+    }
+
+    /// The connections are taken by the system and nobody reads them.
+    #[test]
+    fn a_server_that_is_silent_in_the_handshake_ends_and_does_not_pile_up() {
+        let (server, to, m) = silent();
+        let limit = Duration::from_millis(10);
+        let timeout = Outcome::Failed { code: "timeout", status: None, again: true };
+        let at = format!("127.0.0.1:{}", to.port);
+        let there = || UNDER_WAY.lock().iter().filter(|(a, _)| *a == at).count();
+        for _ in 0..HANGING.0 + 3 {
+            assert_eq!(email(&to, None, &m, limit, || true), timeout);
+        }
+        assert_eq!(there(), HANGING.0);
+        // Another server is not refused for it.
+        assert!(UnderWay::begin("127.0.0.1:1".into()).is_some());
+        // When it lets go of them, there is room again.
+        drop(server);
+        let start = Instant::now();
+        while there() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{} still hang", there());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn the_log_gets_no_address_and_one_short_line() {

@@ -22,6 +22,10 @@
         <span v-if="clip.status !== 'ready' || binned" :class="['chip', binned ? '' : TONE[clip.status]]">{{ binned ? t('status.trashed') : statusOf(clip) }}</span>
         {{ about }}
       </p>
+      <p v-if="newer" class="small newer">
+        {{ t('clip.newer') }}
+        <button type="button" class="btn btn--sm" @click="$emit('open', newer)">{{ t('clip.seeNewer') }}</button>
+      </p>
     </div>
 
     <template v-if="clip.duration_ms > 0">
@@ -119,6 +123,7 @@ import { clock, exactClock, number, when } from '../../lib/format'
 import { toast } from '../../lib/toast'
 import { useKeptFocus } from '../../composables/useKeptFocus'
 import { useClips } from '../../composables/useClips'
+import { useSameFile } from '../../composables/useSameFile'
 import { useStream, type AssetRecord } from '../../composables/useEventStream'
 
 const props = defineProps<{ clip: AssetRecord; closable: boolean }>()
@@ -133,6 +138,9 @@ const root = ref<HTMLElement | null>(null)
 useKeptFocus(root, true)
 const clips = useClips()
 const binned = computed(() => !!props.clip.deleted_at)
+const { newerThan } = useSameFile()
+/** This one failed and stays until somebody deletes it. */
+const newer = computed(() => (props.clip.status === 'error' ? newerThan(props.clip.uuid) : undefined))
 
 const saving = ref(false)
 async function run<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -294,6 +302,13 @@ const drafts = reactive(new Map<string, { from: number; to: number; was: [number
 </script>
 
 <style scoped>
+.newer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
 .detail {
   display: flex;
   flex-direction: column;
