@@ -66,6 +66,7 @@ export async function mountApp(over: Routes = {}) {
   Object.assign(routes, {
     'GET /api/health': { status: 'ok', version: '1', service_running: true, uptime_ms: 1 },
     'GET /api/jobs': [],
+    'GET /api/v2/recycle-bin/replaced': { hours: 24, kept: [] },
     'GET /api/service/status': status(),
     'GET /api/toolchain': { ffmpeg_found: true, ffprobe_found: true },
     'GET /api/watchfolder': { watch_folder: 'D:\\in', target_folder: 'D:\\out' },

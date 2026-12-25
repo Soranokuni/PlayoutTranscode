@@ -28,8 +28,24 @@
       </p>
     </div>
 
+    <div v-if="replacement && isOld" class="notice-box amb">
+      <b>{{ t('replace.isOld') }}</b>
+      <p>{{ replacement.undo.possible ? t('replace.isOldWhy') : why }}</p>
+    </div>
+    <div v-else-if="replacement" :class="['notice-box', replacement.undo.possible ? 'blue' : '']">
+      <b>{{ t(today(replacement.replaced_at) ? 'replace.sinceToday' : 'replace.since', { at: when(replacement.replaced_at) }) }}</b>
+      <p>{{ replacement.undo.possible ? t('replace.sinceWhy') : why }}</p>
+      <div v-if="replacement.undo.reason !== 'old_file_missing'" class="trim">
+        <button v-if="replacement.undo.possible" type="button" class="btn btn--sm" @click="$emit('undo', clip)">
+          <AppIcon name="undo" :size="14" />{{ t('replace.undo') }}
+        </button>
+        <button type="button" class="btn btn--ghost btn--sm" @click="$emit('openBinned', replacement.old_uuid)">{{ t('replace.seeOld') }}</button>
+      </div>
+    </div>
+
     <template v-if="clip.duration_ms > 0">
-      <ClipPlayer ref="player" v-model:at="at" :clip="clip" />
+      <!-- Another file is another film: nothing of the one before may stay. -->
+      <ClipPlayer :key="clip.current_path" ref="player" v-model:at="at" :clip="clip" />
       <FilmTrim v-model:from="from" v-model:to="to" :clip="clip" :at="at" @seek="seek" />
       <div class="trim">
         <span>{{ t('trim.inShort') }} <b>{{ exactClock(from) }}</b></span>
@@ -84,7 +100,10 @@
 
     <div class="foot">
       <template v-if="binned">
-        <button type="button" class="btn btn--primary btn--sm" :disabled="saving" @click="run(() => clips.restore(clip))">
+        <button v-if="isOld && replacement?.undo.possible" type="button" class="btn btn--primary btn--sm" @click="$emit('undo', clip)">
+          <AppIcon name="undo" :size="14" />{{ t('replace.undoLong') }}
+        </button>
+        <button type="button" :class="['btn', 'btn--sm', { 'btn--primary': !isOld }]" :disabled="saving" @click="run(() => clips.restore(clip))">
           <AppIcon name="restore" :size="14" />{{ t('db.restore') }}
         </button>
         <span class="small muted">{{ t('db.restoreTo', { folder: clip.original_virtual_folder || '/' }) }}</span>
@@ -99,6 +118,9 @@
           @click="$emit('again', clip)"
         >
           {{ t('lib.tryAgain') }}
+        </button>
+        <button v-if="replaceable" type="button" class="btn btn--sm" :title="t('replace.startHint')" @click="$emit('replace', clip)">
+          <AppIcon name="refresh" :size="14" />{{ t('replace.start') }}
         </button>
         <button type="button" class="btn btn--sm" :title="t('lib.removeHint')" @click="$emit('remove', 'trash', clip)">
           <AppIcon name="trash" :size="14" />{{ t('lib.remove') }}
@@ -123,6 +145,7 @@ import { clock, exactClock, number, when } from '../../lib/format'
 import { toast } from '../../lib/toast'
 import { useKeptFocus } from '../../composables/useKeptFocus'
 import { useClips } from '../../composables/useClips'
+import { canReplace, useReplacement, whyNot } from '../../composables/useReplace'
 import { useSameFile } from '../../composables/useSameFile'
 import { useStream, type AssetRecord } from '../../composables/useEventStream'
 
@@ -132,6 +155,9 @@ const emit = defineEmits<{
   open: [uuid: string]
   again: [clip: AssetRecord]
   remove: [kind: 'trash' | 'purge', clip: AssetRecord]
+  replace: [clip: AssetRecord]
+  undo: [clip: AssetRecord]
+  openBinned: [uuid: string]
 }>()
 const { assets, refreshAsset } = useStream()
 const root = ref<HTMLElement | null>(null)
@@ -179,7 +205,11 @@ const at = ref(props.clip.trim_in_ms)
 const seek = (ms: number) => void player.value?.seek(ms)
 
 /** A trim that is not saved yet stays while another clip is looked at. */
-const draft = computed(() => drafts.get(props.clip.uuid))
+const draft = computed(() => {
+  const d = drafts.get(props.clip.uuid)
+  // Cut on another film, before the clip got this file.
+  return d?.path === props.clip.current_path ? d : undefined
+})
 const from = computed({ get: () => draft.value?.from ?? props.clip.trim_in_ms, set: (v) => setTrim(v, to.value) })
 const to = computed({ get: () => draft.value?.to ?? props.clip.trim_out_ms, set: (v) => setTrim(from.value, v) })
 const wholeFile = computed(() => from.value === 0 && to.value === props.clip.duration_ms)
@@ -191,7 +221,7 @@ function setTrim(a: number, b: number) {
   if (binned.value || !(a >= 0 && a < b && b <= c.duration_ms)) return
   // While a save is on its way, back to the old value is a change too.
   if (a === c.trim_in_ms && b === c.trim_out_ms && !saving.value) drafts.delete(c.uuid)
-  else drafts.set(c.uuid, { from: a, to: b, was: draft.value?.was ?? [c.trim_in_ms, c.trim_out_ms] })
+  else drafts.set(c.uuid, { from: a, to: b, was: draft.value?.was ?? [c.trim_in_ms, c.trim_out_ms], path: c.current_path })
 }
 const forget = () => drafts.delete(props.clip.uuid)
 function cutAt(edge: 'from' | 'to') {
@@ -209,13 +239,13 @@ function saved(d: NonNullable<typeof draft.value>) {
 async function save() {
   const d = draft.value
   if (!d) return
-  const { uuid, trim_in_ms, trim_out_ms } = props.clip
+  const { uuid, trim_in_ms, trim_out_ms, current_path } = props.clip
   await run(async () => {
     // Aether may have cut it while this page was not told of it. Asked of the
     // library, because this panel may be gone when the answer comes.
     await refreshAsset(uuid)
     const now = assets.value.find((a) => a.uuid === uuid)
-    if (now?.trim_in_ms !== trim_in_ms || now.trim_out_ms !== trim_out_ms || !drafts.has(uuid)) return
+    if (now?.trim_in_ms !== trim_in_ms || now.trim_out_ms !== trim_out_ms || now.current_path !== current_path || !drafts.has(uuid)) return
     if (await clips.saveTrim(props.clip, d.from, d.to)) saved(d)
   })
 }
@@ -261,6 +291,22 @@ function onKey(e: KeyboardEvent) {
 const parent = computed(() => (props.clip.parent_uuid ? assets.value.find((a) => a.uuid === props.clip.parent_uuid) : undefined))
 const subclips = computed(() => assets.value.filter((a) => a.parent_uuid === props.clip.uuid))
 
+// --- Another file -------------------------------------------------------
+const { replacement } = useReplacement(
+  () => props.clip,
+  // Whatever can end the way back, or open it.
+  () => JSON.stringify([props.clip, ...subclips.value].map((c) => [c.uuid, c.current_path, c.trim_in_ms, c.trim_out_ms, c.status, c.deleted_at])),
+)
+const isOld = computed(() => binned.value && replacement.value?.old_uuid === props.clip.uuid)
+const today = (iso: string) => new Date(iso).toDateString() === new Date().toDateString()
+const why = computed(() => whyNot(`undo.${replacement.value?.undo.reason}`))
+const replaceable = computed(() => canReplace.value && !binned.value && !props.clip.parent_uuid && props.clip.status !== 'processing')
+/** A cut that was not saved was made on the file before. */
+watch(() => props.clip.current_path, () => {
+  forget()
+  at.value = props.clip.trim_in_ms
+})
+
 type Tab = 'qc' | 'sub' | 'facts'
 const tab = ref<Tab>('qc')
 const tabs = computed(() => [
@@ -298,7 +344,7 @@ async function copyPath() {
 </script>
 
 <script lang="ts">
-const drafts = reactive(new Map<string, { from: number; to: number; was: [number, number] }>())
+const drafts = reactive(new Map<string, { from: number; to: number; was: [number, number]; path: string }>())
 </script>
 
 <style scoped>

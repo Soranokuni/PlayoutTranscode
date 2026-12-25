@@ -280,6 +280,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/play/{ticket}", get(crate::play::get_play))
         .route("/assets/{uuid}/replace", get(crate::replace::get_replacement).post(crate::replace::post_replace))
         .route("/assets/{uuid}/replace/undo", post(crate::replace::post_undo))
+        .route("/recycle-bin/replaced", get(crate::replace::get_kept_in_bin))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
         .route("/assets/{uuid}/restore", post(post_restore_asset))
         .route("/assets/{uuid}/purge", delete(delete_purge_asset))
@@ -4809,6 +4810,7 @@ async fn delete_purge_asset(
     // broadcast master" are different intentions and only the operator knows
     // which one they have. Absent the parameter, behave exactly as before.
     let mode = match q.delete_file {
+        Some(false) if q.confirm_replaced => db::PurgeMode::KeepMediaAlsoIfReplaced,
         Some(false) => db::PurgeMode::KeepMedia,
         Some(true) | None if q.confirm_replaced => db::PurgeMode::DeleteMediaAlsoIfReplaced,
         Some(true) | None => db::PurgeMode::DeleteMediaIfUnreferenced,

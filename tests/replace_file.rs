@@ -378,6 +378,13 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     };
     let (status, v) = purge("").await;
     assert_eq!((status, &v["error"]), (409, &json!("recently_replaced")));
+    // Undo needs the asset as well, not only its file.
+    assert_eq!(purge("&delete_file=false").await.0, 409);
+    let kept = async || {
+        let v = s.get_json("/api/v2/recycle-bin/replaced").await;
+        v["kept"].as_array().unwrap().iter().map(|k| k["uuid"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(kept().await, std::slice::from_ref(&new.uuid));
     let r = s.confirmed(Method::DELETE, "/api/v2/recycle-bin/purge", json!({})).await;
     let v: Value = r.json().await.unwrap();
     assert_eq!((&v["rows_deleted"], &v["warnings"]), (&json!(0), &json!([format!("recently_replaced:{}", new.uuid)])));
@@ -392,9 +399,12 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     s.put_json("/api/v2/in-use", json!({ "client": "aether", "uuids": [old.uuid] })).await;
 
     // After an undo it is the other one that was on air.
+    let (_, v) = post(&s, format!("{}/replace/undo", old.uuid), json!({ "dry_run": true })).await;
+    assert_eq!((&v["now"]["current_path"], &v["after"]["current_path"]), (&json!(new.file), &json!(old.file)));
+    assert_eq!(v["applied"], false);
     assert_eq!(post(&s, format!("{}/replace/undo", old.uuid), json!({})).await.0, 200);
     db::trash_asset(&s.pool, &new.uuid).await.unwrap();
-    assert_eq!((purge("").await.0, used().await), (409, json!(old.uuid)));
+    assert_eq!((purge("").await.0, used().await, kept().await), (409, json!(old.uuid), vec![new.uuid.clone()]));
     db::restore_asset(&s.pool, &new.uuid, None).await.unwrap();
     swap(&s, &old, &new).await;
 
@@ -434,6 +444,7 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
 
     // A day later nothing is special about it.
     sqlx::query("UPDATE asset_replacements SET replaced_at = '2001-01-01T00:00:00+00:00', undone_at = CASE WHEN undone_at IS NOT NULL THEN '2001-01-01T00:00:00+00:00' END").execute(&*s.pool).await.unwrap();
+    assert!(kept().await.is_empty());
     let r = s.confirmed(Method::DELETE, "/api/v2/recycle-bin/purge", json!({})).await;
     assert_eq!(r.json::<Value>().await.unwrap()["rows_deleted"], 1);
     assert!(!new.file.exists() && next.file.is_file());
@@ -610,4 +621,17 @@ async fn each_asset_that_changed_is_announced() {
     assert_eq!(told(), 3);
     post(&s, format!("{}/replace/undo", old.uuid), json!({})).await;
     assert_eq!(told(), 3);
+}
+
+/// Whoever looks for it in the bin has to see which film it is.
+#[tokio::test]
+async fn the_old_file_gets_its_picture_in_the_bin() {
+    let s = server().await;
+    let old = clip(&s, "old", 60_000, PAL).await;
+    let new = clip(&s, "new", 60_000, PAL).await;
+    let gone = clip(&s, "gone", 60_000, PAL).await;
+    db::trash_asset(&s.pool, &gone.uuid).await.unwrap();
+    swap(&s, &old, &new).await;
+    let wait: Vec<String> = db::preview_candidates(&s.pool).await.unwrap().into_iter().map(|c| c.uuid).collect();
+    assert!(wait.contains(&new.uuid) && wait.contains(&old.uuid) && !wait.contains(&gone.uuid), "{wait:?}");
 }

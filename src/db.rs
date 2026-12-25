@@ -1780,7 +1780,10 @@ pub async fn preview_candidates(pool: &SqlitePool) -> Result<Vec<PreviewCandidat
     sqlx::query_as(
         "SELECT uuid, preview_due != 0 AS due, preview_tries AS tries FROM media_assets
          -- An unpublished row has no length, and its path is the source.
-         WHERE deleted_at IS NULL AND status IN ('ready', 'error')
+         -- In the bin, only the old file of a replacement: its picture is what one
+         -- looks at before taking it back.
+         WHERE (deleted_at IS NULL OR uuid IN (SELECT old_uuid FROM asset_replacements WHERE undone_at IS NULL))
+           AND status IN ('ready', 'error')
            AND duration_ms > 0 AND current_path != '' AND preview_tries < 3
            AND (previews_json IS NULL OR previews_json LIKE '%\"again\":true%'
                 OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
@@ -2807,6 +2810,9 @@ pub enum PurgeMode {
     /// folder -- a duplicate entry, a mistaken ingest of a file somebody else
     /// owns.
     KeepMedia,
+    /// The same for the asset that undoes a replacement, which the others leave
+    /// alone for a while: without its row there is no way back.
+    KeepMediaAlsoIfReplaced,
     /// Delete the row, and the media file too, when nothing else references it.
     ///
     /// Never deletes a file a sub-clip still plays: that is the reference
@@ -3095,7 +3101,8 @@ async fn purge_asset(
     };
 
     let path = a.current_path.clone();
-    if mode == PurgeMode::DeleteMediaIfUnreferenced && crate::replace::recently_replaced(pool, &path).await? {
+    let confirmed = matches!(mode, PurgeMode::KeepMediaAlsoIfReplaced | PurgeMode::DeleteMediaAlsoIfReplaced);
+    if !confirmed && crate::replace::recently_replaced(pool, &path).await? {
         return Ok(nothing(&format!("{RECENTLY_REPLACED}:{uuid}")));
     }
     if let Some(by) = binned_by {
@@ -3123,7 +3130,7 @@ async fn purge_asset(
     let mut warnings = Vec::new();
 
     let should_remove_file = match mode {
-        PurgeMode::KeepMedia => false,
+        PurgeMode::KeepMedia | PurgeMode::KeepMediaAlsoIfReplaced => false,
         PurgeMode::DeleteMediaIfUnreferenced | PurgeMode::DeleteMediaAlsoIfReplaced => {
             remaining_refs == 0 && !path.is_empty()
         }

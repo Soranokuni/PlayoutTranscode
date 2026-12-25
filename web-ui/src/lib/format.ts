@@ -22,6 +22,13 @@ export function exactClock(ms: number): string {
   return `${clock(ms)}.${String(Math.max(0, Math.round(ms)) % 1000).padStart(3, '0')}`
 }
 
+/** How much longer or shorter. Empty when it is neither. */
+export function apart(ms: number): string {
+  if (!ms) return ''
+  const size = Math.abs(ms)
+  return (ms > 0 ? '+' : '−') + (size < 1000 ? `${number(size / 1000, 2)} s` : clock(size))
+}
+
 function parsed(iso?: string | null): Date | null {
   if (!iso) return null
   const d = new Date(iso)
@@ -36,6 +43,14 @@ export function when(iso?: string | null): string {
   if (d.toDateString() === new Date().toDateString()) return time
   const day = d.toLocaleDateString(locale.value, { weekday: 'short', day: 'numeric', month: 'numeric' })
   return `${day} ${time}`
+}
+
+/** "3 hours ago", in the words of the browser. */
+export function ago(iso: string): string {
+  const min = Math.max(0, Math.round((Date.now() - (parsed(iso)?.getTime() ?? Date.now())) / 60_000))
+  if (min < 1) return t('format.justNow')
+  const say = new Intl.RelativeTimeFormat(locale.value, { numeric: 'always' })
+  return min < 60 ? say.format(-min, 'minute') : min < 48 * 60 ? say.format(-Math.round(min / 60), 'hour') : say.format(-Math.round(min / 1440), 'day')
 }
 
 export function bytes(n: number): string {

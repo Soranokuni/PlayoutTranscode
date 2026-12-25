@@ -308,6 +308,34 @@ input[type='range'] {
   margin-top: var(--space-5);
 }
 
+/* Something to know before going on, in the colour of how much it matters. */
+.notice-box {
+  --tone: var(--border-strong);
+  padding: 10px 12px;
+  border: 1px solid var(--tone);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--tone) 10%, var(--surface-row));
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.notice-box.red {
+  --tone: var(--status-error);
+}
+.notice-box.amb {
+  --tone: var(--status-warning);
+}
+.notice-box.blue {
+  --tone: var(--accent-primary);
+}
+.notice-box p,
+.notice-box ul {
+  margin-top: 2px;
+  color: var(--text-secondary);
+}
+.notice-box ul {
+  padding-left: 18px;
+}
+
 /* --- Tables -------------------------------------------------------------- */
 
 .table-wrap {
