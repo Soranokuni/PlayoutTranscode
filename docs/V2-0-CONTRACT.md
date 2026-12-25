@@ -391,7 +391,8 @@ POST /api/v2/notifications/test  { "channel": "email"|"webhook" } → 200 { "ok"
 - **Kinds.** `job_failed`: a file failed for good, or was published with status `error`. `low_space`: less than
   `low_space_gb` (10^9 bytes; 0 is never) free for the target folder, looked at every 5 minutes, and again only after
   there was a tenth more than that. `stopped`: the ingest ended by itself or did not start, a watch or the target folder
-  has been away for 5 minutes, or nobody had ended the last run of the service; again only after it worked in between.
+  has been away for 5 minutes, or nobody had ended the last run of the service (once in an
+  hour); again only after it worked in between. When a channel is turned on, what is wrong then is told again.
   `job_done`: for an open page only. What a person cancelled or stopped is not told, nor what failed while the event was off.
 - What happens within 60 s of the first goes in one message for each kind, with at most 10 names. File names only, no
   folders. Three tries, after 1 and 5 minutes; a refused login is not tried again. A message that waits when the

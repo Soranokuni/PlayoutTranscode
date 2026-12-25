@@ -40,6 +40,8 @@ const TRIES: usize = 3;
 const KEPT_DAYS: i64 = 90;
 /// How long a stop waits for what is being sent.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How long after one a service that keeps falling down is not news again.
+const LOOP_MINUTES: i64 = 60;
 /// Since when the service runs (RFC 3339); empty after somebody ended it.
 const META_RUNNING: &str = "running_since";
 
@@ -169,6 +171,8 @@ struct Inner {
     /// Held while address and password change, and while both are read.
     changing: Mutex<()>,
     closing: AtomicBool,
+    /// Somebody ended the service, and that is not written down yet.
+    end_not_written: AtomicBool,
     close: tokio::sync::Notify,
     /// The last test message, and whether it is still being sent.
     test: Mutex<(Option<Instant>, bool)>,
@@ -176,6 +180,13 @@ struct Inner {
 }
 
 impl Inner {
+    async fn write_the_end(&self) {
+        match db::meta_set(&self.pool, META_RUNNING, "").await {
+            Ok(_) => self.end_not_written.store(false, Ordering::SeqCst),
+            Err(e) => tracing::error!("Could not record that the service was closed: {}", e),
+        }
+    }
+
     fn wants(&self, kind: Kind) -> bool {
         self.config.lock().notifications.active().is_some_and(|s| kind.is_on(s))
     }
@@ -227,6 +238,7 @@ impl Notices {
             times: deps.times.clone(),
             changing: Mutex::default(),
             closing: AtomicBool::new(false),
+            end_not_written: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             test: Mutex::default(),
             tasks: Mutex::default(),
@@ -246,7 +258,7 @@ impl Notices {
             post.job(job, None);
         }
         match db::meta_get(&deps.pool, META_RUNNING).await {
-            Ok(Some(since)) if !since.is_empty() => post.put(Item {
+            Ok(Some(since)) if !since.is_empty() && !fell_down_lately(&deps.pool).await => post.put(Item {
                 kind: Kind::Stopped,
                 key: format!("unclean:{since}"),
                 name: String::new(),
@@ -278,9 +290,9 @@ impl Notices {
     /// time for the rest of the stop.
     pub async fn ends_as_asked(&self) {
         let Some(inner) = self.inner() else { return };
-        if let Err(e) = db::meta_set(&inner.pool, META_RUNNING, "").await {
-            tracing::error!("Could not record that the service was closed: {}", e);
-        }
+        inner.end_not_written.store(true, Ordering::SeqCst);
+        // A registry that is busy must not hold up the stop: `stop` tries again.
+        let _ = tokio::time::timeout(LAST_WORDS, inner.write_the_end()).await;
     }
 
     /// What was not sent by then is sent after the next start.
@@ -298,7 +310,20 @@ impl Notices {
                 tracing::warn!("The notifications did not stop in time");
             }
         }
+        if inner.end_not_written.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(LAST_WORDS, inner.write_the_end()).await;
+        }
     }
+}
+
+/// Windows starts it again and again, and that is one problem.
+async fn fell_down_lately(pool: &SqlitePool) -> bool {
+    let from = (chrono::Utc::now() - chrono::Duration::minutes(LOOP_MINUTES)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM notices WHERE key LIKE 'unclean:%' AND at > ?1)")
+        .bind(from)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
 }
 
 /// Where the rest of the service leaves what is to be told. Never waits.
@@ -451,7 +476,14 @@ impl Clerk {
     fn collect(&mut self, item: Item) {
         match self.together.iter_mut().find(|(kind, ..)| *kind == item.kind) {
             Some((_, _, items)) => items.push(item),
-            None => self.together.push((item.kind, Instant::now() + self.inner.times.together, vec![item])),
+            None => {
+                // From when it happened, over a restart too: a service that falls
+                // down every minute would else never get to tell it.
+                let at = chrono::DateTime::parse_from_rfc3339(&item.at).unwrap_or_default();
+                let age = (chrono::Utc::now() - at.to_utc()).to_std().unwrap_or_default();
+                let left = self.inner.times.together.saturating_sub(age);
+                self.together.push((item.kind, Instant::now() + left, vec![item]));
+            }
         }
     }
 

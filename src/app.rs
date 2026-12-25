@@ -454,23 +454,13 @@ pub async fn run_service(
 
     // `&mut` so the handle survives the select: on the stop paths the server is
     // still draining and has to be awaited below.
-    let mut server_already_exited = false;
-    tokio::select! {
-        result = &mut server_task => {
-            server_already_exited = true;
-            match result {
-                Err(e) => tracing::error!("Server task failed: {}", e),
-                Ok(Err(e)) => tracing::error!("Server exited with an error: {}", e),
-                Ok(Ok(())) => {}
-            }
-        }
-        _ = shutdown.wait() => {
-            tracing::info!("Stop requested; shutting down");
-        }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Shutting down...");
-        }
+    let ended_by_itself = until_the_end(&mut server_task, &shutdown).await;
+    match &ended_by_itself {
+        Some(Err(e)) => tracing::error!("Server task failed: {}", e),
+        Some(Ok(Err(e))) => tracing::error!("Server exited with an error: {}", e),
+        Some(Ok(Ok(()))) | None => {}
     }
+    let server_already_exited = ended_by_itself.is_some();
 
     // First of all: Windows gives a service little time when it shuts down. Not
     // when the server ended by itself, which nobody asked for.
@@ -536,6 +526,22 @@ pub async fn run_service(
     tracing::info!("Shutdown complete");
 
     Ok(())
+}
+
+/// Until somebody asks for the stop, or the server ends although nobody did: then
+/// its result. A stop also ends the server, at once if no page is open, so what
+/// was asked is looked at first.
+async fn until_the_end<T>(
+    server: &mut tokio::task::JoinHandle<T>,
+    shutdown: &ShutdownToken,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait() => tracing::info!("Stop requested; shutting down"),
+        _ = tokio::signal::ctrl_c() => tracing::info!("Shutting down..."),
+        result = server => return Some(result),
+    }
+    None
 }
 
 /// Only on Windows, and best effort there.
@@ -645,6 +651,21 @@ fn resolve_web_ui_dir(exe_dir: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_that_was_asked_for_is_never_taken_for_a_server_that_ended() {
+        for asked in [true, false].repeat(50) {
+            let shutdown = ShutdownToken::new();
+            let mut server = tokio::spawn(async {});
+            while !server.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            if asked {
+                shutdown.trigger();
+            }
+            assert_eq!(until_the_end(&mut server, &shutdown).await.is_none(), asked);
+        }
+    }
 
     #[tokio::test]
     async fn a_job_of_a_folder_that_is_away_is_not_failed_at_startup() {

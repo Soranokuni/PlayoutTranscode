@@ -3,7 +3,7 @@
 
 use super::settings::Settings;
 use super::text::Item;
-use super::{now, Inner, Kind};
+use super::{now, Channel, Inner, Kind};
 use crate::disk::{self, Space};
 use crate::overview::{self, Asked};
 use crate::service_handle::{ServiceHandle, StartBlock};
@@ -25,15 +25,28 @@ pub fn real_room(folder: &Path) -> (bool, Option<Space>) {
 /// What was told and is not over yet, over a restart too.
 const META_TOLD: &str = "notices_not_over";
 const LOW_SPACE: &str = "low_space";
+
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Told {
+    keys: BTreeSet<String>,
+    /// Who was on then. One that is turned on later has heard of none of it.
+    by: BTreeSet<String>,
+}
+
+fn who_is_on(s: &Settings) -> BTreeSet<String> {
+    let log = s.event_log.then_some("event_log");
+    Channel::ALL.into_iter().filter(|c| c.is_on(s)).map(Channel::as_str).chain(log).map(str::to_string).collect()
+}
+
 /// The page counts in these.
 const GB: u64 = 1_000_000_000;
 
 pub(super) async fn watch(inner: Arc<Inner>, handle: ServiceHandle, room: Room, tx: mpsc::Sender<Item>) {
-    let mut told: BTreeSet<String> = match db::meta_get(&inner.pool, META_TOLD).await {
+    let mut told: Told = match db::meta_get(&inner.pool, META_TOLD).await {
         Ok(saved) => saved.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         Err(e) => {
             tracing::error!("Could not read which problems were told: {}", e);
-            BTreeSet::new()
+            Told::default()
         }
     };
     let asked = Arc::<Asked>::default();
@@ -45,8 +58,15 @@ pub(super) async fn watch(inner: Arc<Inner>, handle: ServiceHandle, room: Room, 
         let before = told.clone();
         let mut news = Vec::new();
         match config.notifications.active() {
-            None => told.clear(),
+            None => told = Told::default(),
             Some(s) => {
+                let on = who_is_on(s);
+                if !on.is_subset(&told.by) {
+                    told.keys.clear();
+                    last_space = None;
+                }
+                told.by = on;
+                let told = &mut told.keys;
                 let target = config.paths.target_folder.trim();
                 let (there, space) = match target {
                     "" => (true, None),
@@ -54,9 +74,9 @@ pub(super) async fn watch(inner: Arc<Inner>, handle: ServiceHandle, room: Room, 
                 };
                 if last_space.is_none_or(|t| t.elapsed() >= inner.times.space) {
                     last_space = Some(Instant::now());
-                    news.extend(low_space(s, space, &mut told).map(|reason| (Kind::LowSpace, LOW_SPACE.to_string(), reason)));
+                    news.extend(low_space(s, space, told).map(|reason| (Kind::LowSpace, LOW_SPACE.to_string(), reason)));
                 }
-                let bad = trouble(&config, &handle, there, &mut told);
+                let bad = trouble(&config, &handle, there, told);
                 away.retain(|key, _| bad.iter().any(|(k, _)| k == key));
                 for (key, reason) in bad {
                     let long = !key.starts_with("folder:")

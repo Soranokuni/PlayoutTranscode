@@ -56,6 +56,8 @@ enum Mail {
     /// Takes everything, with a login or without.
     Takes,
     RefusesLogin,
+    /// Not now, this many times.
+    LoginLater(u64),
     /// Says it can do STARTTLS, and then talks nonsense.
     BadTls,
     /// Takes the connection and never says a word.
@@ -114,6 +116,9 @@ impl Smtp {
                     return Ok(());
                 }
                 "AUTH" if how == Mail::RefusesLogin => b"535 5.7.8 no, nikos@example.test\r\n",
+                "AUTH" if matches!(how, Mail::LoginLater(n) if refused.fetch_add(1, Ordering::SeqCst) < n) => {
+                    b"454 4.7.0 not now\r\n"
+                }
                 "AUTH" => b"235 ok\r\n",
                 "RCPT" if matches!(how, Mail::Busy(n) if refused.fetch_add(1, Ordering::SeqCst) < n) => {
                     b"451 <nikos@example.test> come back later\r\n"
@@ -603,6 +608,19 @@ async fn a_refused_login_is_not_tried_again() {
 }
 
 #[tokio::test]
+async fn a_login_that_is_refused_for_now_is_tried_again() {
+    let smtp = Smtp::new(Mail::LoginLater(1));
+    let s = site().await;
+    s.set(json!({ "email": email(smtp.port) })).await;
+    s.fail("a.mov");
+    until("the mail", || smtp.count() == 1).await;
+    assert_eq!(until_last(&s, "email").await["ok"], true);
+    let smtp = Smtp::new(Mail::LoginLater(1));
+    s.set(json!({ "email": email(smtp.port) })).await;
+    assert_eq!(s.test("email").await, (200, json!({ "ok": false, "error": "rejected", "status": 454 })));
+}
+
+#[tokio::test]
 async fn without_a_secure_connection_no_password_leaves() {
     for how in [Mail::Takes, Mail::BadTls] {
         let smtp = Smtp::new(how);
@@ -677,6 +695,16 @@ async fn low_space_is_told_once_until_there_is_clearly_more() {
     goes(470, 1).await;
     goes(560, 1).await;
     goes(499, 2).await;
+    // One that is turned on later has not heard of it.
+    let smtp = Smtp::new(Mail::Takes);
+    _s.set(json!({ "email": email(smtp.port) })).await;
+    until("the mail", || smtp.count() == 1).await;
+    let _s = {
+        _s.stop().await;
+        open(_s.base, _s.store, times(), room).await
+    };
+    a_while().await;
+    assert_eq!(smtp.count(), 1, "not again after a restart");
     let body: Value = serde_json::from_str(&http.got.lock().unwrap()[0].1).unwrap();
     assert_eq!(body["kind"], "low_space");
     assert_eq!(body["message"], "Μένουν 480 GB στον δίσκο του φακέλου προγράμματος. Το όριο είναι 500 GB.");
@@ -724,6 +752,40 @@ async fn a_run_nobody_ended_is_told_at_the_next_start_and_a_stop_is_not() {
     a_while().await;
     assert_eq!(http.count(), 1);
     assert!(http.got.lock().unwrap()[0].1.contains("Η υπηρεσία είχε κλείσει απότομα"));
+}
+
+#[tokio::test]
+async fn a_service_that_keeps_falling_down_tells_it_and_once() {
+    let http = Http::ok();
+    let mut s = site().await;
+    s.set(json!({ "webhook": webhook(&http) })).await;
+    // Each run is shorter than the time in which messages are collected.
+    let short = Times { together: Duration::from_millis(1500), ..times() };
+    for _ in 0..8 {
+        s.handle.notices.stop().await;
+        s = open(s.base, s.store, short.clone(), room_unknown).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    assert_eq!(http.count(), 1);
+    assert_eq!(http.got.lock().unwrap()[0].1.matches("απότομα").count(), 1);
+}
+
+#[tokio::test]
+async fn an_end_that_the_registry_could_not_take_at_once_holds_up_nothing_and_is_written_later() {
+    let http = Http::ok();
+    let s = site().await;
+    s.set(json!({ "webhook": webhook(&http) })).await;
+    let mut other = s.base.pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *other).await.unwrap();
+    let start = Instant::now();
+    s.handle.notices.ends_as_asked().await;
+    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+    sqlx::query("COMMIT").execute(&mut *other).await.unwrap();
+    drop(other);
+    s.handle.notices.stop().await;
+    let _s = open(s.base, s.store, times(), room_unknown).await;
+    a_while().await;
+    assert_eq!(http.count(), 0);
 }
 
 // ---------------------------------------------------------------------------

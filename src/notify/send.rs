@@ -59,11 +59,13 @@ pub fn email(to: &Email, login: Option<&Login>, m: &Message, limit: Duration, go
 
     let failed = |step: &str, code: &'static str, e: lettre::transport::smtp::Error| {
         let code = if timed_out(&e) { "timeout" } else { code };
-        let status = e.status().map(u16::from);
+        let status: Option<u16> = e.status().map(u16::from);
         // What it says to a login is not quoted at all.
         let said = if step == "login" { String::new() } else { words(&e, &to.host) };
         tracing::info!("Email not sent, {} at {}: {} {}", code, step, status.unwrap_or(0), said);
-        Outcome::Failed { code, status, again: code != "login" }
+        // Busy for now, and nothing against the password.
+        let code = if step == "login" && status.is_some_and(|s| s < 500) { "rejected" } else { code };
+        Outcome::Failed { code, status, again: code != "login" || status.is_none() }
     };
     // Not the name of this computer, which other programs send here.
     let hello = ClientId::Ipv4(std::net::Ipv4Addr::LOCALHOST);
