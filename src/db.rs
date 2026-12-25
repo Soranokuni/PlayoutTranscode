@@ -168,7 +168,7 @@ pub struct AssetResponse {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AssetAnalysis {
     /// Addresses on this API, to be used as they are: the number at the end
-    /// changes with the picture.
+    /// changes with the picture, also when the asset gets another file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,11 +192,15 @@ pub struct AssetAnalysis {
 impl AssetAnalysis {
     fn of(a: &MediaAsset) -> Option<Self> {
         let mut all = Self::default();
-        let url = |what: &str, v: i64| format!("/api/v2/assets/{}/{what}?v={v}", a.uuid);
+        let url = |what: &str, ms: i64| {
+            use sha2::{Digest, Sha256};
+            let of = Sha256::digest(format!("{ms} {}", a.current_path));
+            format!("/api/v2/assets/{}/{what}?v={}", a.uuid, u32::from_be_bytes([of[0], of[1], of[2], of[3]]))
+        };
         all.thumb = crate::previews::valid_thumb(a).map(|ms| url("thumb", ms));
         if let Some(shared) = crate::previews::shared_of(a) {
-            all.filmstrip = shared.filmstrip.then(|| url("filmstrip", 1));
-            all.waveform = shared.waveform.then(|| url("waveform", 1));
+            all.filmstrip = shared.filmstrip.then(|| url("filmstrip", 0));
+            all.waveform = shared.waveform.then(|| url("waveform", 0));
         }
         let found: Option<crate::analysis::Analysis> =
             a.analysis_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
@@ -265,6 +269,107 @@ impl From<MediaAsset> for AssetResponse {
 /// a fixed set) and runs of `?`. Whatever comes from a caller is bound. Keep it
 /// so: a value that is formatted into a statement needs a `bind` instead.
 const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json, thumb_ms, previews_json, ingest_source";
+
+/// Held by whoever changes which file an asset plays, or decides by the file that
+/// it plays: between the look at its length and the write of a trim, another file
+/// could come. One process owns the registry, so a lock in it is enough. Never
+/// held while a file is touched.
+pub async fn file_change() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ONE.lock().await
+}
+
+pub async fn still_plays(pool: &SqlitePool, uuid: &str, path: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_assets WHERE uuid = ?1 AND current_path = ?2)")
+        .bind(uuid)
+        .bind(path)
+        .fetch_one(pool)
+        .await
+}
+
+/// Delete the row of an ingest that failed, unless it got a good file since it
+/// was read (`replace.rs`): then it is somebody's asset.
+async fn drop_debris(pool: &SqlitePool, uuid: &str, path: &str) -> Result<u64, sqlx::Error> {
+    let gone = sqlx::query(
+        "DELETE FROM media_assets WHERE uuid = ?1 AND current_path = ?2 AND status IN ('error', 'processing')",
+    )
+    .bind(uuid)
+    .bind(path)
+    .execute(pool)
+    .await?;
+    Ok(gone.rows_affected())
+}
+
+async fn rows_where(
+    conn: &mut sqlx::SqliteConnection,
+    condition: &'static str,
+    value: &str,
+) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    let sql = format!("SELECT {SELECT_COLS} FROM media_assets WHERE {condition} ORDER BY uuid");
+    sqlx::query_as(AssertSqlSafe(sql)).bind(value).fetch_all(conn).await
+}
+
+/// In the recycle bin or not, as all three.
+pub async fn row_of(conn: &mut sqlx::SqliteConnection, uuid: &str) -> Result<Option<MediaAsset>, sqlx::Error> {
+    Ok(rows_where(conn, "uuid = ?1", uuid).await?.pop())
+}
+
+pub async fn rows_of_parent(conn: &mut sqlx::SqliteConnection, uuid: &str) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    rows_where(conn, "parent_uuid = ?1", uuid).await
+}
+
+pub async fn rows_on_path(conn: &mut sqlx::SqliteConnection, path: &str) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    rows_where(conn, "current_path = ?1", path).await
+}
+
+/// Write a row that got another file: all that [`MediaAsset`] has of it. Its
+/// pictures are of the old one and are made again.
+pub async fn save_with_new_file(conn: &mut sqlx::SqliteConnection, a: &MediaAsset) -> Result<(), sqlx::Error> {
+    let saved = sqlx::query(
+        "UPDATE media_assets SET
+            current_path = ?2, duration_ms = ?3, trim_in_ms = ?4, trim_out_ms = ?5, status = ?6, mezzanine_ok = ?7,
+            fps = ?8, fps_num = ?9, fps_den = ?10, total_frames = ?11, gop_frames = ?12,
+            keyframe_safe_start_ms = ?13, keyframe_offsets_json = ?14, warnings = ?15, qc_verdict_key = ?16,
+            qc_report_json = ?17, loudness_json = ?18, analysis_json = ?19, previews_json = ?20,
+            fingerprint = ?21, source_sha256 = ?22, ingest_source = ?23,
+            rating = ?24, tp = ?25, display_name = ?26, virtual_folder = ?27, original_virtual_folder = ?28,
+            deleted_at = ?29,
+            thumb_ms = NULL, preview_tries = 0, preview_due = 1, bin_released_for = NULL
+         WHERE uuid = ?1",
+    )
+    .bind(&a.uuid)
+    .bind(&a.current_path)
+    .bind(a.duration_ms)
+    .bind(a.trim_in_ms)
+    .bind(a.trim_out_ms)
+    .bind(&a.status)
+    .bind(a.mezzanine_ok)
+    .bind(a.fps)
+    .bind(a.fps_num)
+    .bind(a.fps_den)
+    .bind(a.total_frames)
+    .bind(a.gop_frames)
+    .bind(a.keyframe_safe_start_ms)
+    .bind(&a.keyframe_offsets_json)
+    .bind(&a.warnings)
+    .bind(&a.qc_verdict_key)
+    .bind(&a.qc_report_json)
+    .bind(&a.loudness_json)
+    .bind(&a.analysis_json)
+    .bind(&a.previews_json)
+    .bind(a.fingerprint)
+    .bind(&a.source_sha256)
+    .bind(&a.ingest_source)
+    .bind(&a.rating)
+    .bind(&a.tp)
+    .bind(&a.display_name)
+    .bind(&a.virtual_folder)
+    .bind(&a.original_virtual_folder)
+    .bind(&a.deleted_at)
+    .execute(conn)
+    .await?;
+    if saved.rows_affected() == 1 { Ok(()) } else { Err(sqlx::Error::RowNotFound) }
+}
 
 /// Find all assets with a given status. Used for startup recovery scans.
 pub async fn find_all_with_status(
@@ -376,11 +481,9 @@ pub async fn recover_failed_assets(
                 .unwrap_or(false);
 
             if still_in_watch {
-                purge_row_by_uuid(pool, &a.uuid).await?;
-                out.purged_for_retry += 1;
+                out.purged_for_retry += drop_debris(pool, &a.uuid, &a.current_path).await? as usize;
             } else if !src_path.exists() {
-                purge_row_by_uuid(pool, &a.uuid).await?;
-                out.purged_dead += 1;
+                out.purged_dead += drop_debris(pool, &a.uuid, &a.current_path).await? as usize;
             } else {
                 out.kept_dead += 1;
             }
@@ -945,6 +1048,8 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     )
     .execute(&pool)
     .await?;
+
+    crate::replace::create_table(&pool).await?;
 
     // What came with a file that was sent over the API, for the asset it
     // becomes: the watcher knows it by its path only. Size and date, so that
@@ -1582,7 +1687,7 @@ pub async fn mark_ready_with_qc(
         .await?;
     }
     if let Some(qc) = qc {
-        write_qc_and_loudness(&mut *tx, uuid, qc.report_json, qc.loudness_json).await?;
+        write_qc_and_loudness(&mut *tx, uuid, output_path, qc.report_json, qc.loudness_json).await?;
         // Its own statement: the sidecar backfill writes the other two and
         // knows nothing of this one.
         sqlx::query(
@@ -1609,18 +1714,21 @@ pub async fn mark_ready_with_qc(
 /// Record the QC report and loudness of a published mezzanine on its row and
 /// on its live sub-clips, which play the same file (C-13). Both are written
 /// every time, so a re-encode without a loudness pass clears a stale value.
+/// `path`: the file they are of. The asset may have got another meanwhile.
 pub async fn record_qc_and_loudness(
     pool: &SqlitePool,
     uuid: &str,
+    path: &str,
     qc_report_json: Option<&str>,
     loudness_json: Option<&str>,
 ) -> Result<u64, sqlx::Error> {
-    write_qc_and_loudness(pool, uuid, qc_report_json, loudness_json).await
+    write_qc_and_loudness(pool, uuid, path, qc_report_json, loudness_json).await
 }
 
 async fn write_qc_and_loudness<'e, E>(
     executor: E,
     uuid: &str,
+    path: &str,
     qc_report_json: Option<&str>,
     loudness_json: Option<&str>,
 ) -> Result<u64, sqlx::Error>
@@ -1629,26 +1737,29 @@ where
 {
     let result = sqlx::query(
         "UPDATE media_assets SET qc_report_json = ?1, loudness_json = ?2
-         WHERE uuid = ?3 OR (parent_uuid = ?3 AND deleted_at IS NULL)",
+         WHERE current_path = ?4 AND (uuid = ?3 OR (parent_uuid = ?3 AND deleted_at IS NULL))",
     )
     .bind(qc_report_json)
     .bind(loudness_json)
     .bind(uuid)
+    .bind(path)
     .execute(executor)
     .await?;
     Ok(result.rows_affected())
 }
 
 /// Give a row that has no analysis the one of its sidecar, and its live
-/// sub-clips too. What the registry already knows stays.
-pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, json: &str) -> Result<u64, sqlx::Error> {
+/// sub-clips too. What the registry already knows stays. `path`: the file it is
+/// of. The asset may have got another meanwhile.
+pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, path: &str, json: &str) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE media_assets SET analysis_json = ?1
-         WHERE analysis_json IS NULL
+         WHERE analysis_json IS NULL AND current_path = ?3
            AND (uuid = ?2 OR (parent_uuid = ?2 AND deleted_at IS NULL))",
     )
     .bind(json)
     .bind(uuid)
+    .bind(path)
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
@@ -1713,9 +1824,10 @@ pub async fn preview_owners(pool: &SqlitePool) -> Result<Vec<PreviewOwner>, sqlx
         .await
 }
 
-pub async fn save_thumb(pool: &SqlitePool, uuid: &str, ms: i64) -> Result<u64, sqlx::Error> {
-    let sql = "UPDATE media_assets SET thumb_ms = ?1, preview_tries = 0 WHERE uuid = ?2";
-    let done = sqlx::query(sql).bind(ms).bind(uuid).execute(pool).await?;
+/// `path`: the file it is of. The asset may have got another meanwhile.
+pub async fn save_thumb(pool: &SqlitePool, uuid: &str, path: &str, ms: i64) -> Result<u64, sqlx::Error> {
+    let sql = "UPDATE media_assets SET thumb_ms = ?1, preview_tries = 0 WHERE uuid = ?2 AND current_path = ?3";
+    let done = sqlx::query(sql).bind(ms).bind(uuid).bind(path).execute(pool).await?;
     Ok(done.rows_affected())
 }
 
@@ -2048,11 +2160,13 @@ pub async fn clear_qc_verdict(pool: &SqlitePool, uuid: &str) -> Result<bool, sql
 pub async fn adopt_qc_verdict_key(
     pool: &SqlitePool,
     uuid: &str,
+    source_sha256: &str,
     verdict_key: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE media_assets SET qc_verdict_key = ?1 WHERE uuid = ?2 AND qc_verdict_key IS NULL")
+    sqlx::query("UPDATE media_assets SET qc_verdict_key = ?1 WHERE uuid = ?2 AND source_sha256 = ?3 AND qc_verdict_key IS NULL")
         .bind(verdict_key)
         .bind(uuid)
+        .bind(source_sha256)
         .execute(pool)
         .await?;
     Ok(())
@@ -2277,19 +2391,45 @@ pub async fn count_rows_by_path(pool: &SqlitePool, current_path: &str) -> Result
     Ok(count)
 }
 
+/// The caller holds [`file_change`] since it looked at the length of the file.
 pub async fn set_trim(
     pool: &SqlitePool,
     uuid: &str,
     trim_in_ms: i64,
     trim_out_ms: i64,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result =
         sqlx::query("UPDATE media_assets SET trim_in_ms = ?1, trim_out_ms = ?2, preview_tries = 0, preview_due = 1 WHERE uuid = ?3 AND deleted_at IS NULL")
             .bind(trim_in_ms)
             .bind(trim_out_ms)
             .bind(uuid)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+    // A sub-clip that did not fit the new file of its parent, and now does. This
+    // was its only fault: it is as good as its parent.
+    if let Some(sub) = row_of(&mut tx, uuid).await? {
+        let parent = match sub.parent_uuid.as_deref() {
+            Some(p) if sub.warnings.contains(SUBCLIP_OUTSIDE_PARENT) => {
+                // Without the row of its parent it knows its file itself.
+                Some(row_of(&mut tx, p).await?.unwrap_or_else(|| MediaAsset {
+                    status: if sub.mezzanine_ok { "ready" } else { "error" }.into(),
+                    ..sub.clone()
+                }))
+            }
+            _ => None,
+        };
+        if let Some(parent) = parent.filter(|p| p.current_path == sub.current_path) {
+            let after = crate::replace::judged_again(&sub, &parent);
+            sqlx::query("UPDATE media_assets SET status = ?2, warnings = ?3 WHERE uuid = ?1")
+                .bind(uuid)
+                .bind(after.status)
+                .bind(after.warnings)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -2468,9 +2608,11 @@ async fn apply_presence(
         match (status.as_str(), present) {
             ("ready", false) => {
                 let r = sqlx::query(
-                    "UPDATE media_assets SET status = 'missing' WHERE uuid = ?1 AND status = 'ready'",
+                    "UPDATE media_assets SET status = 'missing'
+                     WHERE uuid = ?1 AND status = 'ready' AND current_path = ?2",
                 )
                 .bind(&uuid)
+                .bind(&path)
                 .execute(&mut *tx)
                 .await?;
                 if r.rows_affected() > 0 {
@@ -2488,9 +2630,10 @@ async fn apply_presence(
                 // it is the right refusal: a QC-failed row belongs at `error`.
                 let restored = sqlx::query(
                     "UPDATE media_assets SET status = 'ready'
-                     WHERE uuid = ?1 AND status = 'missing' AND mezzanine_ok = 1",
+                     WHERE uuid = ?1 AND status = 'missing' AND mezzanine_ok = 1 AND current_path = ?2",
                 )
                 .bind(&uuid)
+                .bind(&path)
                 .execute(&mut *tx)
                 .await?;
                 if restored.rows_affected() > 0 {
@@ -2498,9 +2641,11 @@ async fn apply_presence(
                     tracing::info!("Asset {} is back on disk at {}; restored to 'ready'", uuid, path);
                 } else {
                     let r = sqlx::query(
-                        "UPDATE media_assets SET status = 'error' WHERE uuid = ?1 AND status = 'missing'",
+                        "UPDATE media_assets SET status = 'error'
+                         WHERE uuid = ?1 AND status = 'missing' AND current_path = ?2",
                     )
                     .bind(&uuid)
+                    .bind(&path)
                     .execute(&mut *tx)
                     .await?;
                     if r.rows_affected() > 0 {
@@ -2608,8 +2753,9 @@ pub async fn purge_unusable_rows_by_fingerprint(
                 if !path.is_empty() && file_exists(&path) {
                     out.protected += 1;
                 } else {
-                    sqlx::query("UPDATE media_assets SET status = 'error' WHERE uuid = ?1")
+                    sqlx::query("UPDATE media_assets SET status = 'error' WHERE uuid = ?1 AND current_path = ?2")
                         .bind(&uuid)
+                        .bind(&path)
                         .execute(pool)
                         .await?;
                     out.demoted += 1;
@@ -2621,11 +2767,7 @@ pub async fn purge_unusable_rows_by_fingerprint(
                 }
             }
             "error" | "processing" => {
-                sqlx::query("DELETE FROM media_assets WHERE uuid = ?1")
-                    .bind(&uuid)
-                    .execute(pool)
-                    .await?;
-                out.deleted += 1;
+                out.deleted += drop_debris(pool, &uuid, &path).await?;
             }
             // Anything else (a status a later version introduces) is left
             // alone. Failing safe here costs a duplicate row; failing open
@@ -2671,6 +2813,9 @@ pub enum PurgeMode {
     /// count's job and it is not negotiable by the caller.
     #[default]
     DeleteMediaIfUnreferenced,
+    /// The same for a file that an asset played until a short time ago, which
+    /// the default leaves alone: it can still be on air, and undo needs it.
+    DeleteMediaAlsoIfReplaced,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -2919,6 +3064,9 @@ pub async fn purge_binned_asset_with_context(
     purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, Some(ANY_TIME)).await
 }
 
+/// Warning of a purge that kept a file: `recently_replaced:<uuid>`.
+pub const RECENTLY_REPLACED: &str = "recently_replaced";
+
 /// After every `deleted_at`, which are compared as text.
 const ANY_TIME: &str = "9999";
 
@@ -2940,11 +3088,16 @@ async fn purge_asset(
         cleanup_failures: Vec::new(),
         warnings: vec![why.to_string()],
     };
+    // From here to the DELETE it cannot get another file.
+    let one = file_change().await;
     let Some(a) = find_by_uuid_raw(pool, uuid).await? else {
         return Ok(nothing("asset_not_found"));
     };
 
     let path = a.current_path.clone();
+    if mode == PurgeMode::DeleteMediaIfUnreferenced && crate::replace::recently_replaced(pool, &path).await? {
+        return Ok(nothing(&format!("{RECENTLY_REPLACED}:{uuid}")));
+    }
     if let Some(by) = binned_by {
         // In the DELETE itself: a restore may come at any moment before it.
         let gone = sqlx::query("DELETE FROM media_assets WHERE uuid = ?1 AND deleted_at <= ?2")
@@ -2959,6 +3112,8 @@ async fn purge_asset(
         purge_row_by_uuid(pool, uuid).await?;
     }
 
+    drop(one);
+
     let remaining_refs = count_rows_by_path(pool, &path).await?;
     crate::previews::forget(pool, uuid, &path, remaining_refs == 0).await;
     let mut media_removed = false;
@@ -2969,7 +3124,9 @@ async fn purge_asset(
 
     let should_remove_file = match mode {
         PurgeMode::KeepMedia => false,
-        PurgeMode::DeleteMediaIfUnreferenced => remaining_refs == 0 && !path.is_empty(),
+        PurgeMode::DeleteMediaIfUnreferenced | PurgeMode::DeleteMediaAlsoIfReplaced => {
+            remaining_refs == 0 && !path.is_empty()
+        }
     };
     // W-2. Whether the file is ours to delete is a question about where it is,
     // not about the row's status. This used to skip every non-`ready` row on
@@ -3969,6 +4126,8 @@ pub async fn store_source_sha256(
 pub struct BinHold {
     pub uuid: String,
     pub binned_at: String,
+    /// Not in the bin any more, but this asset got another file instead.
+    pub replaced: bool,
 }
 
 /// Is the clip of exactly these bytes in the recycle bin, and is it to stay
@@ -3999,8 +4158,12 @@ pub async fn check_bin_hold(
     .bind(source_sha256)
     .fetch_optional(pool)
     .await?;
-    let Some((uuid, deleted_at, released_for)) = row else {
-        return Ok(None);
+    let (uuid, deleted_at, released_for, replaced) = match row {
+        Some((uuid, at, released)) => (uuid, at, released, false),
+        None => match crate::replace::replaced_source(pool, fingerprint, source_sha256).await? {
+            Some((uuid, at, released)) => (uuid, at.clone(), released.then_some(at), true),
+            None => return Ok(None),
+        },
     };
     if released_for.as_ref() == Some(&deleted_at) {
         return Ok(None);
@@ -4009,10 +4172,15 @@ pub async fn check_bin_hold(
         .zip(chrono::DateTime::parse_from_rfc3339(&deleted_at).ok())
         .is_some_and(|(there, binned)| there > binned);
     if asked || put_there_since {
-        release_binned_source(pool, &uuid).await?;
+        // Also for when the clip is gone from the bin, and only its place in
+        // `asset_replacements` is left.
+        crate::replace::release_source(pool, fingerprint, source_sha256).await?;
+        if !replaced {
+            release_binned_source(pool, &uuid).await?;
+        }
         return Ok(None);
     }
-    Ok(Some(BinHold { uuid, binned_at: deleted_at }))
+    Ok(Some(BinHold { uuid, binned_at: deleted_at, replaced }))
 }
 
 /// A person wants the source of this clip ingested, though it is in the bin.
@@ -4022,6 +4190,19 @@ pub async fn release_binned_source(pool: &SqlitePool, uuid: &str) -> Result<(), 
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// The same for the file at `path`, as it was when it was held back.
+pub async fn release_replaced_source_at(pool: &SqlitePool, path: &str) -> Result<(), sqlx::Error> {
+    let source: Option<(i64, String)> =
+        sqlx::query_as("SELECT fingerprint, sha256 FROM source_hash_cache WHERE path = ?1")
+            .bind(path)
+            .fetch_optional(pool)
+            .await?;
+    match source {
+        Some((fingerprint, sha256)) => crate::replace::release_source(pool, fingerprint, &sha256).await,
+        None => Ok(()),
+    }
 }
 
 /// What a watch-folder offer of a cancelled source should do.
@@ -6433,7 +6614,7 @@ mod tests {
         };
         let qc_json = serde_json::to_string(&qc).unwrap();
         let loudness_json = serde_json::to_string(&loudness).unwrap();
-        let rows = record_qc_and_loudness(&pool, "parent", Some(&qc_json), Some(&loudness_json))
+        let rows = record_qc_and_loudness(&pool, "parent", "D:/target/p.mp4", Some(&qc_json), Some(&loudness_json))
             .await
             .unwrap();
         assert_eq!(rows, 2, "the parent and its sub-clip");
@@ -7367,7 +7548,7 @@ mod tests {
 
         // Stamping the key converges the legacy row onto the precise test, so a
         // later settings change releases it too.
-        adopt_qc_verdict_key(&pool, "legacy", "key-now").await.unwrap();
+        adopt_qc_verdict_key(&pool, "legacy", "cccc", "key-now").await.unwrap();
         assert!(find_reproducible_qc_failure(&pool, "key-now", "cccc")
             .await
             .unwrap()

@@ -174,6 +174,9 @@ async fn used(
     let known: HashMap<&str, (&str, &str)> =
         rows.iter().map(|(uuid, path, name)| (uuid.as_str(), (path.as_str(), name.as_str()))).collect();
 
+    // An asset that got another file may still play the one before it.
+    let before = crate::replace::was_file_of(pool, &serde_json::to_string(&wanted).unwrap_or_default()).await?;
+
     // Of each list, which of its assets stands for a file: the first one.
     let files: Vec<HashMap<&str, &str>> = lists
         .iter()
@@ -182,6 +185,11 @@ async fn used(
             for uuid in &l.uuids {
                 if let Some((path, _)) = known.get(uuid.as_str()).filter(|(path, _)| !path.is_empty()) {
                     first.entry(*path).or_insert(uuid.as_str());
+                }
+            }
+            for uuid in &l.uuids {
+                for (path, _) in before.iter().filter(|(_, by)| by == uuid) {
+                    first.entry(path.as_str()).or_insert(uuid.as_str());
                 }
             }
             first

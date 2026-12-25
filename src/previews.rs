@@ -586,14 +586,14 @@ impl Worker {
         };
         let json = serde_json::to_string(&found).unwrap_or_default();
         // The sidecar first: once the registry has it, nobody comes back here.
-        let id = uuid.to_string();
+        let (id, path) = (uuid.to_string(), asset.current_path.clone());
         let patched = tokio::task::spawn_blocking(move || {
             crate::identity::patch_sidecar_analysis(Path::new(&asset.current_path), &id, &found)
         });
         if let Ok(Err(e)) = patched.await {
             return Err(Failure::Bad(format!("the sidecar does not take the analysis: {e}")));
         }
-        db::fill_analysis(&self.pool, uuid, &json).await.map_err(no_answer)?;
+        db::fill_analysis(&self.pool, uuid, &path, &json).await.map_err(no_answer)?;
         drop(reading);
         Ok(())
     }
@@ -606,7 +606,8 @@ impl Worker {
         if valid_thumb(&asset).is_none() {
             match self.work(dir, next.due, &reading, &asset, |m, a| m.thumb(a)).await {
                 Ok(ms) => {
-                    if db::save_thumb(&self.pool, &next.uuid, ms).await.map_err(no_answer)? == 0 {
+                    // Gone, or with another file: then that one is due.
+                    if db::save_thumb(&self.pool, &next.uuid, &asset.current_path, ms).await.map_err(no_answer)? == 0 {
                         self.gone(dir, &asset, &[Kind::Thumb]).await;
                     }
                 }
@@ -1430,7 +1431,7 @@ mod tests {
         assert_eq!(due, ["b"]);
 
         // Done, and forgotten, but not a wish that came meanwhile.
-        db::save_thumb(&pool, "b", 500).await.unwrap();
+        db::save_thumb(&pool, "b", "D:/t/b.mp4", 500).await.unwrap();
         db::save_shared_previews(&pool, "D:/t/b.mp4", "{}").await.unwrap();
         assert!(todo().await.is_empty() && handle.previews.single.lock().contains_key("b"));
         handle.previews.single.lock().insert("b".into(), false);
@@ -1449,7 +1450,7 @@ mod tests {
         let file = root.join("a.mp4").to_string_lossy().into_owned();
         std::fs::write(&file, b"no media").unwrap();
         published(&pool, "a", &file, 4_000).await;
-        db::save_thumb(&pool, "a", 500).await.unwrap();
+        db::save_thumb(&pool, "a", &file, 500).await.unwrap();
         let me = std::env::current_exe().unwrap();
         let handle = quiet_handle();
         let light = light_worker(&handle, &pool, ToolPaths { ffmpeg: me.clone(), ffprobe: me });
@@ -1550,7 +1551,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for (uuid, path) in [("a", "D:/t/a.mp4"), ("b", "D:/t/b.mp4")] {
             db::insert_processing(&pool, uuid, 1, None, path, uuid).await.unwrap();
-            db::save_thumb(&pool, uuid, 500).await.unwrap();
+            db::save_thumb(&pool, uuid, path, 500).await.unwrap();
             db::save_shared_previews(&pool, path, r#"{"filmstrip":true,"waveform":false}"#).await.unwrap();
         }
         let of_a = [Kind::Thumb, Kind::Filmstrip].map(|k| file_of(&dir, k, "a", "D:/t/a.mp4"));

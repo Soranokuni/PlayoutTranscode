@@ -497,9 +497,30 @@ pub fn patch_sidecar_analysis(
     patch_own_sidecar(media_path, uuid, &[("analysis", json)])
 }
 
-fn patch_own_sidecar(
+/// The media file of this sidecar belongs to `uuid` from now on, with that
+/// trim. What it says about the file itself stays (C-17). `Ok(false)` when there
+/// is no sidecar or it says so already; an error when its folder is away.
+pub fn patch_sidecar_owner(media_path: &Path, uuid: &str, trim_in_ms: i64, trim_out_ms: i64) -> Result<bool, String> {
+    if !media_path.parent().is_some_and(Path::is_dir) {
+        return Err(format!("the folder of '{}' is not there", media_path.display()));
+    }
+    let keys = [
+        ("playoutvue_id", serde_json::json!(uuid)),
+        ("id", serde_json::json!(uuid)),
+        ("trim_in_ms", serde_json::json!(trim_in_ms)),
+        ("trim_out_ms", serde_json::json!(trim_out_ms)),
+    ];
+    patch_sidecar(media_path, None, &keys)
+}
+
+fn patch_own_sidecar(media_path: &Path, uuid: &str, keys: &[(&str, serde_json::Value)]) -> Result<bool, String> {
+    patch_sidecar(media_path, Some(uuid), keys)
+}
+
+/// `owner`: only if it is of this asset.
+fn patch_sidecar(
     media_path: &Path,
-    uuid: &str,
+    owner: Option<&str>,
     keys: &[(&str, serde_json::Value)],
 ) -> Result<bool, String> {
     let _one = SIDECAR_CHANGE.lock();
@@ -516,12 +537,12 @@ fn patch_own_sidecar(
         return Err(format!("sidecar '{}' is not a JSON object", sidecar_path.display()));
     };
 
-    let owner = obj
+    let is_of = obj
         .get("playoutvue_id")
         .or_else(|| obj.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if !owner.eq_ignore_ascii_case(uuid) {
+    if owner.is_some_and(|o| !is_of.eq_ignore_ascii_case(o)) {
         return Ok(false);
     }
     if keys.iter().all(|(k, v)| obj.get(*k) == Some(v)) {

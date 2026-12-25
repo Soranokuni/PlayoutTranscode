@@ -336,6 +336,23 @@ pub fn spawn_target_backfills(
     runtime: &tokio::runtime::Handle,
     target_root: &Path,
 ) {
+    // Sidecars that do not say yet whose file it is: the service ended between a
+    // replacement and them, or the share was away.
+    {
+        let pool = pool.clone();
+        runtime.spawn(async move {
+            let mut said = 0;
+            loop {
+                let open = crate::replace::settle_the_rest(&pool).await;
+                if open != said {
+                    tracing::warn!("{open} replacement(s) wait to be written into their sidecars");
+                    said = open;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            }
+        });
+    }
+
     // One-time move of sidecars written beside their media by earlier versions
     // into the canonical `<target>/sidecars/` directory (T3-5). Idempotent, so
     // it costs one directory listing per start after the first -- but that

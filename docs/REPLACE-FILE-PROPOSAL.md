@@ -1,6 +1,7 @@
 # Proposal: replace the file of an asset (C-17)
 
-Status: **approved 2026-12-24, nothing implemented yet.** Package T6 implements it.
+Status: **the server is implemented** (`src/replace.rs`), as `V2-0-CONTRACT.md` §6l describes it. Where this text
+differs, that one is right. Off (`[ingestion] replace_file`) until PlayOut has its change. The web UI is not built yet.
 
 ## The problem
 

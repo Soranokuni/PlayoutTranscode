@@ -268,7 +268,8 @@ mod playout_contract {
             output_lufs: Some(-22.9),
         })
         .unwrap();
-        db::record_qc_and_loudness(&s.pool, uuid, Some(&qc.to_string()), Some(&loudness))
+        let path = fetch(&s, uuid).await.current_path;
+        db::record_qc_and_loudness(&s.pool, uuid, &path, Some(&qc.to_string()), Some(&loudness))
             .await
             .unwrap();
 
@@ -317,11 +318,12 @@ mod playout_contract {
         let uuid = "b7a7b8c9-d0e1-4345-babc-456789012345";
         publish(&s, uuid, "leader.mp4", 10_000, 25, 1, true).await;
         let json = r#"{"black":[[0,1200],[9000,10000]],"silence":[[0,1500],[8000,10000]],"freeze":[]}"#;
-        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+        let path = fetch(&s, uuid).await.current_path;
+        db::fill_analysis(&s.pool, uuid, &path, json).await.unwrap();
         db::create_subclip(&s.pool, "b8a7b8c9-d0e1-4345-babc-456789012345", uuid, "Sub", 0, 4_000, true, "[]")
             .await
             .unwrap();
-        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+        db::fill_analysis(&s.pool, uuid, &path, json).await.unwrap();
 
         let a = fetch(&s, uuid).await;
         let found = a.analysis.unwrap();
@@ -350,7 +352,7 @@ mod playout_contract {
         std::fs::write(file(Kind::Thumb, parent), b"jpeg").unwrap();
         std::fs::write(file(Kind::Filmstrip, parent), b"film").unwrap();
         std::fs::write(file(Kind::Waveform, parent), b"{}").unwrap();
-        db::save_thumb(&s.pool, parent, 20_000).await.unwrap();
+        db::save_thumb(&s.pool, parent, &path, 20_000).await.unwrap();
         db::save_shared_previews(&s.pool, &path, r#"{"filmstrip":true,"waveform":true}"#).await.unwrap();
         db::create_subclip(&s.pool, sub, parent, "Sub", 30_000, 40_000, true, "[]").await.unwrap();
 
@@ -456,6 +458,46 @@ mod playout_contract {
             serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
         assert_eq!((doc["trim_in_ms"].as_i64(), doc["trim_out_ms"].as_i64()), (Some(4_000), Some(50_000)));
         assert_eq!(doc["fps_num"], 25, "the rest of the sidecar is untouched");
+    }
+
+    /// C-17. After its file was replaced, a row of a rundown finds under the same
+    /// uuid the new path and length, its own trim and marks, and its sub-clips.
+    /// The sidecar beside the new file says the same while the service is down.
+    #[tokio::test]
+    async fn a_replaced_file_is_found_under_the_uuid_of_the_rundown() {
+        let s = common::spawn_test_server_with(common::TestServerOptions {
+            config: Box::new(|c| c.ingestion.replace_file = true),
+            ..Default::default()
+        })
+        .await;
+        let (uuid, new) = ("c9d0e1f2-a3b4-4678-8def-789012345678", "d0e1f2a3-b4c5-4789-9ef0-890123456789");
+        publish(&s, uuid, "videos/old.mp4", 60_000, 25, 1, true).await;
+        let path = publish(&s, new, "videos/new.mp4", 50_000, 30_000, 1001, true).await;
+        let sidecar = playout_transcode::identity::sidecar_path_for(std::path::Path::new(&path));
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, "x").unwrap();
+        let doc = serde_json::json!({ "playoutvue_id": new, "id": new, "duration_ms": 50_000, "trim_in_ms": 0, "trim_out_ms": 50_000 });
+        std::fs::write(&sidecar, doc.to_string()).unwrap();
+        db::set_trim(&s.pool, uuid, 4_000, 40_000).await.unwrap();
+        db::set_rating(&s.pool, uuid, "K12").await.unwrap();
+        let sub = "e1f2a3b4-c5d6-4890-8f01-901234567890";
+        db::create_subclip(&s.pool, sub, uuid, "Part 2", 10_000, 20_000, true, "[]").await.unwrap();
+        let before = fetch(&s, uuid).await;
+
+        let r = s.post_json(&format!("/api/v2/assets/{uuid}/replace"), serde_json::json!({ "with_uuid": new })).await;
+        assert_eq!(r.status(), 200);
+
+        let a = fetch(&s, uuid).await;
+        assert_eq!((a.status.as_str(), &a.current_path, a.duration_ms), ("ready", &path, 50_000));
+        assert_eq!((a.fps_num, a.fps_den), (Some(30_000), Some(1001)));
+        assert_eq!((a.trim_in_ms, a.trim_out_ms), (4_000, 40_000));
+        assert_eq!((&a.rating, &a.tp, &a.display_name), (&before.rating, &before.tp, &before.display_name));
+        let part = fetch(&s, sub).await;
+        assert_eq!((part.status.as_str(), &part.current_path), ("ready", &path));
+        assert_eq!((part.trim_in_ms, part.trim_out_ms, part.duration_ms), (10_000, 20_000, 50_000));
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!((doc["playoutvue_id"].as_str(), doc["trim_in_ms"].as_i64(), doc["trim_out_ms"].as_i64()), (Some(uuid), Some(4_000), Some(40_000)));
     }
 }
 

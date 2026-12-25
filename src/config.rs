@@ -681,6 +681,10 @@ pub struct IngestionConfig {
     /// Largest file `POST /api/v2/ingest` takes, in GB.
     #[serde(default = "default_upload_max_gb")]
     pub upload_max_gb: u64,
+    /// Lets an asset get the file of another one. Off until every Aether takes
+    /// the uuid of a sidecar that changed.
+    #[serde(default)]
+    pub replace_file: bool,
 }
 
 fn default_upload_max_gb() -> u64 {
@@ -727,6 +731,7 @@ impl Default for IngestionConfig {
             include_extensions: Vec::new(),
             exclude_extensions: Vec::new(),
             upload_max_gb: default_upload_max_gb(),
+            replace_file: false,
         }
     }
 }
@@ -1328,6 +1333,7 @@ impl AppConfig {
                     "include_extensions",
                     "exclude_extensions",
                     "upload_max_gb",
+                    "replace_file",
                 ],
             ),
             ("logging", &["level", "log_file", "retain_days"]),

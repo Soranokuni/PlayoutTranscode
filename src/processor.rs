@@ -985,6 +985,9 @@ pub const HELD_AFTER_CANCEL: &str = "held_after_cancel";
 /// `error_category` of a `Skipped` job whose clip is in the recycle bin.
 pub const IN_RECYCLE_BIN: &str = "in_recycle_bin";
 
+/// The same for a source whose clip got another file, and is in the bin no more.
+pub const SOURCE_REPLACED: &str = "source_replaced";
+
 /// How long a running encode may go without its media time advancing (PL-03).
 const ENCODE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// The same, before the first progress report: ffmpeg is still probing an
@@ -1472,6 +1475,7 @@ fn process_file_inner(
                         if let Err(e) = handle.block_on(db::adopt_qc_verdict_key(
                             pool,
                             &failed.uuid,
+                            &our_hash,
                             &verdict_key,
                         )) {
                             tracing::warn!("Could not stamp the QC verdict key: {}", e);
@@ -1548,12 +1552,20 @@ fn process_file_inner(
         match handle.block_on(db::check_bin_hold(pool, fingerprint, &hash, put_there, asked)) {
             Ok(None) => {}
             Ok(Some(hold)) => {
-                tracing::info!("{} is not ingested: its clip {} is in the recycle bin", input_path.display(), hold.uuid);
+                let (category, message) = if hold.replaced {
+                    (SOURCE_REPLACED, "Skipped: another file has taken the place of this one. Retry to ingest it again.")
+                } else {
+                    (
+                        IN_RECYCLE_BIN,
+                        "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
+                    )
+                };
+                tracing::info!("{} is not ingested ({}): {}", input_path.display(), category, hold.uuid);
                 skip_or_ignore(
                     queue.knows_binned_source(&input_path.to_string_lossy(), &hold),
-                    Some(IN_RECYCLE_BIN),
+                    Some(category),
                     &hold.uuid,
-                    "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
+                    message,
                 );
                 return Processed::Done;
             }
@@ -3688,7 +3700,7 @@ pub fn backfill_qc_from_sidecars(pool: &SqlitePool, handle: &tokio::runtime::Han
             .as_ref()
             .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
         if let Some(json) = payload.analysis.as_ref().and_then(|a| serde_json::to_string(a).ok()) {
-            if let Err(e) = handle.block_on(db::fill_analysis(pool, &uuid, &json)) {
+            if let Err(e) = handle.block_on(db::fill_analysis(pool, &uuid, &current_path, &json)) {
                 // Without its QC report the row is looked at again next start.
                 tracing::warn!(uuid = %uuid, "QC backfill could not write the analysis: {}", e);
                 continue;
@@ -3697,10 +3709,12 @@ pub fn backfill_qc_from_sidecars(pool: &SqlitePool, handle: &tokio::runtime::Han
         match handle.block_on(db::record_qc_and_loudness(
             pool,
             &uuid,
+            &current_path,
             qc_json.as_deref(),
             loudness_json.as_deref(),
         )) {
-            Ok(_) => filled += 1,
+            // None: another file came meanwhile, and this is not about it.
+            Ok(rows) => filled += u64::from(rows > 0),
             Err(e) => tracing::warn!(uuid = %uuid, "QC backfill could not write the row: {}", e),
         }
     }
@@ -5088,7 +5102,7 @@ mod tests {
         assert!(edited.analysis.is_none() && edited.qc_report.is_some());
 
         // What the registry knows wins, and a sidecar made again from it has it.
-        crate::db::fill_analysis(&pool, "old", r#"{"black":[],"silence":[],"freeze":[]}"#).await.unwrap();
+        crate::db::fill_analysis(&pool, "old", &path, r#"{"black":[],"silence":[],"freeze":[]}"#).await.unwrap();
         let asset = crate::db::find_by_uuid(&pool, "old").await.unwrap().unwrap();
         let sidecar = identity::build_sidecar_from_db_asset_with_probe(&asset, None).unwrap();
         let again: identity::SidecarPayload =
@@ -5365,6 +5379,20 @@ mod tests {
         offer(&src, None);
         assert_eq!(rows().await, 1);
         assert_eq!(db::check_bin_hold(&pool, 1, "another file", None, false).await.unwrap(), None);
+
+        // The clip got another file, and the old one is gone for good.
+        sqlx::query(
+            "INSERT INTO asset_replacements (asset_uuid, old_uuid, old_path, new_path, old_fingerprint, old_source_sha256, replaced_at, old_file_present, before_json, left_json)
+             SELECT 'kept', uuid, 'D:/t/spot.mp4', 'D:/t/new.mp4', fingerprint, source_sha256, ?1, 1, '[]', '{}' FROM media_assets",
+        ).bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM media_assets").execute(&pool).await.unwrap();
+        offer(&src, None);
+        assert_eq!(rows().await, 0);
+        let told = queue.all().into_iter().find(|j| j.error_category.as_deref() == Some(SOURCE_REPLACED)).unwrap();
+        assert_eq!((told.phase, told.uuid.as_deref()), (jobs::JobPhase::Skipped, Some("kept")));
+        let again = queue.requeue_for_retry(&told.id, "retry").unwrap();
+        offer(&src, Some(again));
+        assert_eq!(rows().await, 1, "a person asked for it");
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);

@@ -411,7 +411,7 @@ async fn the_previews_of_one_asset_can_be_asked_for() {
     let unpublished = id();
     insert_ready_asset(&s.pool, &unpublished, 1, &file, "B").await;
     assert_eq!(ask(&unpublished).await, (409, json!("not_ready")));
-    db::save_thumb(&s.pool, &uuid, 500).await.unwrap();
+    db::save_thumb(&s.pool, &uuid, &file.to_string_lossy(), 500).await.unwrap();
     let path = file.to_string_lossy();
     for all in [r#"{"filmstrip":true,"waveform":true}"#, r#"{"filmstrip":true,"waveform":false,"silent":true}"#] {
         db::save_shared_previews(&s.pool, &path, all).await.unwrap();
