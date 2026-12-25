@@ -986,6 +986,8 @@ export const en: Record<keyof typeof el, string> = {
   'qc.captions_broken.hint': 'It plays as usual. If they are needed, export it with the subtitles in the picture.',
   'qc.captions_kept': 'The captions inside the signal are still in the file.',
   'qc.captions_kept.hint': 'Only a test at the output tells whether they go on air too.',
+  'qc.captions_unchecked': 'Nobody knows whether subtitles were lost.',
+  'qc.captions_unchecked.hint': 'It plays as usual. The caption data could not be read. If the programme has subtitles, look at the file before it airs.',
   'qc.ancillary_dropped': 'The ancillary data of the source did not come along.',
   'qc.ancillary_dropped.hint': 'No subtitles were found where it was looked at: the start and the middle.',
   'qc.video_copied': 'The picture stayed as it was.',
