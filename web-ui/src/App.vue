@@ -1,5 +1,5 @@
 <template>
-  <TopBar :page="page" :pages="pages" @go="go($event as PageId)" @status="go('settings', 'service')" />
+  <TopBar :page="page" :pages="pages" :can-upload="gate === 'open'" @go="go($event as PageId)" @status="go('settings', 'service')" @upload="upload" />
   <NoticeBars v-if="!authRequired" />
   <main ref="main" tabindex="-1" :class="{ padded: page !== 'settings' || gate !== 'open' }">
     <TokenGate v-if="gate === 'token'" />
@@ -40,6 +40,7 @@ import { go, page, PAGES, section, type PageId } from './lib/route'
 import { actionsKey, createActions } from './composables/useActions'
 import { configFormKey, createConfigForm } from './composables/useConfigForm'
 import { streamKey, useEventStream } from './composables/useEventStream'
+import { uploading, uploadsOpen } from './composables/useUploads'
 
 const stream = useEventStream()
 const actions = createActions(stream)
@@ -51,6 +52,11 @@ const { authRequired, config } = stream
 
 const pages = computed(() => PAGES.map((id) => ({ id, label: t(`nav.${id}`) })))
 watchEffect(() => (document.title = t('app.title')))
+
+function upload() {
+  uploadsOpen.value = true
+  if (page.value !== 'library') go('library')
+}
 
 const loaded = ref(false)
 const firstRun = ref(false)
@@ -99,7 +105,7 @@ async function answer() {
 }
 
 function onLeave(e: BeforeUnloadEvent) {
-  if (settings.dirty.value) e.preventDefault()
+  if (settings.dirty.value || uploading.value) e.preventDefault()
 }
 onMounted(() => {
   void load()

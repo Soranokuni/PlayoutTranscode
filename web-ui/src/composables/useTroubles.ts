@@ -74,7 +74,7 @@ export function useTroubles() {
       case 'quality':
         return to(code === 'profile_disabled' ? 'fix.profile' : 'fix.loudness', () => go('settings', 'quality'))
       case 'space':
-        return to('fix.space', () => go('settings', 'database'))
+        return to('fix.space', () => go('library', 'bin'))
       case 'tools':
         return to('fix.tools', () => go('settings', 'service'))
     }

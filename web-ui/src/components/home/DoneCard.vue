@@ -3,7 +3,7 @@
     <h2>{{ t('home.done') }}</h2>
     <p v-if="!done.length" class="muted small">{{ t('home.noDone') }}</p>
     <div v-else class="clips">
-      <button v-for="a in done" :key="a.uuid" type="button" :title="a.display_name" @click="go('library')">
+      <button v-for="a in done" :key="a.uuid" type="button" :title="a.display_name" @click="go('library', `all/${a.uuid}`)">
         <MediaImage :path="a.analysis?.thumb" />
         <b class="cut">{{ a.display_name || a.uuid.slice(0, 8) }}</b>
         <span class="muted num">{{ clock(a.duration_ms) }}</span>

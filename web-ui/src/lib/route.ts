@@ -22,8 +22,16 @@ export const section = computed<SettingsSection>(
 
 /** What follows the page in the address, such as what the library shows. */
 export const part = computed(() => parts.value[1] ?? '')
+/** The one thing that is open there, such as a clip. */
+export const item = computed(() => parts.value[2] ?? '')
 
 export function go(to: PageId, part?: string) {
   location.hash = part ? `/${to}/${part}` : `/${to}`
+  read()
+}
+
+/** The same page with something else open: not a step to go back to. */
+export function show(part: string, item = '') {
+  history.replaceState(history.state, '', `#/${page.value}/${part}${item ? `/${item}` : ''}`)
   read()
 }

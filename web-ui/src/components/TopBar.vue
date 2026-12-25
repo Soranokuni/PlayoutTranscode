@@ -30,6 +30,9 @@
     >
       <AppIcon :name="paused ? 'play' : 'pause'" :size="14" />{{ t(paused ? 'service.resume' : 'service.pause') }}
     </button>
+    <button v-if="canUpload" class="btn btn--primary btn--sm" type="button" @click="$emit('upload')">
+      <AppIcon name="plus" :size="14" />{{ t('upload.button') }}
+    </button>
     <SegControl
       :model-value="lang"
       :label="t('look.lang')"
@@ -47,8 +50,8 @@ import { lang, setLang, t } from '../i18n'
 import { useActions } from '../composables/useActions'
 import { useStream } from '../composables/useEventStream'
 
-const props = defineProps<{ page: string; pages: { id: string; label: string }[] }>()
-const emit = defineEmits<{ go: [id: string]; status: [] }>()
+const props = defineProps<{ page: string; pages: { id: string; label: string }[]; canUpload: boolean }>()
+const emit = defineEmits<{ go: [id: string]; status: []; upload: [] }>()
 
 const { linkState, serviceStatus, serviceRunning, authRequired } = useStream()
 const { paused, queueBusy, pauseQueue } = useActions()

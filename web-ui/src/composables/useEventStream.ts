@@ -89,7 +89,25 @@ export interface AssetRecord {
    */
   retry_suppressed?: boolean
   qc_report?: { passed: boolean; findings?: Finding[] }
-  analysis?: { thumb?: string; filmstrip?: string; waveform?: string; black?: Span[]; silence?: Span[]; freeze?: Span[] }
+  loudness?: { integrated_lufs?: number | null; true_peak_dbtp?: number | null; lra_lu?: number | null; mode?: string }
+  analysis?: {
+    thumb?: string
+    filmstrip?: string
+    waveform?: string
+    black?: Span[]
+    silence?: Span[]
+    freeze?: Span[]
+    suggested_in_ms?: number
+    suggested_out_ms?: number
+  }
+  fps_num?: number
+  fps_den?: number
+  /** The full-length clip a sub-clip was cut from. */
+  parent_uuid?: string
+  ingest_source?: string
+  /** Only in the recycle bin. */
+  deleted_at?: string
+  original_virtual_folder?: string
 }
 
 export interface HealthPayload {
@@ -228,8 +246,22 @@ export interface ConfigPayload {
     max_attempts: number
     retry_delay_ms: number
     clean_source_after_success: boolean
+    include_extensions?: string[]
+    exclude_extensions?: string[]
+    upload_max_gb?: number
   }
-  logging: { level: string }
+  logging: { level: string; retain_days?: number }
+  server?: {
+    web_port: number
+    bind_address: string
+    allowed_origins?: string[]
+    allowed_hosts?: string[]
+    /** The key itself is never told. */
+    api_token_set?: boolean
+    /** Saved, but this run of the service still has the old ones. */
+    restart_needed?: boolean
+    running?: { web_port: number; bind_address: string }
+  }
   performance?: {
     profile: 'light' | 'normal' | 'full'
     /** Black, silence and freeze; `auto` is as the profile has it. */
@@ -1055,6 +1087,7 @@ export function useEventStream() {
     }
   }
 
+  let asleep = false
   function connectSSE() {
     if (isAuthRequired()) return
     if (sseConnection) sseConnection.close()
@@ -1089,8 +1122,9 @@ export function useEventStream() {
     sseConnection.addEventListener('air_guard', () => {
       void fetchServiceStatus()
     })
-    // Somebody paused or resumed the queue.
+    // Somebody paused or resumed the queue, or moved a job in it.
     sseConnection.addEventListener('queue', () => {
+      queueChanges.value++
       void fetchServiceStatus()
     })
     // Another tab (or this one) dismissed job records.
@@ -1187,7 +1221,6 @@ export function useEventStream() {
   /** A glance at another window must not cost a new connection and the library. */
   const SLEEP_AFTER_MS = 10_000
   let sleepTimer = 0
-  let asleep = false
 
   /** A page nobody sees does nothing: the stream alone brings four updates a
    *  second for every running file. */
@@ -1202,10 +1235,11 @@ export function useEventStream() {
       }, SLEEP_AFTER_MS)
     } else if (!isAuthRequired()) {
       // `connected` fetches everything again after the stream was closed.
-      if (asleep) connectSSE()
+      const slept = asleep
+      asleep = false
+      if (slept) connectSSE()
       else void fetchLive()
       if (logPollingEnabled) void fetchLogs()
-      asleep = false
     }
     schedulePolling()
   }
@@ -1238,6 +1272,8 @@ export function useEventStream() {
     return r
   }
 
+  /** Counts what the order may have changed by, without a job having changed. */
+  const queueChanges = ref(0)
   /** The waiting jobs as they will start. */
   async function fetchQueueOrder(): Promise<string[] | null> {
     return (await apiGet<{ order: string[] }>('/queue'))?.order ?? null
@@ -1359,6 +1395,7 @@ export function useEventStream() {
     setCatchUp,
     setQueuePaused,
     fetchQueueOrder,
+    queueChanges,
     setJobPriority,
     waitForStopped,
     downloadFFmpeg,

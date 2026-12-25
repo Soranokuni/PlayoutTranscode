@@ -1,5 +1,7 @@
+import { nextTick } from 'vue'
 import { expect, it, vi } from 'vitest'
 import { asset, button, calls, config, FakeEvents, job, mountApp, net, open, routes, settle, status } from './helpers'
+import { setView } from '../src/lib/view'
 import { setLang } from '../src/i18n'
 import { setApiToken } from '../src/api/auth'
 
@@ -49,6 +51,7 @@ it('deletes the clip that was asked about, though the list changed in between', 
     'GET /api/assets/uuid-1': () => ({ status: 404 }),
     'GET /api/assets/uuid-3': asset(3),
   })
+  setView('list')
   await open('/library')
   const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 1'))!
   button('Διαγραφή…', row).click()
@@ -240,6 +243,7 @@ it('keeps the focus in the list when a row goes away', async () => {
   await settle()
   expect(document.activeElement).toBe(button('Βγάλε το «3.mov» από την ουρά'))
 
+  setView('list')
   await open('/library')
   const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 2'))!
   const bin = button('Στον κάδο', row)
@@ -291,4 +295,62 @@ it('restarts only after the old run has stopped', async () => {
   button('Επανεκκίνηση', document.querySelector('.dialog')!).click()
   await vi.waitFor(() => expect(order).toEqual(['stop', 'start while stopped']), 3000)
   await vi.waitFor(() => expect(document.querySelector('.dialog')).toBeNull())
+})
+
+const three = () => [1, 2, 3].map((n) => job(n, 'Pending', { created_at: `2026-01-01T00:00:0${n}Z` }))
+const placed = () => [...document.querySelectorAll<HTMLElement>('[data-place]')].map((r) => r.dataset.place)
+const key = async (el: Element, name: string) => {
+  el.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
+  await nextTick()
+}
+
+it('moves a waiting job with the keys, one request after the other', async () => {
+  let order = ['job-1', 'job-2', 'job-3']
+  await mountApp({
+    'GET /api/jobs': three(),
+    'GET /api/queue': () => ({ body: { order } }),
+    'PUT /api/v2/jobs/job-3/place': (init: RequestInit) => {
+      const { before } = JSON.parse(String(init.body))
+      order = order.filter((x) => x !== 'job-3')
+      order.splice(order.indexOf(before), 0, 'job-3')
+      return { body: { success: true, order } }
+    },
+  })
+  await open('/queue')
+  await vi.waitFor(() => expect(placed()).toEqual(['job-1', 'job-2', 'job-3']))
+  const handle = () => button('Άλλαξε σειρά στο «3.mov»')
+  handle().focus()
+  await key(handle(), 'ArrowUp')
+  // Seen at once, and the focus goes along.
+  expect(placed()).toEqual(['job-1', 'job-3', 'job-2'])
+  expect(document.activeElement).toBe(handle())
+  await key(handle(), 'ArrowUp')
+  await key(handle(), 'ArrowUp')
+  await settle()
+  expect(placed()).toEqual(['job-3', 'job-1', 'job-2'])
+  expect(calls.filter((c) => c.path.endsWith('/place')).map((c) => JSON.parse(c.body))).toEqual([{ before: 'job-2' }, { before: 'job-1' }])
+  expect(document.querySelector('.queue [role=status]')?.textContent).toContain('θέση 1 από 3')
+})
+
+it('goes back to the order of the service when a move is refused', async () => {
+  await mountApp({
+    'GET /api/jobs': three(),
+    // The page still shows what it had: job-1 has just started.
+    'GET /api/queue': { order: ['job-2', 'job-3'] },
+    'PUT /api/v2/jobs/job-3/place': () => ({ status: 409, body: { error: 'not_waiting', order: ['job-2', 'job-3'] } }),
+  })
+  await open('/queue')
+  await vi.waitFor(() => expect(placed()).toEqual(['job-2', 'job-3', 'job-1']))
+  button('Βάλε πρώτο στη σειρά το «3.mov»').click()
+  await settle()
+  expect(document.querySelector('.toasts')?.textContent).toContain('Δεν περιμένει πια')
+  expect(placed()).toEqual(['job-2', 'job-3', 'job-1'])
+})
+
+it('shows the order another page gave the queue', async () => {
+  await mountApp({ 'GET /api/jobs': three(), 'GET /api/queue': { order: ['job-1', 'job-2', 'job-3'] } })
+  await open('/queue')
+  routes['GET /api/queue'] = { order: ['job-3', 'job-1', 'job-2'] }
+  FakeEvents.last.say('queue', {})
+  await vi.waitFor(() => expect(placed()).toEqual(['job-3', 'job-1', 'job-2']))
 })

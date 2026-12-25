@@ -1,5 +1,5 @@
 <template>
-  <section ref="root" class="card" :aria-label="t('queue.title')">
+  <section ref="root" class="card queue" :aria-label="t('queue.title')">
     <div class="card-head">
       <h2>{{ t('queue.title') }}<span class="count">{{ active }}</span></h2>
       <span class="push" />
@@ -18,6 +18,8 @@
     </div>
 
     <p v-if="!active" class="empty">{{ t('queue.empty') }}</p>
+    <p v-else-if="queued.length > 1" class="muted small lead">{{ t('queue.lead') }}</p>
+    <p class="sr" role="status">{{ said }}</p>
 
     <ul class="rows">
       <li v-for="job in processing" :key="job.id" :data-row="job.id" class="row">
@@ -52,7 +54,32 @@
         <p class="muted small num">{{ facts(job) }}</p>
       </li>
 
-      <li v-for="job in queued" :key="job.id" :data-row="job.id" class="row line">
+      <li
+        v-for="(job, i) in waitingShown"
+        :key="job.id"
+        :data-row="job.id"
+        :data-place="job.priority === 'now' ? undefined : job.id"
+        :class="['row', 'line', {
+          dragged: drag.dragged.value === job.id,
+          over: target?.id === job.id && !target.after,
+          under: target?.id === job.id && target.after,
+        }]"
+      >
+        <button
+          type="button"
+          class="handle"
+          :disabled="job.priority === 'now'"
+          :aria-label="t('queue.moveOf', { name: fileName(job.input_path) })"
+          :title="t('queue.moveHint')"
+          @pointerdown="drag.down($event, job.id)"
+          @pointermove="drag.move"
+          @pointerup="drag.up"
+          @pointercancel="drag.cancel"
+          @keydown="onMoveKey($event, job.id)"
+        >
+          <AppIcon name="more-vertical" :size="16" /><AppIcon name="more-vertical" :size="16" />
+        </button>
+        <span class="muted num place">{{ i + 1 }}</span>
         <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
         <span v-if="attempt(job)" class="chip tone-warn">{{ attempt(job) }}</span>
         <span :class="['chip', { 'tone-busy': job.priority === 'now' }]">{{ waits(job) }}</span>
@@ -73,11 +100,19 @@
           <option v-if="job.priority === 'now'" value="now">{{ t('priority.now') }}</option>
         </select>
         <button
+          class="btn btn--sm btn--ghost"
+          :disabled="job.priority === 'now' || job.id === firstMovable"
+          :aria-label="t('queue.firstOf', { name: fileName(job.input_path) })"
+          @click="moveTo(job.id, 0), stay(job.id)"
+        >
+          {{ t('queue.first') }}
+        </button>
+        <button
           class="btn btn--sm"
           :disabled="busy.has(job.id) || job.priority === 'now'"
           :aria-label="t('queue.nowOf', { name: fileName(job.input_path) })"
           :title="t('queue.nowHint')"
-          @click="run(job.id, () => setPriority(job.id, 'now'))"
+          @click="run(job.id, () => setPriority(job.id, 'now')).then(() => stay(job.id))"
         >
           {{ t('queue.now') }}
         </button>
@@ -90,6 +125,10 @@
         >
           <AppIcon name="close" :size="14" />
         </button>
+      </li>
+
+      <li v-if="queued.length > waitingShown.length" class="row more">
+        <button type="button" class="btn btn--sm" @click="shown += STEP">{{ t('lib.more', { n: queued.length - waitingShown.length }) }}</button>
       </li>
 
       <li v-for="{ job, why } in failed" :key="job.id" :data-row="job.id" class="row bad">
@@ -198,7 +237,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import AppIcon from './ui/AppIcon.vue'
 import ProgressBar from './ProgressBar.vue'
 import { t } from '../i18n'
@@ -209,6 +248,8 @@ import { useActions } from '../composables/useActions'
 import { useBusy } from '../composables/useBusy'
 import { useJobLists } from '../composables/useJobLists'
 import { useKeptFocus } from '../composables/useKeptFocus'
+import { useQueueOrder } from '../composables/useQueueOrder'
+import { useRowDrag } from '../composables/useRowDrag'
 import { useStream, type JobPriority, type JobRecord } from '../composables/useEventStream'
 
 const { jobs } = useStream()
@@ -217,7 +258,32 @@ const { paused, retryingAll, setPriority, retry, cancel, dismiss, clearFailed, a
 const root = ref<HTMLElement | null>(null)
 useKeptFocus(root)
 
-const { processing, queued, held, failed: failedJobs, finished: history } = useJobLists()
+const { processing, queued, held, failed: failedJobs, finished: history, order, moving } = useJobLists()
+const { said, move, moveTo, moveBeside } = useQueueOrder(queued, order, moving)
+const drag = useRowDrag(moveBeside)
+const target = drag.target
+const firstMovable = computed(() => queued.value.find((j) => j.priority !== 'now')?.id)
+function onMoveKey(e: KeyboardEvent, id: string) {
+  const by = { ArrowUp: -1, ArrowDown: 1, Home: -Infinity, End: Infinity }[e.key]
+  if (by === undefined) return
+  e.preventDefault()
+  if (Number.isFinite(by)) move(id, by)
+  else moveTo(id, by < 0 ? 0 : queued.value.length)
+  void nextTick(() => rowOf(id)?.scrollIntoView({ block: 'nearest' }))
+}
+const rowOf = (id: string) => root.value?.querySelector<HTMLElement>(`[data-row="${CSS.escape(id)}"]`)
+/** The button has nothing more to do and goes grey: the focus stays in its row. */
+async function stay(id: string) {
+  await nextTick()
+  const on = document.activeElement
+  if (on && on !== document.body && !(on as HTMLButtonElement).disabled) return
+  rowOf(id)?.querySelector<HTMLElement>('button:not([disabled]), select:not([disabled])')?.focus()
+}
+
+/** A long queue in parts: every change draws all that is on the page. */
+const STEP = 200
+const shown = ref(STEP)
+const waitingShown = computed(() => queued.value.slice(0, shown.value))
 const failed = computed(() => failedJobs.value.map((job) => ({ job, why: describeErrorCategory(job.error_category) })))
 const active = computed(
   () => processing.value.length + queued.value.length + failed.value.length + held.value.length,
@@ -285,10 +351,61 @@ async function clearAll() {
 </script>
 
 <style scoped>
+.queue {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+.lead {
+  margin-bottom: var(--space-2);
+}
+.handle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 32px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-muted);
+  cursor: grab;
+  touch-action: none;
+}
+.handle svg + svg {
+  margin-left: -10px;
+}
+.handle:disabled {
+  visibility: hidden;
+}
+.place {
+  flex: none;
+  min-width: 20px;
+  text-align: right;
+}
+.dragged {
+  opacity: 0.45;
+}
+.over {
+  box-shadow: inset 0 2px 0 var(--accent-primary);
+}
+.under {
+  box-shadow: inset 0 -2px 0 var(--accent-primary);
+}
+.more {
+  text-align: center;
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 .rows {
   list-style: none;
 }
 .row {
+  scroll-margin: var(--space-6) 0;
   padding: var(--space-2) 0;
   border-top: 1px solid var(--border-subtle);
 }
