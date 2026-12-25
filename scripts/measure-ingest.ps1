@@ -110,6 +110,8 @@ function Get-LogTimeMs([string]$Prefix, [string]$Path) {
 
 function Get-Stage($Call, [string]$Source) {
     $a = $Call.args
+    # Since 4.0.0: thumbnail, filmstrip and waveform, made after the file is ready.
+    if ($a -contains "pipe:1") { return "previews (after ready)" }
     $onSource = $a -contains $Source
     if ($Call.tool -eq "ffprobe") {
         if ($a -contains "-show_entries") { return "keyframes" }
@@ -185,8 +187,19 @@ try {
         if ($aborted) { Write-Host " $aborted"; break }
         Start-Sleep -Milliseconds 500 # the last log line and the shim line
         $after = Get-Counters $svc.Id
+        # Not part of the time to ready, but they read the file that is deleted below.
+        for ($i = 0; $i -lt 240; $i++) {
+            $made = $null
+            try { $made = (Invoke-RestMethod "$base/api/config").performance.previews_active } catch { }
+            $asset = if ($job.uuid) { try { Invoke-RestMethod "$base/api/v2/assets/$($job.uuid)" } catch { $null } }
+            if (-not $made -or $asset.analysis.filmstrip -or $job.phase -ne "completed") { break }
+            Start-Sleep -Milliseconds 500
+        }
+        Start-Sleep -Milliseconds 200
 
-        $calls = @(Read-Shared $shimLog | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.start_ms -ge $dropMs -and $_.args -notcontains "-version" } | Sort-Object start_ms)
+        $all = @(Read-Shared $shimLog | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.start_ms -ge $dropMs -and $_.args -notcontains "-version" } | Sort-Object start_ms)
+        $previews = @($all | Where-Object { (Get-Stage $_ $source) -eq "previews (after ready)" })
+        $calls = @($all | Where-Object { (Get-Stage $_ $source) -ne "previews (after ready)" })
         $readyMs = Get-LogTimeMs "Watch: stable file ready" $source
         # Since 4.0.0 a file that is seen to be whole does not wait for the polls.
         if (-not $readyMs) { $readyMs = Get-LogTimeMs "Watch: complete file ready" $source }
@@ -211,6 +224,9 @@ try {
             & $add "between processes (service)" $gaps 0 0
             if ($doneMs) { & $add "hash output and publish (service)" ($doneMs - $lastEnd) 0 0 }
         }
+        if ($previews) {
+            & $add "previews (after ready)" ($previews | ForEach-Object { $_.end_ms - $_.start_ms } | Measure-Object -Sum).Sum ($previews | Measure-Object cpu_ms -Sum).Sum $previews.Count
+        }
 
         $outMb = 0
         if ($job.output_path -and (Test-Path -LiteralPath $job.output_path)) {
@@ -222,7 +238,6 @@ try {
         $endMs = if ($doneMs) { $doneMs } else { [DateTimeOffset]::Parse($job.finished_at, $inv).ToUnixTimeMilliseconds() }
         $encodeMs = ($calls | Where-Object { (Get-Stage $_ $source) -eq "encode" } | ForEach-Object { $_.end_ms - $_.start_ms } | Measure-Object -Sum).Sum
         # `completed` also covers a failed QC: only the asset says so.
-        $asset = if ($job.uuid) { try { Invoke-RestMethod "$base/api/v2/assets/$($job.uuid)" } catch { $null } }
         $toolCpu = ($calls | Measure-Object cpu_ms -Sum).Sum / 1000
         $workS = ($endMs - $(if ($readyMs) { $readyMs } else { $dropMs })) / 1000
         Write-Host " $($job.phase), asset $($asset.status), profile $($job.profile), $([math]::Round($workS, 1)) s"
@@ -270,7 +285,7 @@ foreach ($r in $results) {
     $md += "| $($r.file) | $($r.profile) | $(if ($r.asset_status) { $r.asset_status } else { $r.phase }) | $(& $n $r.duration_s) | $(& $n $r.source_mb) | $(& $n $r.output_mb) | $(& $n $r.work_s) | $(& $n $r.outside_encode_s) | $(& $n $r.x_realtime) | $($r.ffmpeg_calls) / $($r.ffprobe_calls) | $(& $n $r.tools_cpu_s) | $(& $n $r.service_cpu_s) | $(& $n $r.service_read_mb) | $(& $n $r.avg_cores) | $($r.ffmpeg_peak_mb) |"
 }
 $order = "wait for a stable file", "hash source (service)", "probe source", "scan detection", "tool capabilities", "probe audio tracks", "loudness source",
-    "encode", "probe output", "loudness output", "keyframes", "between processes (service)", "hash output and publish (service)"
+    "encode", "probe output", "loudness output", "keyframes", "between processes (service)", "hash output and publish (service)", "previews (after ready)"
 if ($aborted) { $md += "", "**Stopped early:** $aborted" }
 $md += "", "Seconds per stage, with CPU seconds in brackets where a child process did the work. The (service) rows are the time no tool ran: hashing, and the queries, QC, renames and polling around it.", "",
     ("| Stage | " + (($results | ForEach-Object file) -join " | ") + " |"), ("|---|" + ("---|" * @($results).Count))
