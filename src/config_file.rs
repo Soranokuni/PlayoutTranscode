@@ -6,6 +6,7 @@
 //! own output would turn CRLF into LF and regroup dotted keys.
 
 use crate::config::AppConfig;
+use crate::notify::{Notifications, Settings};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -56,33 +57,209 @@ pub fn save(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result<App
         return Ok(current.clone());
     }
     let old = String::from_utf8(old).map_err(|_| SaveError::Changed("the file is not UTF-8 text".into()))?;
-    parse::<AppConfig>(&old)?;
-    let new = rewrite(&old, patched, changes)?;
-    let result: AppConfig = parse(&new)?;
+    read(&old)?;
+    // One that breaks the file stays as it is, and out of the way of the rest.
+    let (text, hidden) = match toml::from_str::<AppConfig>(&old) {
+        Ok(_) => (old.clone(), Vec::new()),
+        Err(_) => hide_notifications(&old),
+    };
+    let new = hidden.iter().fold(rewrite(&text, patched, changes)?, |t, (mark, block)| t.replacen(mark, block, 1));
+    let result = read(&new)?;
     result.validate().map_err(|e| SaveError::Changed(without_server_values(e)))?;
-    if new == old {
-        return Ok(result);
+    if new != old {
+        write(path, &old, &new)?;
     }
+    Ok(result)
+}
 
-    let backup = write_backup(path, &old).map_err(|e| SaveError::Backup(e.to_string()))?;
-    if let Err(e) = replace(path, &new) {
+/// With a copy of the old file next to it.
+fn write(path: &Path, old: &str, new: &str) -> Result<(), SaveError> {
+    let backup = write_backup(path, old).map_err(|e| SaveError::Backup(e.to_string()))?;
+    if let Err(e) = replace(path, new) {
         // It is a copy of what is still there, and would push out an older one.
         let _ = fs::remove_file(&backup);
         return Err(SaveError::Write(e.to_string()));
     }
     prune_backups(path);
-    Ok(result)
+    Ok(())
 }
 
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, SaveError> {
-    toml::from_str(text).map_err(|e| {
-        let mut why = place(text, e.span());
-        // The other messages may quote a value, and it may be the token.
-        if e.message().starts_with("missing field") {
-            why = format!("{why}: {}", e.message());
+    toml::from_str(text).map_err(|e| unreadable(text, e))
+}
+
+fn read(text: &str) -> Result<AppConfig, SaveError> {
+    AppConfig::read(text).map_err(|e| unreadable(text, e))
+}
+
+fn unreadable(text: &str, e: toml::de::Error) -> SaveError {
+    let mut why = place(text, e.span());
+    // The other messages may quote a value, and it may be the token.
+    if e.message().starts_with("missing field") {
+        why = format!("{why}: {}", e.message());
+    }
+    SaveError::Changed(why)
+}
+
+// ---------------------------------------------------------------------------
+// [notifications]
+// ---------------------------------------------------------------------------
+
+/// A change of `[notifications]` that has not been written yet: the secrets
+/// have to be in their place before it holds.
+pub struct Plan {
+    old: Option<String>,
+    new: String,
+    /// What the file will say, with what somebody changed in it by hand.
+    pub result: Notifications,
+}
+
+impl Plan {
+    pub fn write(&self, path: &Path, current: &AppConfig) -> Result<(), SaveError> {
+        match &self.old {
+            None => {
+                let mut config = current.clone();
+                config.notifications = self.result.clone();
+                config.save_to(path).map_err(SaveError::Write)
+            }
+            Some(old) if *old == self.new => Ok(()),
+            Some(old) => write(path, old, &self.new),
         }
-        SaveError::Changed(why)
+    }
+}
+
+/// Only the keys that change are touched, as in [`save`]. If that cannot be
+/// done, or what is there cannot be read, the section is written anew.
+pub fn plan_notifications(path: &Path, current: &Settings, wanted: &Settings) -> Result<Plan, SaveError> {
+    let old = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Plan { old: None, new: String::new(), result: wanted.clone().into() });
+        }
+        Err(e) => return Err(SaveError::Write(format!("cannot read it: {e}"))),
+    };
+    let old = String::from_utf8(old).map_err(|_| SaveError::Changed("the file is not UTF-8 text".into()))?;
+    read(&old)?;
+    let of = |s: &Settings| toml::Table::try_from(s).map_err(|e| SaveError::Write(e.to_string()));
+    let (current, wanted) = (of(current)?, of(wanted)?);
+    let there = toml::from_str::<toml::Table>(&old).ok().filter(|file| {
+        file.get("notifications").is_none_or(|n| n.clone().try_into::<Settings>().is_ok())
+    });
+    let new = match there {
+        Some(mut file) => {
+            let changes = changes_of_notifications(&current, &wanted);
+            for (section, key, value) in &changes {
+                let (Some(table), Some(value)) = (make_table(&mut file, section), value) else { continue };
+                table.insert(key.clone(), value.clone());
+            }
+            let section = file.get("notifications").and_then(|n| n.as_table()).cloned().unwrap_or_default();
+            match edit(&old, &changes) {
+                Ok(new) if toml::from_str::<toml::Table>(&new).is_ok_and(|new| new == file) => new,
+                _ => rewrite_notifications(&old, section)?,
+            }
+        }
+        None => rewrite_notifications(&old, wanted)?,
+    };
+    let result = read(&new)?.notifications;
+    Ok(Plan { old: Some(old), new, result })
+}
+
+fn changes_of_notifications(old: &toml::Table, new: &toml::Table) -> Vec<Change> {
+    let mut out = Vec::new();
+    compare("notifications", old, new, &mut out);
+    for (section, new) in new.iter().filter_map(|(k, v)| Some((k, v.as_table()?))) {
+        let old = old.get(section).and_then(|v| v.as_table()).cloned().unwrap_or_default();
+        compare(&format!("notifications.{section}"), &old, new, &mut out);
+    }
+    out
+}
+
+fn make_table<'a>(file: &'a mut toml::Table, section: &str) -> Option<&'a mut toml::Table> {
+    section.split('.').try_fold(file, |table, part| {
+        table.entry(part).or_insert_with(|| toml::Table::new().into()).as_table_mut()
     })
+}
+
+/// The section as a whole, at the end of the file.
+fn rewrite_notifications(old: &str, section: toml::Table) -> Result<String, SaveError> {
+    let mut new = without_notifications(old);
+    let mut expected: toml::Table = parse(&new)?;
+    expected.insert("notifications".into(), section.clone().into());
+    if let Ok(mut before) = toml::from_str::<toml::Table>(old) {
+        before.insert("notifications".into(), section.clone().into());
+        if before != expected {
+            return Err(SaveError::Changed("[notifications] cannot be told apart from the rest of the file".into()));
+        }
+    }
+    let block = toml::Table::from_iter([("notifications".to_string(), section.into())]);
+    let block = toml::to_string(&block).map_err(|e| SaveError::Write(e.to_string()))?;
+    let nl = newline(&new);
+    append_block(&mut new, &block.trim_end().replace('\n', nl));
+    if parse::<toml::Table>(&new)? != expected {
+        return Err(SaveError::Changed("the change cannot be written without changing something else in the file".into()));
+    }
+    Ok(new)
+}
+
+pub fn without_notifications(text: &str) -> String {
+    pieces(text).into_iter().filter(|(ours, _)| !ours).map(|(_, piece)| piece).collect()
+}
+
+/// Every piece of `[notifications]` gets a comment in its place, and is given
+/// back with it.
+fn hide_notifications(text: &str) -> (String, Vec<(String, String)>) {
+    let mut hidden = Vec::new();
+    let mut out = String::new();
+    for (ours, piece) in pieces(text) {
+        if !ours {
+            out.push_str(piece);
+            continue;
+        }
+        let block = piece.trim_end_matches(['\r', '\n']);
+        let mark = format!("#{}", uuid::Uuid::new_v4());
+        out.push_str(&mark);
+        out.push_str(&piece[block.len()..]);
+        hidden.push((mark, block.to_string()));
+    }
+    (out, hidden)
+}
+
+/// The text in pieces, and which of them are `[notifications]`. By its lines,
+/// because this is for a file that is no TOML.
+fn pieces(text: &str) -> Vec<(bool, &str)> {
+    let mut out: Vec<(bool, &str)> = Vec::new();
+    let (mut ours, mut top) = (false, true);
+    let (mut start, mut at, mut last) = (0, 0, 0);
+    for line in text.split_inclusive('\n') {
+        let said = line.trim_start_matches('\u{feff}').trim_start();
+        let was = ours;
+        if said.starts_with('[') {
+            ours = is_ours(said.trim_start_matches('[').trim_start());
+            top = false;
+        } else if top {
+            ours = is_ours(said);
+        }
+        if ours != was {
+            // Comments above the next header belong to that.
+            let end = if was { last } else { at };
+            out.push((was, &text[start..end]));
+            start = end;
+        }
+        at += line.len();
+        if !said.is_empty() && !said.starts_with('#') {
+            last = at;
+        }
+    }
+    let end = if ours { last } else { at };
+    out.push((ours, &text[start..end]));
+    out.push((false, &text[end..]));
+    out.retain(|(_, piece)| !piece.is_empty());
+    out
+}
+
+fn is_ours(name: &str) -> bool {
+    let name = name.trim_start_matches(['"', '\'']);
+    name.strip_prefix("notifications").is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')))
 }
 
 fn place(text: &str, span: Option<Range<usize>>) -> String {
@@ -226,15 +403,23 @@ fn edit(text: &str, changes: &[Change]) -> Result<String, toml_edit::TomlError> 
     Ok(text)
 }
 
+/// Also a section in another one, like `notifications.email`.
+fn find<'a>(doc: &'a Table, section: &str) -> Option<&'a Item> {
+    let (first, rest) = section.split_once('.').unwrap_or((section, ""));
+    let mut parts = rest.split('.').filter(|p| !p.is_empty());
+    parts.try_fold(doc.get(first)?, |item, part| item.as_table_like()?.get(part))
+}
+
 fn set(text: &mut String, doc: &Table, section: &str, key: &str, value: Option<&toml::Value>) {
+    let there = find(doc, section);
     let parent: Option<&dyn TableLike> = match section {
         "" => Some(doc),
-        s => doc.get(s).and_then(|i| i.as_table_like()),
+        _ => there.and_then(|i| i.as_table_like()),
     };
     let key = name_in_file(section, key, |k| parent.is_some_and(|p| p.contains_key(k)));
-    let inline = doc.get(section).is_some_and(|i| i.is_inline_table());
-    let there = parent.and_then(|p| Some((p.key(key)?.span()?, p.get(key)?.as_value()?.span()?)));
-    match (there, value) {
+    let inline = there.is_some_and(|i| i.is_inline_table());
+    let old = parent.and_then(|p| Some((p.key(key)?.span()?, p.get(key)?.as_value()?.span()?)));
+    match (old, value) {
         (Some((_, old)), Some(new)) => text.replace_range(old, &new.to_string()),
         (Some((name, old)), None) if inline => {
             text.replace_range(with_comma(text, name.start..old.end), "");
@@ -246,14 +431,19 @@ fn set(text: &mut String, doc: &Table, section: &str, key: &str, value: Option<&
         (None, Some(new)) => {
             let line = format!("{key} = {new}");
             let last = parent.and_then(last_value_end);
-            match (doc.get(section), last) {
+            match (there, last) {
                 (Some(i), Some(at)) if i.is_inline_table() => text.insert_str(at, &format!(", {line}")),
                 (Some(i), None) if i.is_inline_table() => {
                     let at = i.span().map_or(0, |s| s.start + 1);
                     text.insert_str(at, &format!(" {line} "));
                 }
                 (Some(Item::Table(t)), Some(at)) if t.is_dotted() => {
-                    insert_lines(text, at, &format!("{section}.{line}"));
+                    // Under a header of the section around it, only from there.
+                    let name = match section.split_once('.') {
+                        Some((outer, name)) if find(doc, outer).and_then(|i| i.as_table()).is_some_and(|t| !t.is_dotted()) => name,
+                        _ => section,
+                    };
+                    insert_lines(text, at, &format!("{name}.{line}"));
                 }
                 (Some(Item::Table(t)), _) if !t.is_implicit() => {
                     let header = t.span().map_or(0, |s| s.end);

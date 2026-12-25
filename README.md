@@ -176,7 +176,7 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `POST /api/jobs/{id}/retry`: Retry a failed job.
 - `POST /api/jobs/{id}/cancel`: Cancel an active or pending job.
 - `PUT /api/jobs/{id}/place`: Move a waiting job right before or after another one.
-- `GET /api/events`: Server-Sent Events (SSE) stream emitting real-time job progress and completion events.
+- `GET /api/events`: Server-Sent Events (SSE) stream emitting real-time job progress and completion events. With `?only=notice`, only the notifications.
 
 ### System & Diagnostics
 - `GET /api/health`: Service health, uptime, and database status.
@@ -184,6 +184,7 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `GET /api/toolchain`: Probed status of `ffmpeg` and `ffprobe` binaries.
 - `GET /api/config`: Read current runtime configuration.
 - `PUT /api/config`: Change settings. Writes only the keys that change to `config.toml`, after a backup; see [Changing settings](#changing-settings).
+- `GET` / `PUT /api/v2/notifications`: What the service tells the operator, and where. `POST /api/v2/notifications/test` sends a test message.
 - `GET /api/diagnostics`: Export diagnostic package for troubleshooting.
 - `GET /api/v2/media-root`: This registry's identity and media root (`registry_id`, `target_folder`, `host`, `layout`, `marker_file`, `claimed`), so PlayOut can check that the folder it and CasparCG see carries this registry's `.playouttranscode-registry.json` marker. Token-protected.
 - `GET /api/db/overview`: Embedded database viewer and table row counts.
@@ -207,6 +208,19 @@ the same folder, and the last five are kept. They hold the API token, as
 `[server]` and `[logging]` are read when the service starts: a change there,
 the token included, holds after a restart of the Windows service. `log_file`,
 the ffmpeg paths and `download_sha256` can be changed only in the file.
+
+### Notifications
+
+All of them are off until you turn them on, on the settings page. With no page
+open nothing appears on the screen; email, webhook and the Windows Event Log go
+out all the same. Problems within one minute go in one message, and a message
+that could not be sent is tried three times.
+
+The password of the mail server, and the address and secret of the webhook, are
+kept in the Windows Credential Manager of the account the service runs as. If
+that account changes, or the data directory moves, type them again. They are
+deleted when the server, port, security or user they belong to changes, also by
+hand in `config.toml`.
 
 ### Where the service keeps its data
 
@@ -377,6 +391,34 @@ analysis = "auto"
 # only while nothing is ingested and Aether is not on air (never in the light
 # profile). About 0.2 MB per file, in <data_dir>/previews.
 previews = "auto"
+
+[notifications]
+# Tells when something goes wrong: in an open page, by email, to a webhook and in
+# the Windows Event Log. Easier on the settings page, which also has a test. The
+# password of the mail server, and the address and secret of the webhook, are not
+# here: they are typed there, and kept in the Windows Credential Manager. A
+# mistake in this section turns all of it off, and nothing else.
+low_space_gb = 500            # free space of the target folder; 0 = never
+language = "el"               # of the messages: "el" or "en"
+event_log = false             # to the Windows Event Log (Application) too
+
+[notifications.events]
+job_failed = true             # a file failed or did not pass the check
+low_space = true
+stopped = true                # the ingest stopped or a folder is gone
+job_done = false              # every finished file; in an open page only
+
+[notifications.email]
+enabled = false
+host = ""
+port = 587
+security = "starttls"         # "starttls", "tls" (port 465) or "none"
+user = ""
+from = ""
+to = []                       # up to 20
+
+[notifications.webhook]
+enabled = false
 
 # ---------------------------------------------------------------------------
 # Optional policy sections. Absent from a fresh config.toml; add them only to

@@ -190,6 +190,7 @@ pub struct ServiceHandle {
     pub air_guard: AirGuard,
     pub previews: Arc<crate::previews::Progress>,
     pub films: crate::film::Films,
+    pub notices: crate::notify::Notices,
     pub uploads: crate::upload::Uploads,
     /// Input folders that could not be reached at the last look.
     pub missing_folders: Arc<parking_lot::Mutex<std::collections::BTreeSet<String>>>,
@@ -216,6 +217,7 @@ impl ServiceHandle {
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
             previews: Arc::default(),
             films: Default::default(),
+            notices: Default::default(),
             uploads: Default::default(),
             missing_folders: Default::default(),
         }
@@ -248,6 +250,18 @@ impl ServiceHandle {
             return None;
         }
         self.start_error.lock().as_ref().map(|(_, text)| text.clone())
+    }
+
+    /// What [`Self::start_error`] is about.
+    pub(crate) fn start_block(&self) -> Option<StartBlock> {
+        self.start_error.lock().as_ref().map(|(block, _)| *block)
+    }
+
+    /// The processing thread is gone although nobody stopped it.
+    pub(crate) fn died(&self) -> bool {
+        let rs = self.run_state.lock();
+        rs.state == ServiceState::Running
+            && self.worker.lock().is_ok_and(|w| w.as_ref().is_some_and(|w| w.is_finished()))
     }
 
     /// The ingest is off only because a folder does not answer, and the service
@@ -455,6 +469,19 @@ impl ServiceHandle {
         rs.generation += 1;
         rs.state = ServiceState::Running;
         rs.generation
+    }
+
+    /// A run whose processing loop ended by itself.
+    #[cfg(test)]
+    pub(crate) fn run_a_dead_loop(&self) {
+        let ended = std::thread::spawn(|| {});
+        while !ended.is_finished() {
+            std::thread::yield_now();
+        }
+        *self.worker.lock().unwrap() = Some(ended);
+        *self.worker_exit.lock() = Arc::default();
+        self.worker_exit.lock().finish();
+        self.run_nothing();
     }
 
     /// True when the service is still serving the run `generation` belongs to.

@@ -10,7 +10,8 @@
 use crate::ingest_start::{self, Deferred, IngestStarter};
 use crate::media_root::ClaimError;
 use crate::{
-    bootstrap, config, db, instance_lock, jobs, logging, paths, profiles, server, service_handle,
+    bootstrap, config, db, instance_lock, jobs, logging, notify, paths, profiles, server,
+    service_handle,
 };
 
 use anyhow::Result;
@@ -96,6 +97,7 @@ pub async fn run_service(
 ) -> Result<()> {
     use std::path::PathBuf;
 
+    let began = chrono::Utc::now().to_rfc3339();
     let (app_config, config_path) = config::AppConfig::load(config_path_override.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to load configuration: {}", e))?;
 
@@ -273,6 +275,22 @@ pub async fn run_service(
         pool: pool.clone(),
         runtime: tokio::runtime::Handle::current(),
     };
+    // Nothing refuses the start from here on, so from here on it is a run that
+    // somebody has to end.
+    service_handle
+        .notices
+        .start(notify::Deps {
+            pool: pool.clone(),
+            config: starter.config.clone(),
+            jobs: job_queue.clone(),
+            handle: service_handle.clone(),
+            secrets: Arc::new(notify::CredentialManager::new(&paths::data_dir())),
+            event_log: write_to_event_log,
+            room: notify::real_room,
+            times: notify::Times::default(),
+            began,
+        })
+        .await;
     let server_cfg = starter.config.clone();
     let sh = service_handle.clone();
     let jq = job_queue.clone();
@@ -454,6 +472,12 @@ pub async fn run_service(
         }
     }
 
+    // First of all: Windows gives a service little time when it shuts down. Not
+    // when the server ended by itself, which nobody asked for.
+    if !server_already_exited {
+        service_handle.notices.ends_as_asked().await;
+    }
+
     // Reached on every exit path, including the SCM `Stop` control: stop the
     // watcher, kill in-flight FFmpeg children (T0-4 tracks their PIDs) and let
     // the pool close. Without this a service stop left orphaned encoders
@@ -500,6 +524,7 @@ pub async fn run_service(
     // Drain the coalescing persister before the pool goes away, so a stop does
     // not discard the final state of the jobs it just stopped (T2-4).
     job_queue.flush_persister().await;
+    service_handle.notices.stop().await;
     if let Some(handle) = persister {
         handle.abort();
     }
@@ -511,6 +536,14 @@ pub async fn run_service(
     tracing::info!("Shutdown complete");
 
     Ok(())
+}
+
+/// Only on Windows, and best effort there.
+fn write_to_event_log(text: &str) {
+    #[cfg(windows)]
+    crate::win_service::report_to_event_log(text, crate::win_service::EventLevel::Warning);
+    #[cfg(not(windows))]
+    let _ = text;
 }
 
 /// What the operator reads when the start is refused, in the log, on the console

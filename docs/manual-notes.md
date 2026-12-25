@@ -110,3 +110,12 @@ written from this list.
   only until it is saved: copy it into Aether first.
 - Every change of the settings keeps a copy of the old file next to `config.toml`
   (`config.<date>-<time>.bak.toml`, the last five). Comments in the file stay.
+- **Notifications.** Settings, Notifications: the service can say that a file failed, that there is little free space,
+  or that the ingest stopped or a folder is gone, by email, to a webhook and in the Windows Event Log. All of it is off
+  at the start. **Send a test** tries what is saved.
+- An open page can also show them in Windows, on the computer where the service runs. With the page closed nothing
+  appears on the screen; email, webhook and Event Log still go out.
+- Problems within the same minute go in one message. Low space is said once, and again only after there was clearly
+  more. If the whole service dies, that is said when it is back.
+- The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
+  changes they have to be typed again, and so has the password after a change of server, port, security or user.

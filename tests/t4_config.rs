@@ -4,6 +4,7 @@
 mod common;
 
 use common::{deps_for, spawn_test_server, spawn_test_server_with, TestServer, TestServerOptions};
+use playout_transcode::notify;
 use playout_transcode::config::{gen_api_token, AppConfig};
 use serde_json::{json, Value};
 use std::net::{SocketAddr, TcpListener};
@@ -673,6 +674,32 @@ async fn no_route_shows_a_backup() {
     let backup = backups(&s).remove(0);
     assert!(std::fs::read_to_string(&backup).unwrap().contains(&secret));
     let name = backup.file_name().unwrap().to_str().unwrap();
+
+    // The route of the notifications answers only once they are started.
+    struct NoSecrets;
+    impl notify::SecretStore for NoSecrets {
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, notify::StoreError> {
+            Ok(None)
+        }
+        fn write(&self, _: &str, _: &[u8]) -> Result<(), notify::StoreError> {
+            Err(notify::StoreError)
+        }
+        fn delete(&self, _: &str) -> Result<(), notify::StoreError> {
+            Ok(())
+        }
+    }
+    let deps = notify::Deps {
+        pool: s.pool.clone(),
+        config: Default::default(),
+        jobs: s.jobs.clone(),
+        handle: s.service_handle.clone(),
+        secrets: std::sync::Arc::new(NoSecrets),
+        event_log: |_| {},
+        room: notify::real_room,
+        times: notify::Times::default(),
+        began: String::new(),
+    };
+    s.service_handle.notices.start(deps).await;
 
     let mut said = Vec::new();
     // It lies two folders above the page.

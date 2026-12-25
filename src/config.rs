@@ -992,6 +992,8 @@ pub struct AppConfig {
     pub air_guard: AirGuardConfig,
     #[serde(default)]
     pub performance: PerformanceConfig,
+    #[serde(default)]
+    pub notifications: crate::notify::Notifications,
     /// Last, because TOML wants a list of tables after everything else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_folders: Vec<InputFolder>,
@@ -1142,6 +1144,7 @@ impl Default for AppConfig {
             storage_policy: None,
             retry_policy_v2: None,
             toolchain_policy: None,
+            notifications: Default::default(),
             input_folders: Vec::new(),
             other_names: Default::default(),
             air_guard: AirGuardConfig::default(),
@@ -1304,6 +1307,16 @@ impl AppConfig {
             ("air_guard", &["enabled", "cpu_percent", "cpu_percent_tight"]),
             ("performance", &["profile", "analysis", "previews"]),
             (
+                "notifications",
+                &["low_space_gb", "language", "event_log", "events", "email", "webhook"],
+            ),
+            ("notifications.events", &["job_failed", "low_space", "stopped", "job_done"]),
+            (
+                "notifications.email",
+                &["enabled", "host", "port", "security", "user", "from", "to"],
+            ),
+            ("notifications.webhook", &["enabled"]),
+            (
                 "audio_policy",
                 &[
                     "mode",
@@ -1387,6 +1400,12 @@ impl AppConfig {
                                 if !allowed.contains(&k.as_str()) {
                                     out.push(format!("{}.{}", key, k));
                                 }
+                                let section = format!("{}.{}", key, k);
+                                let below = known.iter().find(|(s, _)| *s == section);
+                                if let (Some((_, allowed)), Some(t)) = (below, inner[k].as_table()) {
+                                    let odd = t.keys().filter(|k| !allowed.contains(&k.as_str()));
+                                    out.extend(odd.map(|k| format!("{section}.{k}")));
+                                }
                             }
                         }
                     }
@@ -1417,6 +1436,17 @@ impl AppConfig {
         }
     }
 
+    /// What the text of a `config.toml` says. A mistake in `[notifications]`,
+    /// also one that breaks the file, switches only those off.
+    pub(crate) fn read(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text).or_else(|e| {
+            let rest = crate::config_file::without_notifications(text);
+            let mut config: Self = toml::from_str(&rest).map_err(|_| e)?;
+            config.notifications = crate::notify::Notifications::unreadable();
+            Ok(config)
+        })
+    }
+
     pub fn load(path: Option<&str>) -> Result<(Self, PathBuf), String> {
         let config_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
 
@@ -1430,7 +1460,7 @@ impl AppConfig {
         let content = fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config '{}': {}", config_path.display(), e))?;
 
-        let config: AppConfig = toml::from_str(&content).map_err(|e| {
+        let config = Self::read(&content).map_err(|e| {
             format!(
                 "Failed to parse config '{}': {}",
                 config_path.display(),
