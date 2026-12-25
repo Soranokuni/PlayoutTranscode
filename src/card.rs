@@ -105,18 +105,21 @@ pub struct Verdict {
     subject: String,
 }
 
-/// Everything the verdict hangs on. Another FFmpeg, card, driver, other settings
-/// or another computer that got this folder, and the test has to be made again.
+/// Everything the verdict hangs on: this computer, its cards and drivers, the
+/// FFmpeg, and the settings of both encoders. When one of them changes, the test
+/// has to be made again.
 fn subject(tools: &ToolPaths, config: &AppConfig, card: Card, profile: &EncodingProfile) -> String {
     let ffmpeg = std::fs::metadata(&tools.ffmpeg).ok();
     let changed = ffmpeg.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
     format!(
-        "{} [{}] {} {} {}",
+        "{} [{}] {} {} {} / {} {}",
         std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
         cards_and_drivers(),
         ffmpeg.map_or(0, |m| m.len()),
         changed.map_or(0, |t| t.as_secs()),
         card.args(&profile.config_for(config)).join(" "),
+        config.encoding.preset,
+        config.encoding.tune,
     )
 }
 
@@ -156,6 +159,16 @@ fn cards_and_drivers() -> String {
 /// Where the verdicts are.
 pub fn kept() -> PathBuf {
     crate::paths::data_dir().join("hardware-test.json")
+}
+
+/// The pieces and what is made of them, a few hundred MB while a test runs.
+fn work_folder(kept: &Path) -> PathBuf {
+    kept.with_extension("tmp.d")
+}
+
+/// At the start of the service: what a test left that ended with the service.
+pub fn sweep() {
+    let _ = std::fs::remove_dir_all(work_folder(&kept()));
 }
 
 fn verdicts(kept: &Path) -> Vec<Verdict> {
@@ -281,9 +294,19 @@ fn test_with(
     free: Arc<dyn Fn() -> bool + Send + Sync>,
     encode: Encode,
 ) -> Result<Vec<Verdict>, String> {
+    // Once it was not free, the test is over: what was cut short then is no
+    // verdict, even if it is free again a moment later.
+    let taken = AtomicBool::new(false);
+    let free: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        if !free() {
+            taken.store(true, Ordering::SeqCst);
+        }
+        !taken.load(Ordering::SeqCst)
+    });
     let asked = free.clone();
     let _scope = crate::child::interrupt_scope(Arc::new(move || !asked()));
-    let dir = std::env::temp_dir().join(format!("pt-hardware-test-{}", uuid::Uuid::new_v4()));
+    let dir = work_folder(kept);
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _gone_at_the_end = Folder(dir.clone());
 
@@ -386,7 +409,9 @@ fn good_enough(card: Score, libx264: Score) -> Result<(), String> {
 /// itself, no peak above the limits.
 pub fn built_like_ours(tools: &ToolPaths, config: &AppConfig, made: &Path, profile: &EncodingProfile) -> Result<(), String> {
     let mut probe = crate::probe::probe_media(tools, made)?;
-    probe.idet = crate::probe::detect_scan(tools, made, probe.duration_secs);
+    // Our own filters gave it whole frames, and `check` reads in the stream
+    // that they are. Looking at them says nothing about a still picture.
+    probe.idet = Some(crate::probe::IdetCounts { tff: 0, bff: 0, progressive: crate::probe::IDET_FRAMES.into(), undetermined: 0 });
     crate::conform::check(tools, config, made, &probe, profile)
 }
 
@@ -494,9 +519,13 @@ mod tests {
 
         // Another card, other settings, another FFmpeg.
         assert!(ask(&settings(Card::Qsv), a, true).unwrap_err().contains("changed"));
-        let mut finer = config.clone();
-        finer.profile_a.crf -= 1;
-        assert!(ask(&finer, a, true).unwrap_err().contains("changed"));
+        let changes: [fn(&mut AppConfig); 3] =
+            [|c| c.profile_a.crf -= 1, |c| c.encoding.preset = "veryslow".into(), |c| c.encoding.tune = "grain".into()];
+        for change in changes {
+            let mut other = config.clone();
+            change(&mut other);
+            assert!(ask(&other, a, true).unwrap_err().contains("changed"));
+        }
         std::fs::write(&tools.ffmpeg, "another").unwrap();
         assert!(ask(&config, a, true).unwrap_err().contains("changed"));
 
@@ -613,9 +642,12 @@ mod tests {
         assert!(good[0].libx264.unwrap().mean > 90.0, "the film has no colour tags, and that is no difference: {good:?}");
         assert_eq!(may_encode(&kept, &tools, &config, a, true), Ok(Card::Amf));
 
-        // Nothing is kept of a test that Aether ended, and the old one stands.
+        assert!(!work_folder(&kept).exists());
+
+        // Nothing is kept of a test that Aether ended, even if it was on air for
+        // a moment only, and the old one stands.
         let asked = std::sync::atomic::AtomicUsize::new(0);
-        let ended = run(&|_, _| {}, Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) < 6));
+        let ended = run(&|_, _| {}, Arc::new(move || asked.fetch_add(1, Ordering::SeqCst) != 6));
         assert!(ended.unwrap_err().contains("on air"));
         assert!(may_encode(&kept, &tools, &config, a, true).is_ok());
 
@@ -635,6 +667,21 @@ mod tests {
         assert!(!real[0].passed && !real[0].why.as_ref().unwrap().contains("Input"), "the cause, not the first line: {real:?}");
         let none = test(&kept, &tools, &config, &[], always());
         assert!(none.unwrap_err().contains("no finished"));
+
+        // A still picture is no fault of the card.
+        let bars = dir.join("bars.mp4");
+        let make = "-f lavfi -i smptehdbars=s=1920x1080:r=25:d=11 -c:v libx264 -preset ultrafast -pix_fmt yuv420p";
+        let to = bars.to_string_lossy().into_owned();
+        ffmpeg(&tools, None, &make.split(' ').chain([to.as_str()]).map(String::from).collect::<Vec<_>>()).unwrap();
+        let still = test_with(&kept, &tools, &config, &[bars], always(), &|_, input, output, src, profile| {
+            let args = profile.build_ffmpeg_args_with_audio(
+                &config, &input.to_string_lossy(), &output.to_string_lossy(), src, &config.effective_audio_policy(), None,
+            );
+            ffmpeg(&tools, None, &args?).map(drop)
+        });
+        println!("still: {still:?}");
+        assert!(still.unwrap()[0].passed);
+        assert!(!work_folder(&kept).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

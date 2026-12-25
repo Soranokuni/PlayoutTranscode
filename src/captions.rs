@@ -36,6 +36,13 @@ pub fn kind(codec: &str) -> String {
     .to_string()
 }
 
+/// Each frame carries a piece of the text: captions inside the picture stay whole
+/// only where every frame of the source becomes one of the finished file. Both
+/// rates: a raw MPEG-2 stream of 29.97 says 25 on average.
+pub fn can_stay_whole(src: &ProbeData) -> bool {
+    [src.fps(), src.frame_rate()].iter().all(|rate| (rate - 25.0).abs() < 0.001)
+}
+
 /// What of `input` is not in `output`, or no longer whole.
 pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path) -> Vec<ValidationFinding> {
     let mut out = Vec::new();
@@ -73,10 +80,7 @@ pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path)
         unread.push("CEA-608/708");
     }
     if let (Some((of_source, frames)), Some((with, all))) = (of_source, made) {
-        // Each frame carries a piece of the text: they are whole only where every
-        // frame of the source became one of the finished file.
-        // Both rates: a raw MPEG-2 stream of 29.97 says 25 on average.
-        let whole = [src.fps(), src.frame_rate()].iter().all(|rate| (rate - 25.0).abs() < 0.001)
+        let whole = can_stay_whole(src)
             && with > 0
             && with * frames >= of_source * all;
         let measured = Some("CEA-608/708".to_string());

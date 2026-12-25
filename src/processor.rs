@@ -2026,9 +2026,12 @@ fn process_file_inner(
 
     // A copy needs no encoder. The answer can change until the encode starts,
     // and is asked again there.
-    let mut by_card = (!config.encoding.hardware_encoder.is_off() && !probe_data.keep_video)
-        .then(|| runner.card(tools, config, profile));
-    probe_data.card = by_card.clone().and_then(Result::ok).unwrap_or_default();
+    let ask_the_card = |src: &mut probe::ProbeData| {
+        let said = (!config.encoding.hardware_encoder.is_off() && !src.keep_video).then(|| runner.card(tools, config, profile));
+        src.card = said.clone().and_then(Result::ok).unwrap_or_default();
+        said
+    };
+    let mut by_card = ask_the_card(&mut probe_data);
     let card_is_free = runner.card_is_free();
 
     // Resume the count a crash-recovered record carries (handoff #8):
@@ -2387,6 +2390,7 @@ fn process_file_inner(
         if !validation_ok && probe_data.keep_video {
             encode_after_all(&validation_error);
             probe_data.keep_video = false;
+            by_card = ask_the_card(&mut probe_data);
             keep_picture = Some(Err(validation_error));
             continue;
         }
@@ -2483,12 +2487,27 @@ fn process_file_inner(
                 let why = found.map_or_else(|| "QC".to_string(), |f| f.code.clone());
                 encode_after_all(&why);
                 probe_data.keep_video = false;
+                by_card = ask_the_card(&mut probe_data);
                 keep_picture = Some(Err(why));
                 continue;
             }
             if !qc_report.passed && !probe_data.card.is_off() {
                 let found = qc_report.findings.iter().find(|f| f.severity == identity::Severity::Error);
                 let why = found.map_or_else(|| "QC".to_string(), |f| f.code.clone());
+                encode_after_all(&why);
+                probe_data.card = card::Card::Off;
+                by_card = Some(Err(why));
+                continue;
+            }
+            let all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path);
+            // As above: what a stop cut short is not a finding.
+            if stop_now() {
+                return Processed::Done;
+            }
+            // Not every card carries them over, and libx264 does.
+            let captions_lost = all_lost.iter().any(|f| f.code == "captions_broken");
+            if captions_lost && !probe_data.card.is_off() && captions::can_stay_whole(&probe_data) {
+                let why = "captions_broken".to_string();
                 encode_after_all(&why);
                 probe_data.card = card::Card::Off;
                 by_card = Some(Err(why));
@@ -2511,11 +2530,6 @@ fn process_file_inner(
                     ..identity::ValidationFinding::info("not_encoded_on_card", "The picture was encoded with libx264 and not on the graphics card")
                 },
             }));
-            let all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path);
-            // As above: what a stop cut short is not a finding.
-            if stop_now() {
-                return Processed::Done;
-            }
             for lost in all_lost {
                 qc_report.warnings_count += usize::from(lost.severity == identity::Severity::Warning);
                 qc_report.findings.push(lost);
@@ -5304,6 +5318,8 @@ mod tests {
         /// Whether Aether is off air.
         free: std::sync::Arc<std::sync::atomic::AtomicBool>,
         queue: jobs::JobQueue,
+        /// Whether the service goes on.
+        running: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// What each run was asked to encode with.
         runs: std::sync::Arc<std::sync::Mutex<Vec<card::Card>>>,
     }
@@ -5312,11 +5328,16 @@ mod tests {
     enum OnTheCard {
         /// libx264 in its place: a file as it has to be.
         Good,
+        /// As good, but for the check that it starts fast.
+        SlowStart,
+        /// As good, without the captions in the picture.
+        LosesCaptions,
         Fails,
         /// It says that all is well, and the file is not one of ours.
         WrongFile,
         AetherGoesOnAir,
         Cancelled,
+        Stopped,
         NotFreeAnyMore,
         NeverTested,
     }
@@ -5345,13 +5366,30 @@ mod tests {
                     active_pids.clone(), audio_policy, measured_loudness,
                 )
             };
-            if self.what == OnTheCard::Good {
+            let spoil: Option<&[&str]> = match self.what {
+                OnTheCard::Good => Some(&[]),
+                OnTheCard::SlowStart => Some(&["-video_track_timescale", "1000"]),
+                OnTheCard::LosesCaptions => Some(&["-video_track_timescale", "1000", "-movflags", "+faststart", "-bsf:v", "filter_units=remove_types=6"]),
+                _ => None,
+            };
+            if let Some(how) = spoil {
                 let real = RealTranscodeRunner { alone: std::sync::Arc::new(|| true), card_is_free: std::sync::Arc::new(|| true) };
-                return plain(card::Card::Off, &real);
+                let done = plain(card::Card::Off, &real);
+                assert!(done.success, "{:?}", done.stderr_tail);
+                if !how.is_empty() && !source_probe.card.is_off() {
+                    let spoilt = output_path.with_extension("spoilt.mp4");
+                    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+                    assert!(cmd.args(["-v", "error", "-i"]).arg(output_path).args(["-c", "copy"]).args(how).arg(&spoilt).status().unwrap().success());
+                    std::fs::rename(&spoilt, output_path).unwrap();
+                }
+                return done;
             }
             let written = plain(card::Card::Off, &AfterEncode(Box::new(|| {})));
             if source_probe.card.is_off() || self.what == OnTheCard::WrongFile {
                 return written;
+            }
+            if self.what == OnTheCard::Stopped {
+                self.running.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             if matches!(self.what, OnTheCard::AetherGoesOnAir | OnTheCard::Cancelled) {
                 // A process that would go on for much longer than the test.
@@ -5397,8 +5435,17 @@ mod tests {
         let tools = tools.unwrap_or_else(|| stub_tools(&root.join("tools")));
         let runs = std::sync::Arc::default();
         let free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(what != OnTheCard::NotFreeAnyMore));
-        let runner = OnCard { what, free, queue: queue.clone(), runs: std::sync::Arc::clone(&runs) };
-        one_job(&queue, &pool, &cfg, tools, &src, runner, Measurer(Box::new(|| Ok(None)))).await;
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runner = OnCard { what, free, queue: queue.clone(), running: running.clone(), runs: std::sync::Arc::clone(&runs) };
+        let (q, p, c) = (queue.clone(), pool.clone(), cfg.clone());
+        tokio::task::spawn_blocking(move || {
+            process_file_sync_with_runner_and_measurer(
+                &q, &tools, Path::new(&c.paths.target_folder), &src, &c, &p, Default::default(), None, &runner,
+                &Measurer(Box::new(|| Ok(None))), std::sync::Arc::new(move || running.load(std::sync::atomic::Ordering::SeqCst)),
+            );
+        })
+        .await
+        .unwrap();
 
         let job = queue.all().remove(0);
         let left: Vec<_> = walk(Path::new(&cfg.paths.target_folder))
@@ -5440,26 +5487,40 @@ mod tests {
         }
         let (phase, _, runs, said) = on_card(OnTheCard::Cancelled, None, None).await;
         assert_eq!((phase, runs, said), (jobs::JobPhase::Cancelled, vec![Nvenc], None));
+        let (phase, _, runs, said) = on_card(OnTheCard::Stopped, None, None).await;
+        assert_ne!(phase, jobs::JobPhase::Completed);
+        assert_eq!((runs, said), (vec![Nvenc], None));
         assert!(started.elapsed().as_secs() < 50, "the encode on the card was left to end by itself");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
+    #[ignore = "needs FFmpeg and the sample files: set PLAYOUT_TEST_FFMPEG and PLAYOUT_TEST_FATE to their folders and pass --include-ignored"]
     async fn a_good_file_of_the_card_is_kept() {
         let bin = std::path::PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
         let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let tools = bootstrap::ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
         let film = std::env::temp_dir().join(format!("pt-card-{}.mov", Uuid::new_v4()));
+        let sample = std::path::PathBuf::from(std::env::var_os("PLAYOUT_TEST_FATE").expect("the sample files")).join("Closedcaption_rollup.m2v");
         let ok = std::process::Command::new(&tools.ffmpeg)
-            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=8", "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-v", "error", "-stream_loop", "3", "-r", "25", "-i"])
+            .arg(&sample)
+            .args(["-vf", "bwdif=mode=send_frame:deint=all", "-c:v", "libx264", "-preset", "ultrafast"])
             .arg(&film)
             .status()
             .unwrap();
         assert!(ok.success());
-        let (phase, attempt, runs, said) = on_card(OnTheCard::Good, Some(tools), Some(&film)).await;
+        let not = |why: &str| ("not_encoded_on_card".to_string(), Some(why.to_string()));
+        for (what, wanted) in [
+            (OnTheCard::Good, ("encoded_on_card".to_string(), Some("NVENC".to_string()))),
+            (OnTheCard::SlowStart, not("missing_faststart")),
+            (OnTheCard::LosesCaptions, not("captions_broken")),
+        ] {
+            let (phase, attempt, runs, said) = on_card(what, Some(tools.clone()), Some(&film)).await;
+            assert_eq!((phase, attempt), (jobs::JobPhase::Completed, 1), "{what:?}");
+            assert_eq!(said, Some(wanted), "{what:?}");
+            assert_eq!(runs.len(), if what == OnTheCard::Good { 1 } else { 2 }, "{what:?}");
+        }
         std::fs::remove_file(&film).unwrap();
-        assert_eq!((phase, attempt, runs), (jobs::JobPhase::Completed, 1, vec![card::Card::Nvenc]));
-        assert_eq!(said, Some(("encoded_on_card".into(), Some("NVENC".into()))));
     }
 
     fn walk(dir: &Path) -> Vec<std::path::PathBuf> {

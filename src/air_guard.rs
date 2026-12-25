@@ -79,6 +79,8 @@ struct State {
     last_hint: Option<Instant>,
     /// By this run of the service, and not only read back from the last one.
     heard_in_this_run: bool,
+    /// What the last run saved did not read.
+    saved_is_lost: bool,
     applied: Option<Limits>,
     cpu_refused: Option<String>,
 }
@@ -98,6 +100,7 @@ impl AirGuard {
                 heard: None,
                 last_hint: None,
                 heard_in_this_run: false,
+                saved_is_lost: false,
                 applied: None,
                 cpu_refused: None,
             })),
@@ -125,8 +128,22 @@ impl AirGuard {
                 st.last_hint = Some(Instant::now());
                 self.enforce(&mut st);
             }
-            Err(e) => tracing::warn!("Saved on-air state is not readable, ignored: {}", e),
+            Err(e) => {
+                tracing::warn!("Saved on-air state is not readable, ignored: {}", e);
+                self.saved_is_lost();
+            }
         }
+    }
+
+    /// Something may have been saved, and nobody knows what.
+    pub fn saved_is_lost(&self) {
+        self.state.lock().saved_is_lost = true;
+    }
+
+    /// Whether this is surely a computer where no Aether ever reported.
+    pub fn is_without_aether(&self) -> bool {
+        let st = self.state.lock();
+        st.heard.is_none() && !st.saved_is_lost
     }
 
     /// The state to save, for [`Self::restore`].
@@ -632,12 +649,17 @@ mod tests {
         let (g, _, _) = guard(false);
         let t0 = Instant::now();
         assert!(!g.off_air_at(t0), "never heard: the Aether of an older version");
+        assert!(g.is_without_aether());
         assert!(g.aether_is_not_known_on_air(), "which is enough for the full profile");
         g.hint_at(hint(false, None), false, t0);
         assert!(!g.off_air_at(t0), "another computer");
         assert_eq!(g.status_at(t0)["heard"], false);
         let (_, news) = g.hint_at(hint(false, None), true, t0);
         assert!(news && g.status_at(t0)["heard"] == true);
+        assert!(!g.is_without_aether());
+        let broken = AirGuard::new(Slots::default(), Box::new(|_| Ok(())));
+        broken.restore("{ not what was saved");
+        assert!(!broken.is_without_aether(), "nobody knows is not never");
         assert!(g.off_air_at(t0 + Duration::from_secs(14)));
         assert!(!g.off_air_at(t0 + Duration::from_secs(15)), "gone");
         g.hint_at(hint(true, None), true, t0);

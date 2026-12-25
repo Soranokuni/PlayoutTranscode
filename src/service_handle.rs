@@ -1000,7 +1000,7 @@ impl ServiceHandle {
     /// and is still there. `without_aether`: also where none ever reported.
     pub fn card_is_free(&self, without_aether: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
         let guard = self.air_guard.clone();
-        Arc::new(move || guard.aether_is_off_air() || (without_aether && !guard.was_ever_heard()))
+        Arc::new(move || guard.aether_is_off_air() || (without_aether && guard.is_without_aether()))
     }
 }
 

@@ -169,11 +169,15 @@ pub async fn run_service(
     if let Err(e) = crate::child::try_cpu_share() {
         tracing::warn!("The CPU share of FFmpeg cannot be limited here ({}): every encode keeps to the threads of the settings", e);
     }
+    crate::card::sweep();
     service_handle.air_guard.configure(&app_config.air_guard);
     match db::meta_get(&pool, db::META_AIR_GUARD).await {
         Ok(Some(saved)) => service_handle.air_guard.restore(&saved),
         Ok(None) => {}
-        Err(e) => tracing::error!("Could not read the saved on-air state: {}", e),
+        Err(e) => {
+            tracing::error!("Could not read the saved on-air state: {}", e);
+            service_handle.air_guard.saved_is_lost();
+        }
     }
     match db::meta_get(&pool, db::META_QUEUE_PAUSED).await {
         Ok(Some(since)) if !since.is_empty() => {
