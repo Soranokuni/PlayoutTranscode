@@ -146,6 +146,9 @@ pub struct ProbeData {
     /// picture as it is.
     #[serde(skip)]
     pub keep_video: bool,
+    /// For a source only: what encodes its picture.
+    #[serde(skip)]
+    pub card: crate::card::Card,
     /// Kind and language of each subtitle stream. None of them is encoded.
     #[serde(skip)]
     pub subtitles: Vec<String>,
@@ -572,6 +575,7 @@ pub fn probe_media(tools: &ToolPaths, input_path: &Path) -> Result<ProbeData, St
         idet: None,
         ffmpeg_caps: None,
         keep_video: false,
+        card: crate::card::Card::Off,
         subtitles: subtitles_from(&parsed.streams),
         anc_streams: parsed
             .streams

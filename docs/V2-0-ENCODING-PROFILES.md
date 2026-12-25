@@ -56,6 +56,7 @@ rate* is the field rate of interlaced material and the frame rate
 | `captions_kept` | info: CEA-608/708 inside the picture is in the output, frame for frame |
 | `captions_unchecked` | warning: the captions of the source or of the output could not be read (`measured` says which kind), so nobody knows whether some were lost |
 | `ancillary_dropped` | info: SMPTE 436M data was not carried over; no captions in the first 20 s nor in 20 s from the middle |
+| `encoded_on_card`, `not_encoded_on_card` | info, only with `hardware_encoder`: `measured` has the card, or why libx264 did it |
 | `video_copied`, `video_not_copied` | info, only with `copy_conforming_video`: the picture was kept, or `measured` says why it was encoded |
 
 **Keeping the picture** (`[encoding] copy_conforming_video`, off by default, only in `config.toml`: `PUT /api/config` passes over it; `src/conform.rs`): `-c:v copy` for a file that is already what this encoder makes. The sound always goes through the chain above, so its level, channels and length are those of a normal encode. All of these have to hold, and anything else, a failed step included, means a normal encode:
@@ -66,6 +67,12 @@ rate* is the field rate of interlaced material and the frame rate
 - An IDR picture every 50 frames and nowhere else, counted in the NAL units. ffprobe marks the keyframes of an open GOP like those of a closed one. No other frame is marked as a keyframe: a seek would go there.
 - Average rate up to the profile's `maxrate`, and no GOP above `maxrate` x 2 s + `bufsize`.
 - Afterwards the source and the copy are decoded whole: the same frames, at the same times, all flagged with the same scan, without a complaint of the decoder. A copy that then fails QC is encoded as well before there is a verdict.
+
+**Encoding on a graphics card** (`[encoding] hardware_encoder`, off by default, only in `config.toml`; `src/card.rs`): `nvenc`, `qsv` or `amf` for profiles A and C. 1080i stays with libx264.
+
+- **The test comes first.** `POST /api/v2/hardware-test` encodes 8 s from the middle of up to three finished 25p films on the card and with libx264, for each profile. It passes when VMAF is at most 1 below libx264 on average and 3 below in the worst hundredth of the frames, and when the file is built like ours (every point of the list above). The verdict holds for this computer, its card and driver, this FFmpeg and these settings; when one changes, a new test is needed. It is kept in `<data>/hardware-test.json`. `GET` on the same address says what is used and why not.
+- **Never beside CasparCG.** The card is used only while Aether reports that it is off air (`host-hint`). When it goes on air, the encode on the card is killed within a fraction of a second and libx264 starts from the beginning, with the limits of `host-hint`. Silence counts as on air. `hardware_without_aether = true` is for a computer without CasparCG.
+- **Each file is checked.** After the encode the structure is checked again, then the usual QC runs, and captions that libx264 would have kept have to be there. When the card fails, or the file is not right, libx264 makes it; that costs no attempt.
 
 Baseline: commit `f1b86cc5428b02b3cb24762598b0a4909e5d599d` (`main`).
 Reference code: `src/profiles.rs`, `src/encoder.rs`, `src/processor.rs`, `src/probe.rs`, `src/config.rs`.

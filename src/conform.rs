@@ -183,9 +183,11 @@ fn timing(log: &str, frames: u64, maxrate: u64, bufsize: u64) -> Result<(), Doub
     if let Some(at) = shown.iter().enumerate().position(|(n, pts)| !is_at(*pts, n)) {
         return doubt(format!("frame {at} is not at {} ms", at as i64 * FRAME_MS));
     }
-    let average = sizes.iter().sum::<u64>() * 25 / frames;
-    if average > maxrate {
-        return doubt(format!("{average} bit/s"));
+    // As for each GOP below: the encoder may empty the buffer once on top of the
+    // rate, which in a short file is more than the rate on average.
+    let all = sizes.iter().sum::<u64>();
+    if all > maxrate * frames / 25 + bufsize {
+        return doubt(format!("{} bit/s", all * 25 / frames));
     }
     let most = maxrate * GOP / 25 + bufsize;
     match sizes.chunks(GOP as usize).map(|g| g.iter().sum::<u64>()).position(|bits| bits > most) {
@@ -839,9 +841,9 @@ mod tests {
         assert!(ok("").is_err());
         assert!(ok(&(packets(120, |_, _, _| {}) + "[h264 @ 0x1] missing picture in access unit\n")).is_err());
 
-        // 100 kB a frame are 20 Mbit/s.
+        // 100 kB a frame are 20 Mbit/s, and 120 of them may be 30 Mbit more.
         assert_eq!(ok(&packets(120, |_, _, size| *size = 100_000)), Ok(()));
-        assert!(ok(&packets(120, |_, _, size| *size = 100_100)).unwrap_err().contains("bit/s"));
+        assert!(ok(&packets(120, |_, _, size| *size = 131_300)).unwrap_err().contains("bit/s"));
         // One GOP takes 2 s at the most and the buffer: 70 Mbit.
         let peak = |bits: i64| packets(120, move |n, _, size| *size = if n == 60 { bits / 8 } else { 0 });
         let gently = |log: &str| timing(log, 120, 20_000_000, 30_000_000);

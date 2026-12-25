@@ -995,6 +995,15 @@ fn spawn_reaper(
     });
 }
 
+impl ServiceHandle {
+    /// Whether CasparCG is known not to need the graphics card: Aether says so,
+    /// and is still there. `without_aether`: also where none ever reported.
+    pub fn card_is_free(&self, without_aether: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let guard = self.air_guard.clone();
+        Arc::new(move || guard.aether_is_off_air() || (without_aether && guard.is_without_aether()))
+    }
+}
+
 /// Whether a job that is alone may take every core. If Aether goes on air
 /// meanwhile, the CPU share holds for the running encode too.
 fn may_take_every_core(
@@ -1088,12 +1097,13 @@ fn dispatch_one(
 
         // More threads than the settings give, only where no other job needs
         // them.
-        let alone_gate = gate.clone();
+        let (alone_gate, card_gate) = (gate.clone(), gate.clone());
         let profile = c.performance.profile;
         let runner = crate::processor::RealTranscodeRunner {
             alone: Arc::new(move || {
                 alone_gate.slots.quiet() && may_take_every_core(profile, &alone_gate.air_guard)
             }),
+            card_is_free: card_gate.card_is_free(c.encoding.hardware_without_aether),
         };
         // PL-02. The processor used to have no idea the service was stopping:
         // a stop killed ffmpeg, the processor read that as a retryable

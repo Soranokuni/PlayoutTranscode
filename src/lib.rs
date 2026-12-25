@@ -11,6 +11,7 @@ pub mod analysis;
 pub mod app;
 pub mod bootstrap;
 pub mod captions;
+pub mod card;
 pub mod child;
 pub mod config;
 mod config_file;

@@ -5085,6 +5085,18 @@ pub async fn get_db_schema(pool: &SqlitePool) -> Result<Vec<DbTableSchema>, sqlx
     Ok(schemas)
 }
 
+/// Finished files that can be played, the newest first and each once.
+pub async fn newest_films(pool: &SqlitePool, most: i64) -> Result<Vec<std::path::PathBuf>, sqlx::Error> {
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT current_path FROM media_assets WHERE status = 'ready' AND parent_uuid IS NULL AND deleted_at IS NULL
+         GROUP BY current_path ORDER BY MAX(rowid) DESC LIMIT ?1",
+    )
+    .bind(most)
+    .fetch_all(pool)
+    .await?;
+    Ok(paths.into_iter().map(Into::into).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
