@@ -1,4 +1,4 @@
-use crate::{bootstrap, config, db, encoder, fingerprint, identity, jobs, probe, profiles};
+use crate::{bootstrap, config, conform, db, encoder, fingerprint, identity, jobs, probe, profiles};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1992,12 +1992,34 @@ fn process_file_inner(
         return Processed::Done;
     }
 
+    // Whether the picture can stay as it is, or why not. Reads the file to its
+    // end, unless the probe already says no.
+    let mut keep_picture = config.encoding.copy_conforming_video.then(|| {
+        queue.update(&job.id, |j| j.current_stage = "Checking the picture".into());
+        let kept = conform::check(tools, config, input_path, &probe_data, profile);
+        tracing::info!("{}: picture {:?}", input_path.display(), kept);
+        kept
+    });
+    probe_data.keep_video = matches!(keep_picture, Some(Ok(())));
+
     // Resume the count a crash-recovered record carries (handoff #8):
     // `recover_stale_jobs` charges the crashed run an attempt, and restarting
     // at 1 here meant a job that kept taking the service down was re-queued
     // for ever and never reached "attempts exhausted".
     let mut attempt = (job.attempt as usize).clamp(1, max_attempts);
     let mut last_error;
+
+    // A picture that was kept and should not have been costs time and no
+    // attempt: the file has not failed at anything.
+    let encode_after_all = |why: &str| {
+        tracing::warn!("Encoding the picture of {} after all: {}", input_path.display(), why);
+        publisher.cleanup_staging(&staged_output_path);
+        let _ = queue.transition(&job.id, jobs::JobPhase::Recoverable, Some("Encoding the picture".into()), |j| {
+            j.progress = 0.0;
+            j.current_frame = 0;
+            j.current_time_ms = 0;
+        });
+    };
 
     while attempt <= max_attempts {
         publisher.cleanup_staging(&staged_output_path);
@@ -2278,10 +2300,29 @@ fn process_file_inner(
             }
         }
 
+        let mut detected = result.detected.clone();
+        if validation_ok && probe_data.keep_video {
+            let look = config.performance.finds_black_silence_freeze();
+            let side_by_side = at_once() && crate::disk::reads_side_by_side(&staged_output_path);
+            match conform::same_pictures(tools, &probe_data, input_path, &staged_output_path, look, side_by_side) {
+                Ok(seen) => detected = detected.zip(seen).map(|(sound, picture)| sound.with_picture_of(picture)),
+                Err(why) => {
+                    validation_ok = false;
+                    validation_error = why;
+                }
+            }
+        }
+
         // A stop or a cancel ends the probe above, which says nothing about the
         // encode.
         if stop_now() {
             return Processed::Done;
+        }
+        if !validation_ok && probe_data.keep_video {
+            encode_after_all(&validation_error);
+            probe_data.keep_video = false;
+            keep_picture = Some(Err(validation_error));
+            continue;
         }
 
         if validation_ok {
@@ -2351,7 +2392,7 @@ fn process_file_inner(
             if stop_now() {
                 return Processed::Done;
             }
-            let qc_report = run_qc_evaluation(
+            let mut qc_report = run_qc_evaluation(
                 &output_probe,
                 &judged_source,
                 closed_gop_ok,
@@ -2361,6 +2402,22 @@ fn process_file_inner(
                 &audio_policy,
                 &validation_policy,
             );
+
+            if !qc_report.passed && probe_data.keep_video {
+                let found = qc_report.findings.iter().find(|f| f.severity != identity::Severity::Info);
+                let why = found.map_or_else(|| "QC".to_string(), |f| f.code.clone());
+                encode_after_all(&why);
+                probe_data.keep_video = false;
+                keep_picture = Some(Err(why));
+                continue;
+            }
+            qc_report.findings.extend(keep_picture.as_ref().map(|kept| match kept {
+                Ok(()) => identity::ValidationFinding::info("video_copied", "The picture is the one of the source, not encoded again"),
+                Err(why) => identity::ValidationFinding {
+                    measured: Some(why.clone()),
+                    ..identity::ValidationFinding::info("video_not_copied", "The picture was encoded: it was not exactly what this service makes")
+                },
+            }));
 
             let mezzanine_ok = qc_report.passed;
             // For the notifications: the first that kept it from being ready.
@@ -2538,7 +2595,7 @@ fn process_file_inner(
                 .and_then(|l| serde_json::to_string(&db::AssetLoudness { output_lufs, ..l.into() }).ok());
 
             // Within the length of the output, which is what the trims use too.
-            let analysis = result.detected.clone().map(|d| d.finish(duration_ms));
+            let analysis = detected.map(|d| d.finish(duration_ms));
             let analysis_json = analysis.as_ref().and_then(|a| serde_json::to_string(a).ok());
 
             let validation_report = identity::ValidationReport {
@@ -4864,6 +4921,211 @@ mod tests {
             pool.close().await;
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// Every stored verdict and every hold of a failed file hangs on this key.
+    #[test]
+    fn a_closed_switch_leaves_the_verdicts_alone() {
+        let mut cfg = config::AppConfig::default();
+        let json = serde_json::to_string(&cfg.encoding).unwrap();
+        assert!(json.ends_with(r#""probesize":"500M","analyzeduration":"500M"}"#), "{json}");
+        let off = qc_verdict_key("abc", &cfg);
+        cfg.encoding.copy_conforming_video = true;
+        assert_ne!(qc_verdict_key("abc", &cfg), off, "with it on, a failed file is heard again");
+    }
+
+    /// Runs one job to its end, in `cfg.paths`.
+    async fn one_job(
+        queue: &jobs::JobQueue,
+        pool: &SqlitePool,
+        cfg: &config::AppConfig,
+        tools: bootstrap::ToolPaths,
+        src: &Path,
+        runner: impl TranscodeRunner + Send + 'static,
+        measurer: impl probe::LoudnessMeasurer + 'static,
+    ) {
+        let (queue, pool, cfg, src) = (queue.clone(), pool.clone(), cfg.clone(), src.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let target = Path::new(&cfg.paths.target_folder);
+            process_file_sync_with_runner_and_measurer(
+                &queue, &tools, target, &src, &cfg, &pool, Default::default(), None, &runner, &measurer,
+                std::sync::Arc::new(|| true),
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn verdict_on_the_picture(pool: &SqlitePool) -> (String, String, Option<String>) {
+        let (status, report): (String, String) =
+            sqlx::query_as("SELECT status, qc_report_json FROM media_assets").fetch_one(pool).await.unwrap();
+        let report: identity::QcReport = serde_json::from_str(&report).unwrap();
+        let said = report.findings.iter().find(|f| f.code.starts_with("video_")).expect("it says what became of it");
+        assert_eq!(said.severity, identity::Severity::Info);
+        (status, said.code.clone(), said.measured.clone())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_picture_in_doubt_is_encoded_and_the_report_says_why() {
+        let (queue, pool, mut cfg, root) = adoption_fixture("doubt").await;
+        cfg.encoding.copy_conforming_video = true;
+        cfg.audio_policy = Some(config::AudioPolicy { mode: config::AudioMode::AnalyzeOnly, ..cfg.effective_audio_policy() });
+        let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
+        std::fs::write(&src, b"the source").unwrap();
+        let tools = stub_tools(&root.join("tools"));
+        one_job(&queue, &pool, &cfg, tools, &src, AfterEncode(Box::new(|| {})), Measurer(Box::new(|| Ok(None)))).await;
+        let (status, code, why) = verdict_on_the_picture(&pool).await;
+        assert_eq!((status.as_str(), code.as_str()), ("ready", "video_not_copied"));
+        assert!(why.unwrap().contains("sar"), "the probe does not say it");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The real FFmpeg, whose copies something happens to.
+    struct Spoils {
+        what: Spoil,
+        tools: bootstrap::ToolPaths,
+        other: std::path::PathBuf,
+        queue: jobs::JobQueue,
+        /// For each run, whether it kept the picture.
+        runs: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Spoil {
+        Nothing,
+        AnotherPicture,
+        NoFile,
+        /// The same pictures in a file that fails its QC.
+        SlowStart,
+        CancelInTheComparison,
+    }
+
+    impl TranscodeRunner for Spoils {
+        fn run_transcode(
+            &self,
+            tools: &bootstrap::ToolPaths,
+            config: &config::AppConfig,
+            input_path: &Path,
+            source_probe: &probe::ProbeData,
+            profile_id: profiles::ProfileId,
+            output_path: &Path,
+            metadata_uuid: &str,
+            progress_tx: std::sync::mpsc::Sender<encoder::EncodeProgress>,
+            job_id: &str,
+            active_pids: Option<crate::service_handle::ActivePids>,
+            audio_policy: &config::AudioPolicy,
+            measured_loudness: Option<&probe::MeasuredLoudness>,
+        ) -> encoder::EncodeResult {
+            self.runs.lock().unwrap().push(source_probe.keep_video);
+            let done = RealTranscodeRunner { alone: std::sync::Arc::new(|| true) }.run_transcode(
+                tools, config, input_path, source_probe, profile_id, output_path, metadata_uuid, progress_tx, job_id,
+                active_pids, audio_policy, measured_loudness,
+            );
+            assert!(done.success, "{:?} {:?}", done.error, done.stderr_tail);
+            if !source_probe.keep_video {
+                return done;
+            }
+            match self.what {
+                Spoil::Nothing => {}
+                Spoil::AnotherPicture => drop(std::fs::copy(&self.other, output_path).unwrap()),
+                Spoil::NoFile => std::fs::remove_file(output_path).unwrap(),
+                Spoil::SlowStart => {
+                    let slow = output_path.with_extension("slow.mp4");
+                    let mut cmd = std::process::Command::new(&self.tools.ffmpeg);
+                    let args = ["-c", "copy", "-video_track_timescale", "1000"];
+                    assert!(cmd.args(["-v", "error", "-i"]).arg(output_path).args(args).arg(&slow).status().unwrap().success());
+                    std::fs::rename(&slow, output_path).unwrap();
+                }
+                Spoil::CancelInTheComparison => {
+                    let (queue, id) = (self.queue.clone(), job_id.to_string());
+                    std::thread::spawn(move || {
+                        while queue.get(&id).unwrap().phase != jobs::JobPhase::Validating {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        queue.request_cancel(&id).unwrap();
+                    });
+                }
+            }
+            done
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
+    async fn a_copy_that_went_wrong_becomes_an_encode() {
+        let bin = std::path::PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
+        let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let tools = bootstrap::ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
+        let made = std::env::temp_dir().join(format!("pt-copy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&made).unwrap();
+        let film = |name: &str, flip: &str| {
+            let to = made.join(name);
+            let filter = format!("setsar=1,format=yuv420p,{flip}setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+            let ok = std::process::Command::new(&tools.ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=12", "-f", "lavfi", "-i", "sine=d=12:r=48000"])
+                .args(["-vf", &filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "50", "-keyint_min", "50"])
+                .args(["-sc_threshold", "0", "-x264-params", "open-gop=0", "-level", "4.2", "-profile:v", "high", "-bf", "2"])
+                .args(["-video_track_timescale", "1000", "-c:a", "aac", "-movflags", "+faststart"])
+                .arg(&to)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            to
+        };
+        let (good, other) = (film("good.mp4", ""), film("other.mp4", "hflip,"));
+
+        for what in [Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison] {
+            let (queue, pool, mut cfg, root) = adoption_fixture("copy").await;
+            cfg.encoding.copy_conforming_video = true;
+            cfg.encoding.preset = "ultrafast".into();
+            cfg.performance.analysis = config::Switch::On;
+            let src = Path::new(&cfg.paths.watch_folder).join("clip.mp4");
+            std::fs::copy(&good, &src).unwrap();
+            let runs = std::sync::Arc::default();
+            let runner = Spoils {
+                what, tools: tools.clone(), other: other.clone(), queue: queue.clone(), runs: std::sync::Arc::clone(&runs),
+            };
+            one_job(&queue, &pool, &cfg, tools.clone(), &src, runner, probe::RealLoudnessMeasurer).await;
+
+            let job = queue.all().remove(0);
+            let runs = runs.lock().unwrap().clone();
+            let left: Vec<_> = walk(Path::new(&cfg.paths.target_folder))
+                .into_iter()
+                .filter(|f| f.to_string_lossy().contains(".tmp_"))
+                .collect();
+            assert!(left.is_empty(), "{what:?}: {left:?}");
+            if what == Spoil::CancelInTheComparison {
+                assert_eq!((job.phase, runs), (jobs::JobPhase::Cancelled, vec![true]));
+                let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap();
+                assert_eq!(rows, 0);
+            } else {
+                assert_eq!((job.phase, job.attempt), (jobs::JobPhase::Completed, 1), "{what:?} {:?}", job.error);
+                let (status, code, why) = verdict_on_the_picture(&pool).await;
+                println!("{what:?}: {code} {why:?}");
+                let copied = what == Spoil::Nothing;
+                assert_eq!(status, "ready", "{what:?}");
+                assert_eq!(code, if copied { "video_copied" } else { "video_not_copied" });
+                assert_eq!(runs, if copied { vec![true] } else { vec![true, false] });
+                if what == Spoil::SlowStart {
+                    assert_eq!(why.as_deref(), Some("missing_faststart"));
+                }
+                let found: Option<String> = sqlx::query_scalar("SELECT analysis_json FROM media_assets").fetch_one(&pool).await.unwrap();
+                assert!(found.is_some(), "{what:?}");
+            }
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.path().is_dir() { out.extend(walk(&e.path())) } else { out.push(e.path()) }
+        }
+        out
     }
 
     /// Two identical files that come together, from two folders, the second one

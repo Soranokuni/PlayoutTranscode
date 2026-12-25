@@ -489,6 +489,7 @@ impl Default for EncodingConfig {
             tune: default_tune(),
             probesize: default_probesize(),
             analyzeduration: default_analyzeduration(),
+            copy_conforming_video: false,
         }
     }
 }
@@ -513,6 +514,13 @@ pub struct EncodingConfig {
     pub probesize: String,
     #[serde(default = "default_analyzeduration")]
     pub analyzeduration: String,
+    /// Keep the picture of a file that is already what the encoder would make
+    /// (`conform.rs`). The sound is made again either way.
+    ///
+    /// Left out while it is off: `processor::qc_verdict_key` is a hash of all of
+    /// these, and a new key would encode every failed file once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_conforming_video: bool,
 }
 
 /// `medium`, chosen in slice 6a over `slow`. Measured on five station clips
@@ -1164,6 +1172,7 @@ impl Default for AppConfig {
                 tune: "film".into(),
                 probesize: "500M".into(),
                 analyzeduration: "500M".into(),
+                copy_conforming_video: false,
             },
             profile_a: ProfileConfig::profile_a_default(),
             profile_b: ProfileConfig::profile_b_default(),
@@ -1313,6 +1322,7 @@ impl AppConfig {
                     "tune",
                     "probesize",
                     "analyzeduration",
+                    "copy_conforming_video",
                 ],
             ),
             ("profile_a", &["enabled", "crf", "maxrate", "bufsize"]),

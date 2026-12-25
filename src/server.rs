@@ -2237,6 +2237,7 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "tune": config.encoding.tune,
             "probesize": config.encoding.probesize,
             "analyzeduration": config.encoding.analyzeduration,
+            "copy_conforming_video": config.encoding.copy_conforming_video,
             // Read-only derived values for the config UI:
             "effective_threads_per_encode": per_encode_threads,
             "effective_total_threads": total_threads,

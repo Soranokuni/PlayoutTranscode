@@ -80,6 +80,8 @@ export function uptime(ms: number): string {
 
 const STAGES: [RegExp, Parameters<typeof t>[0]][] = [
   [/^Queued$/, 'stage.queued'],
+  [/^Checking the picture$/, 'stage.checkPicture'],
+  [/^Encoding the picture$/, 'stage.encodeAfterAll'],
   [/^Waiting for a free slot$/, 'stage.waitSlot'],
   [/^Waiting: the same file/, 'stage.waitSame'],
   [/^Re-queued \(service stopped\)/, 'stage.requeuedStop'],
