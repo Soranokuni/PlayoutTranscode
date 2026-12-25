@@ -81,6 +81,7 @@ export interface AssetRecord {
   trim_in_ms: number
   trim_out_ms: number
   rating: string
+  tp?: string
   status: string
   display_name: string
   virtual_folder: string
@@ -794,10 +795,12 @@ export function useEventStream() {
     deleteFile: boolean,
     /** Refused when somebody has taken it out of the bin meanwhile. */
     onlyBinned = false,
+    /** The operator was told that a clip played this file a short time ago. */
+    alsoIfReplaced = false,
   ): Promise<{ success: boolean; mediaRemoved: boolean; warnings: string[]; error?: string }> {
     try {
       const r = await apiFetchDestructive(
-        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false') + (onlyBinned ? '&only_binned=true' : ''),
+        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false') + (onlyBinned ? '&only_binned=true' : '') + (alsoIfReplaced ? '&confirm_replaced=true' : ''),
         { method: 'DELETE' },
       )
       const parsed = await readJson<{ media_removed: boolean; warnings: string[]; cleanup_failures: string[] }>(r)

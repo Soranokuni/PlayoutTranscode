@@ -5,11 +5,18 @@ import type { AssetRecord } from '../composables/useEventStream'
 export const clipName = (a: AssetRecord) => a.display_name || a.uuid.slice(0, 8)
 
 /** `rating` is `age|TP|type|advisories`, all but the first optional. */
-const mark = (a: AssetRecord, n: number) => (a.rating ?? '').split('|')[n]?.trim() ?? ''
+type Marked = { rating?: string; tp?: string }
+const mark = (a: Marked, n: number) => (a.rating ?? '').split('|')[n]?.trim() ?? ''
 
-export function ageOf(a: AssetRecord): string {
+export function ageOf(a: Marked): string {
   const age = mark(a, 0).toUpperCase()
   return age === 'NONE' ? '' : age
+}
+
+/** Product placement, where Aether has marked it. */
+export function tpOf(a: Marked): string {
+  const tp = (a.tp || mark(a, 1)).trim()
+  return /^none$/i.test(tp) ? '' : tp
 }
 
 export function typeOf(a: AssetRecord): ContentType | undefined {

@@ -6,10 +6,23 @@
     :detail="detail"
     :confirm-label="t(asked?.kind === 'trash' ? 'lib.remove' : asked?.kind === 'purge' ? 'lib.askPurgeOk' : 'bin.emptyOk')"
     :busy="working"
+    :blocked="!looked || !asked?.clips.length || (!!replacedAt && !sure)"
     @cancel="cancel"
     @confirm="confirm"
   >
     <template #extra>
+      <div v-if="replacedAt" class="notice-box red replaced">
+        <b>{{ t('replace.purge', { ago: ago(replacedAt) }) }}</b>
+        <ul>
+          <li>{{ t('replace.purgeUndo') }}</li>
+          <li>{{ t('replace.purgeAir') }}</li>
+        </ul>
+      </div>
+      <div v-if="staying.length" class="notice-box amb replaced">
+        <b>{{ t('replace.stay', { n: staying.length }) }}</b>
+        <p v-for="c in staying.slice(0, 3)" :key="c.uuid">{{ t('replace.stayOne', { name: c.name, ago: ago(c.at) }) }}</p>
+        <p>{{ t('replace.stayWhy') }}</p>
+      </div>
       <p v-if="use === null" class="muted" role="status">{{ t('use.asking') }}</p>
       <template v-else-if="use.used.length">
         <p class="warn-text">
@@ -33,6 +46,10 @@
           <em v-if="asked.clips[0]!.shared">{{ t('lib.fileKept', { n: asked.clips[0]!.shared }) }}</em>
         </span>
       </label>
+      <label v-if="replacedAt" class="also">
+        <input v-model="sure" type="checkbox" />
+        <span>{{ t('replace.sure') }}</span>
+      </label>
       <p v-if="asked?.kind === 'purge'" class="mono small muted file">{{ asked.clips[0]!.path }}</p>
       <ul v-if="asked?.kind === 'empty'" class="small muted names">
         <li v-for="c in asked.clips" :key="c.uuid" class="cut" :title="c.name">{{ c.name }}</li>
@@ -53,7 +70,7 @@ import ConfirmDialog from '../ConfirmDialog.vue'
 import { call } from '../../api/call'
 import { t } from '../../i18n'
 import { clipName } from '../../lib/clips'
-import { bytes, when } from '../../lib/format'
+import { ago, bytes, when } from '../../lib/format'
 import { toast } from '../../lib/toast'
 import { useStream, type AssetRecord } from '../../composables/useEventStream'
 
@@ -79,6 +96,13 @@ const { assets, trashAsset, purgeAsset, refreshAsset } = useStream()
 const asked = ref<{ kind: Kind; clips: Doomed[]; bytes: number | null } | null>(null)
 const alsoFile = ref(false)
 const use = ref<InUse | null>(null)
+/** The files that clips played until a short time ago, and since when not. */
+const recent = ref(new Map<string, string>())
+const replacedAt = computed(() => (asked.value?.kind === 'purge' ? recent.value.get(asked.value.clips[0]!.uuid) : undefined))
+const staying = ref<(Doomed & { at: string })[]>([])
+const sure = ref(false)
+/** Nothing goes before it is known what has to stay. */
+const looked = ref(true)
 const working = ref(false)
 const done = ref(0)
 
@@ -90,6 +114,10 @@ function ask(kind: Kind, clips: AssetRecord[]) {
   // Off each time: the choice that can be undone is the one a stray Return finds.
   alsoFile.value = false
   done.value = 0
+  sure.value = false
+  looked.value = kind === 'trash'
+  recent.value = new Map()
+  staying.value = []
   asked.value = {
     kind,
     bytes: null,
@@ -103,12 +131,27 @@ function ask(kind: Kind, clips: AssetRecord[]) {
   }
   void lookUp(asked.value)
   if (kind === 'empty') void weigh(asked.value)
+  if (kind !== 'trash') void lookBack(asked.value)
+}
+
+/** The service keeps these for a day: they may be on air, and undo needs them. */
+async function lookBack(about: NonNullable<typeof asked.value>) {
+  const r = await call<{ kept: { uuid: string; replaced_at: string }[] }>('/api/v2/recycle-bin/replaced')
+  if (asked.value !== about || working.value) return
+  looked.value = true
+  recent.value = new Map(r.data.kept?.map((k) => [k.uuid, k.replaced_at]))
+  if (about.kind !== 'empty') return
+  staying.value = about.clips.flatMap((c) => (recent.value.has(c.uuid) ? [{ ...c, at: recent.value.get(c.uuid)! }] : []))
+  if (!staying.value.length) return
+  about.clips = about.clips.filter((c) => !recent.value.has(c.uuid))
+  // That was the size of them all.
+  about.bytes = null
 }
 
 /** The folders may take seconds to answer, so the size comes when it comes. */
 async function weigh(about: NonNullable<typeof asked.value>) {
   const r = await call<{ bin: { assets: number; bytes: number | null } }>('/api/v2/overview')
-  if (r.data.bin?.assets === about.clips.length) about.bytes = r.data.bin.bytes
+  if (!staying.value.length && r.data.bin?.assets === about.clips.length) about.bytes = r.data.bin.bytes
 }
 /** The service takes this many in one question. */
 const MOST = 5000
@@ -131,18 +174,21 @@ const usedCount = computed(() => new Set(use.value?.used.map((u) => u.uuid)).siz
 const title = computed(() => {
   const a = asked.value
   if (!a) return ''
-  if (a.kind === 'empty') return t('bin.ask', { n: a.clips.length })
+  if (a.kind === 'empty') return a.clips.length ? t('bin.ask', { n: a.clips.length }) : t('replace.nothing')
+  if (replacedAt.value) return t('replace.askPurge')
   return t(a.kind === 'purge' ? 'lib.askPurge' : 'lib.askTrash', { name: a.clips[0]!.name })
 })
 const body = computed(() => {
   const a = asked.value
+  if (a?.kind === 'empty' && !a.clips.length) return ''
   if (a?.kind === 'empty') return a.bytes === null ? t('bin.askBody') : t('bin.askBodySize', { size: bytes(a.bytes) })
   return t(a?.kind === 'purge' ? 'lib.askPurgeBody' : 'lib.askTrashBody')
 })
 const detail = computed(() => {
   const a = asked.value
   if (a?.kind === 'trash') return t('lib.askTrashDetail')
-  if (a?.kind === 'purge') return a.clips[0]!.shared ? t('lib.askPurgeShared') : undefined
+  if (a?.kind === 'purge') return a.clips[0]!.shared ? t('lib.askPurgeShared') : replacedAt.value && a.clips[0]!.name
+  if (!a?.clips.length) return undefined
   return t('bin.askDetail')
 })
 
@@ -177,12 +223,13 @@ async function trash(c: Doomed) {
 }
 
 async function purge(c: Doomed, withFile: boolean) {
-  const r = await purgeAsset(c.uuid, withFile, c.binned)
+  const r = await purgeAsset(c.uuid, withFile, c.binned, sure.value)
+  if (r.error === 'recently_replaced') return void toast('warning', t('common.failed'), t('replace.keptNow'))
   if (r.error === 'not_in_bin') return void toast('warning', t('bin.spared'), c.name)
   if (!r.success) return void toast('error', t('common.failed'), r.error)
   // Never a plain "deleted" for a file that is still there.
   if (withFile && !r.mediaRemoved) toast('warning', t('lib.purgedKept'), r.warnings[0] || t('lib.purgedKeptWhy'))
-  else toast('success', t(r.mediaRemoved ? 'lib.purgedFile' : 'lib.purged'), c.name)
+  else toast('success', t(r.mediaRemoved ? 'lib.purgedFile' : 'lib.purged'), sure.value ? t('replace.purgeUndo') : c.name)
   await refreshAsset(c.uuid)
 }
 
@@ -196,6 +243,7 @@ async function empty(clips: Doomed[]) {
     if (stopped) break
     const r = await purgeAsset(c.uuid, true, true)
     if (r.error === 'not_in_bin') spared++
+    else if (r.error === 'recently_replaced') why = t('replace.keptNow')
     else if (!r.success) why = r.error ?? t('common.noAnswer')
     else {
       done.value++
@@ -216,6 +264,13 @@ defineExpose({ ask })
 <style scoped>
 ul {
   margin: var(--space-1) 0 0 var(--space-4);
+}
+.replaced {
+  margin-bottom: var(--space-3);
+}
+.replaced ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
 }
 .names {
   max-height: 140px;

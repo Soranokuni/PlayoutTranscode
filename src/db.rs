@@ -1780,7 +1780,10 @@ pub async fn preview_candidates(pool: &SqlitePool) -> Result<Vec<PreviewCandidat
     sqlx::query_as(
         "SELECT uuid, preview_due != 0 AS due, preview_tries AS tries FROM media_assets
          -- An unpublished row has no length, and its path is the source.
-         WHERE deleted_at IS NULL AND status IN ('ready', 'error')
+         -- In the bin, only the old file of a replacement: its picture is what one
+         -- looks at before taking it back.
+         WHERE (deleted_at IS NULL OR uuid IN (SELECT old_uuid FROM asset_replacements WHERE undone_at IS NULL))
+           AND status IN ('ready', 'error')
            AND duration_ms > 0 AND current_path != '' AND preview_tries < 3
            AND (previews_json IS NULL OR previews_json LIKE '%\"again\":true%'
                 OR thumb_ms IS NULL OR thumb_ms < trim_in_ms

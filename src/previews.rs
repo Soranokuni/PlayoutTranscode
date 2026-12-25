@@ -556,13 +556,19 @@ impl Worker {
         Ok(again.filter(|a| a.current_path == asset.current_path).map(|a| (a, reading)))
     }
 
+    /// Out of the bin as well: `preview_candidates` names some that are in it, and
+    /// one that is not found here would be named again at once, for ever.
     async fn row(&self, uuid: &str) -> Result<Option<MediaAsset>, Failure> {
-        db::find_by_uuid(&self.pool, uuid).await.map_err(no_answer)
+        db::find_by_uuid_raw(&self.pool, uuid).await.map_err(no_answer)
     }
 
     /// Black, silence and freeze of an old file, for the registry and its sidecar.
     async fn look_at(&self, uuid: &str, later: &Later) -> Result<(), Failure> {
         let Some((asset, reading)) = self.hold(uuid).await? else { return Ok(()) };
+        // Thrown away since it was listed: no reason for a whole decode.
+        if asset.deleted_at.is_some() {
+            return Ok(());
+        }
         let found = {
             let work = self.work(Path::new(""), false, &reading, &asset, |m, a| m.findings(a));
             tokio::pin!(work);
@@ -1729,6 +1735,17 @@ mod tests {
         jobs.broadcast("assets_changed", "{}");
         nothing_left().await;
         assert!(row("sound").await.thumb_ms.unwrap() >= 2_500);
+
+        // In the bin, only the old file of a replacement gets its picture.
+        db::trash_asset(&pool, "mute").await.unwrap();
+        db::clear_thumb(&pool, "mute").await.unwrap();
+        assert!(db::preview_candidates(&pool).await.unwrap().is_empty());
+        let sql = "INSERT INTO asset_replacements (asset_uuid, old_uuid, replaced_at, old_path, new_path, old_fingerprint, before_json, left_json)
+                   VALUES ('sound', 'mute', '2026-01-01T00:00:00Z', 'a', 'b', 1, '{}', '{}')";
+        sqlx::query(sql).execute(&*pool).await.unwrap();
+        jobs.broadcast("assets_changed", "{}");
+        nothing_left().await;
+        assert!(valid_thumb(&db::find_by_uuid_raw(&pool, "mute").await.unwrap().unwrap()).is_some());
 
         // Deleted while it is being read: a file of an hour takes a while.
         let hour = clip("long.mp4", true, 120);

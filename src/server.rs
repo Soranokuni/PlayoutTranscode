@@ -280,6 +280,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/play/{ticket}", get(crate::play::get_play))
         .route("/assets/{uuid}/replace", get(crate::replace::get_replacement).post(crate::replace::post_replace))
         .route("/assets/{uuid}/replace/undo", post(crate::replace::post_undo))
+        .route("/recycle-bin/replaced", get(crate::replace::get_kept_in_bin))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
         .route("/assets/{uuid}/restore", post(post_restore_asset))
         .route("/assets/{uuid}/purge", delete(delete_purge_asset))

@@ -27,7 +27,7 @@
       </div>
       <div class="scroll">
         <p v-if="!found.length" class="empty">{{ binned && !bin.known.value ? t('home.counting') : t(binned && !narrowed ? 'bin.none' : 'lib.empty') }}</p>
-        <ClipGrid v-else-if="view === 'cards'" :clips="found" :selected="open?.uuid" :of="listKey" @select="openClip" />
+        <ClipGrid v-else-if="view === 'cards'" :clips="found" :selected="open?.uuid" :of="listKey" @select="openClip" @menu="openMenu" />
         <ClipTable
           v-else
           :clips="found"
@@ -56,19 +56,26 @@
       @open="openClip"
       @again="again"
       @remove="remove"
+      @replace="replacer?.pick($event)"
+      @undo="replacer?.undo($event)"
+      @open-binned="(uuid) => show('bin', uuid)"
     />
     <p v-if="over" class="drop">{{ t('upload.drop') }}</p>
     <DeleteDialog ref="dialog" :bin="bin.clips.value" @done="onDeleted" />
+    <ReplaceDialog ref="replacer" @done="onDeleted" />
+    <CardMenu ref="menu" @replace="replacer?.pick($event)" @trash="remove('trash', $event)" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import SegControl from '../components/ui/SegControl.vue'
+import CardMenu from '../components/library/CardMenu.vue'
 import ClipDetail from '../components/library/ClipDetail.vue'
 import ClipGrid from '../components/library/ClipGrid.vue'
 import ClipTable from '../components/library/ClipTable.vue'
 import DeleteDialog from '../components/library/DeleteDialog.vue'
+import ReplaceDialog from '../components/library/ReplaceDialog.vue'
 import UploadPanel from '../components/library/UploadPanel.vue'
 import { t } from '../i18n'
 import { clipName, typeOf } from '../lib/clips'
@@ -80,6 +87,7 @@ import { setView, view } from '../lib/view'
 import { useBin } from '../composables/useBin'
 import { useBusy } from '../composables/useBusy'
 import { useClips } from '../composables/useClips'
+import { canReplace } from '../composables/useReplace'
 import { useStream, type AssetRecord } from '../composables/useEventStream'
 import { recallUploads, uploads, uploadsOpen as sending } from '../composables/useUploads'
 
@@ -192,6 +200,14 @@ const closeClip = () => {
 const { busy, run } = useBusy()
 const dialog = ref<InstanceType<typeof DeleteDialog> | null>(null)
 const remove = (kind: 'trash' | 'purge', clip: AssetRecord) => dialog.value?.ask(kind, [clip])
+const replacer = ref<InstanceType<typeof ReplaceDialog> | null>(null)
+const menu = ref<InstanceType<typeof CardMenu> | null>(null)
+function openMenu(clip: AssetRecord, e: MouseEvent) {
+  // What is in the bin has its own buttons.
+  if (clip.deleted_at) return
+  openClip(clip.uuid)
+  void menu.value?.open(clip, e, canReplace.value && !clip.parent_uuid && clip.status !== 'processing')
+}
 const restore = (clip: AssetRecord) => run(clip.uuid, () => clips.restore(clip))
 const again = (clip: AssetRecord) =>
   run(clip.uuid, async () => {

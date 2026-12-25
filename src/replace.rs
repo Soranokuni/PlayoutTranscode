@@ -531,6 +531,13 @@ pub async fn undo(pool: &SqlitePool, uuid: &str, dry_run: bool) -> Result<(serde
     }
     let answer = json!({ "applied": !dry_run, "asset_uuid": record.asset_uuid, "back_uuid": record.old_uuid });
     if dry_run {
+        let mut answer = answer;
+        let mut conn = pool.acquire().await.map_err(broken)?;
+        if let Some((asset, old, _)) = unchanged(&mut conn, &record).await.map_err(broken)? {
+            let of = |a: &MediaAsset| json!({ "duration_ms": a.duration_ms, "current_path": a.current_path });
+            answer["now"] = of(&asset);
+            answer["after"] = of(&old);
+        }
         return Ok((answer, Vec::new()));
     }
 
@@ -686,6 +693,21 @@ pub async fn recently_replaced(pool: &SqlitePool, path: &str) -> Result<bool, sq
     .await
 }
 
+/// What is in the recycle bin and stays there when that is emptied, and since
+/// when it is not played any more: those that [`recently_replaced`] keeps.
+async fn kept_in_bin(pool: &SqlitePool) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let since = (chrono::Utc::now() - chrono::Duration::hours(KEPT_HOURS)).to_rfc3339();
+    sqlx::query_as(
+        "SELECT m.uuid, MAX(COALESCE(r.undone_at, r.replaced_at)) FROM asset_replacements r
+           JOIN media_assets m ON m.current_path = CASE WHEN r.undone_at IS NULL THEN r.old_path ELSE r.new_path END
+          WHERE COALESCE(r.undone_at, r.replaced_at) > ?1 AND m.deleted_at IS NOT NULL
+          GROUP BY m.uuid ORDER BY m.uuid",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await
+}
+
 /// The asset that got another file instead of the one made of this source, when,
 /// and whether a person wants the source all the same.
 pub async fn replaced_source(
@@ -789,6 +811,12 @@ async fn finish(work: tokio::task::JoinHandle<Result<serde_json::Value, Refusal>
         Err(refuse(500, "internal_error"))
     })?;
     Ok(Json(answer).into_response())
+}
+
+pub(crate) async fn get_kept_in_bin(State(state): State<ServerState>) -> Result<Response, Refusal> {
+    let kept = kept_in_bin(&state.pool).await.map_err(broken)?;
+    let kept: Vec<_> = kept.into_iter().map(|(uuid, at)| json!({ "uuid": uuid, "replaced_at": at })).collect();
+    Ok(Json(json!({ "hours": KEPT_HOURS, "kept": kept })).into_response())
 }
 
 pub(crate) async fn get_replacement(

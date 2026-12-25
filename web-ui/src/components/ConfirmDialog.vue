@@ -23,7 +23,7 @@
         </div>
         <div class="dialog-foot">
           <button ref="cancelRef" class="btn" @click="$emit('cancel')">{{ t('common.cancel') }}</button>
-          <button class="btn btn--danger" :disabled="busy" @click="$emit('confirm')">
+          <button class="btn btn--danger" :disabled="busy || blocked" @click="$emit('confirm')">
             {{ busy ? t('common.working') : confirmLabel }}
           </button>
         </div>
@@ -33,9 +33,9 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, useId, watch } from 'vue'
+import { ref, useId } from 'vue'
+import { useModal } from '../composables/useModal'
 import { t } from '../i18n'
-import { keepFocusInside, placeOf, type Place } from '../lib/focus'
 
 const props = defineProps<{
   open: boolean
@@ -45,6 +45,8 @@ const props = defineProps<{
   detail?: string
   confirmLabel: string
   busy?: boolean
+  /** Something in `extra` has to be answered first. */
+  blocked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -56,47 +58,7 @@ const titleId = useId()
 const bodyId = useId()
 const cancelRef = ref<HTMLButtonElement | null>(null)
 const panelRef = ref<HTMLElement | null>(null)
-let opener: Place | null = null
-
-/**
- * Esc and Tab are handled at the document, not on the panel: the panel-level
- * `@keydown.esc` only fired while focus was inside it, so a click on the
- * backdrop's edge left Esc dead, and Tab walked straight out of the "modal"
- * into the page behind it.
- */
-function onKeydown(e: KeyboardEvent) {
-  if (!props.open) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    emit('cancel')
-    return
-  }
-  if (panelRef.value) keepFocusInside(e, panelRef.value)
-}
-
-// Focus lands on Cancel, never on the destructive button: a stray Return must
-// not be the thing that stops a bulk ingest. On close it goes back to the
-// control that opened the dialog, or to the row after the one that is gone.
-watch(
-  () => props.open,
-  async (open) => {
-    if (open) {
-      opener = placeOf(document.activeElement)
-      document.addEventListener('keydown', onKeydown)
-      await nextTick()
-      cancelRef.value?.focus()
-    } else {
-      document.removeEventListener('keydown', onKeydown)
-      const back = opener
-      opener = null
-      await nextTick()
-      back?.restore()
-    }
-  },
-  { immediate: true },
-)
-
-onUnmounted(() => document.removeEventListener('keydown', onKeydown))
+useModal(() => props.open, panelRef, () => cancelRef.value, () => emit('cancel'))
 </script>
 
 <style scoped>

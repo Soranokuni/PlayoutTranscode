@@ -11,6 +11,7 @@
       :title="clipName(c)"
       @focus="stop = c.uuid"
       @click="$emit('select', c.uuid)"
+      @contextmenu.prevent="$emit('menu', c, $event)"
     >
       <span class="shot">
         <MediaImage :path="c.analysis?.thumb" />
@@ -42,7 +43,7 @@ import { clock } from '../../lib/format'
 import type { AssetRecord } from '../../composables/useEventStream'
 
 const props = defineProps<{ clips: AssetRecord[]; selected?: string; /** Another list, not the same one changed. */ of: string }>()
-defineEmits<{ select: [uuid: string] }>()
+defineEmits<{ select: [uuid: string]; menu: [clip: AssetRecord, e: MouseEvent] }>()
 
 const typeLabel = (c: AssetRecord) => {
   const type = typeOf(c)
