@@ -1089,7 +1089,7 @@ mod tests {
         gone.abort();
         go_on.send(()).unwrap();
         for _ in 0..500 {
-            if t.at(&id).is_none() {
+            if t.at(&id).is_none() && t.uploads.0.busy.lock().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
