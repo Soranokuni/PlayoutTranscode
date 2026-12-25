@@ -1107,7 +1107,6 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         ("preview_due", "INTEGER", "0"),
         ("ingest_source", "TEXT", "NULL"),
         // See `check_bin_hold`.
-        ("bin_told_for", "TEXT", "NULL"),
         ("bin_released_for", "TEXT", "NULL"),
     ] {
         let sql = if default == "NULL" {
@@ -3969,8 +3968,7 @@ pub async fn store_source_sha256(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinHold {
     pub uuid: String,
-    /// The queue has said so before.
-    pub told: bool,
+    pub binned_at: String,
 }
 
 /// Is the clip of exactly these bytes in the recycle bin, and is it to stay
@@ -3981,10 +3979,9 @@ pub struct BinHold {
 ///
 /// `put_there`: when the file came to its place. After the clip went into the
 /// bin, somebody put it there again and wants it. `asked`: a person asked for
-/// it, which is remembered, so that a restart in the middle does not lose it.
-///
-/// Both marks hold the `deleted_at` they were made for. A clip that is restored
-/// and binned again starts anew.
+/// it. Either is remembered, so that a restart in the middle does not lose it,
+/// with the `deleted_at` it was for: a clip that is restored and binned again
+/// starts anew.
 pub async fn check_bin_hold(
     pool: &SqlitePool,
     fingerprint: i64,
@@ -3992,8 +3989,8 @@ pub async fn check_bin_hold(
     put_there: Option<chrono::DateTime<chrono::Utc>>,
     asked: bool,
 ) -> Result<Option<BinHold>, sqlx::Error> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT uuid, deleted_at, bin_told_for, bin_released_for FROM media_assets
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT uuid, deleted_at, bin_released_for FROM media_assets
           WHERE fingerprint = ?1 AND source_sha256 = ?2
             AND deleted_at IS NOT NULL AND parent_uuid IS NULL
           ORDER BY deleted_at DESC, rowid DESC LIMIT 1",
@@ -4002,7 +3999,7 @@ pub async fn check_bin_hold(
     .bind(source_sha256)
     .fetch_optional(pool)
     .await?;
-    let Some((uuid, deleted_at, told_for, released_for)) = row else {
+    let Some((uuid, deleted_at, released_for)) = row else {
         return Ok(None);
     };
     if released_for.as_ref() == Some(&deleted_at) {
@@ -4012,22 +4009,19 @@ pub async fn check_bin_hold(
         .zip(chrono::DateTime::parse_from_rfc3339(&deleted_at).ok())
         .is_some_and(|(there, binned)| there > binned);
     if asked || put_there_since {
-        sqlx::query("UPDATE media_assets SET bin_released_for = ?1 WHERE uuid = ?2 AND deleted_at = ?1")
-            .bind(&deleted_at)
-            .bind(&uuid)
-            .execute(pool)
-            .await?;
+        release_binned_source(pool, &uuid).await?;
         return Ok(None);
     }
-    if told_for.as_ref() == Some(&deleted_at) {
-        return Ok(Some(BinHold { uuid, told: true }));
-    }
-    sqlx::query("UPDATE media_assets SET bin_told_for = ?1 WHERE uuid = ?2 AND deleted_at = ?1")
-        .bind(&deleted_at)
-        .bind(&uuid)
+    Ok(Some(BinHold { uuid, binned_at: deleted_at }))
+}
+
+/// A person wants the source of this clip ingested, though it is in the bin.
+pub async fn release_binned_source(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_assets SET bin_released_for = deleted_at WHERE uuid = ?1")
+        .bind(uuid)
         .execute(pool)
         .await?;
-    Ok(Some(BinHold { uuid, told: false }))
+    Ok(())
 }
 
 /// What a watch-folder offer of a cancelled source should do.
@@ -6470,6 +6464,21 @@ mod tests {
         assert!(v.get("qc_report").is_none() && v.get("loudness").is_none(), "{v}");
         assert_eq!(qc_backfill_targets(&pool).await.unwrap(), vec![("bare".into(), "D:/target/b.mp4".into())]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a person put into the recycle bin is no leftover of an ingest.
+    #[tokio::test]
+    async fn the_cleanup_of_a_new_ingest_leaves_the_recycle_bin_alone() {
+        let (pool, dir) = setup_test_pool().await;
+        for uuid in ["binned", "leftover"] {
+            insert_processing(&pool, uuid, 77, Some("aa"), "D:/w/a.mov", uuid).await.unwrap();
+            mark_error(&pool, uuid).await.unwrap();
+        }
+        trash_asset(&pool, "binned").await.unwrap();
+        let out = purge_unusable_rows_by_fingerprint(&pool, 77, |_| true).await.unwrap();
+        assert_eq!((out.deleted, out.protected), (1, 0));
+        assert!(find_by_uuid_raw(&pool, "binned").await.unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

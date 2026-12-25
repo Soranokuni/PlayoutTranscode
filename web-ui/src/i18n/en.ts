@@ -220,7 +220,7 @@ export const en: Record<keyof typeof el, string> = {
   'error.held_after_cancel': 'You had cancelled it',
   'error.held_after_cancel.hint': 'So it did not start with the service. Ingest it now, or leave it.',
   'error.in_recycle_bin': 'In the recycle bin',
-  'error.in_recycle_bin.hint': 'So it was not ingested again. Restore it from there, or ingest the file again.',
+  'error.in_recycle_bin.hint': 'So it was not ingested again. Restore it from there, or press “Ingest” to make a new one.',
   'error.duplicate_skipped': 'Already here',
   'error.duplicate_skipped.hint': 'An older version wrote this as a failure. It is not one.',
 

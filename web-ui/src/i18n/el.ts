@@ -218,7 +218,7 @@ export const el = {
   'error.held_after_cancel': 'Το είχες ακυρώσει',
   'error.held_after_cancel.hint': 'Γι’ αυτό δεν μπήκε στην εκκίνηση. Βάλ’ το τώρα ή άσ’ το.',
   'error.in_recycle_bin': 'Είναι στον κάδο',
-  'error.in_recycle_bin.hint': 'Γι’ αυτό δεν ξαναμπήκε. Βγάλ’ το από τον κάδο ή βάλε το αρχείο πάλι.',
+  'error.in_recycle_bin.hint': 'Γι’ αυτό δεν ξαναμπήκε. Βγάλ’ το από τον κάδο, ή πάτα «Βάλ’ το» για να γίνει νέο.',
   'error.duplicate_skipped': 'Υπάρχει ήδη',
   'error.duplicate_skipped.hint': 'Παλιότερη έκδοση το έγραφε ως αποτυχία. Δεν είναι.',
 

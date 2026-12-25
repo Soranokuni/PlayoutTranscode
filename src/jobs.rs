@@ -443,6 +443,8 @@ pub struct JobQueue {
     sources: Arc<Sources>,
     /// For the notifications. Must not wait.
     when_one_ends: Arc<std::sync::OnceLock<WhenOneEnds>>,
+    /// Files of clips in the recycle bin that this run was offered already.
+    binned_sources: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Gets the job, and what the check found if its file was published as faulty.
@@ -499,7 +501,28 @@ impl JobQueue {
             library_changed: Arc::default(),
             sources: Default::default(),
             when_one_ends: Arc::default(),
+            binned_sources: Arc::default(),
         }
+    }
+
+    /// Whether a file that is held back for its clip in the recycle bin needs no
+    /// word: the queue still says so, and this is only the start that offers all
+    /// there is. A second offer in one run means that somebody put it there.
+    pub fn knows_binned_source(&self, path: &str, hold: &crate::db::BinHold) -> bool {
+        let first = self.binned_sources.lock().insert(path.to_string());
+        first
+            && self.jobs.read().iter().any(|j| {
+                j.input_path == path
+                    && j.phase == JobPhase::Skipped
+                    && j.error_category.as_deref() == Some(crate::processor::IN_RECYCLE_BIN)
+                    && j.uuid.as_deref() == Some(&hold.uuid)
+                    && j.created_at > hold.binned_at
+            })
+    }
+
+    /// An input folder is watched from now on, or is back: all in it is offered.
+    pub fn folder_is_there(&self, folder: &std::path::Path) {
+        self.binned_sources.lock().retain(|p| !std::path::Path::new(p).starts_with(folder));
     }
 
     /// Call `f` for every job that failed for good or was published. Once.

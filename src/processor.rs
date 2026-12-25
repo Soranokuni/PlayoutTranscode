@@ -1550,7 +1550,7 @@ fn process_file_inner(
             Ok(Some(hold)) => {
                 tracing::info!("{} is not ingested: its clip {} is in the recycle bin", input_path.display(), hold.uuid);
                 skip_or_ignore(
-                    hold.told,
+                    queue.knows_binned_source(&input_path.to_string_lossy(), &hold),
                     Some(IN_RECYCLE_BIN),
                     &hold.uuid,
                     "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
@@ -5304,15 +5304,30 @@ mod tests {
 
         // The next start says it once, and the ones after it nothing.
         for start in 0..3 {
+            queue.folder_is_there(watch);
             offer(&src, None);
             assert_eq!((rows().await, queue.all().len()), (1, before + 1), "start {start}");
         }
         let told = queue.all().into_iter().find(|j| j.phase == jobs::JobPhase::Skipped).unwrap();
         assert_eq!((told.error_category.as_deref(), told.uuid.as_deref()), (Some(IN_RECYCLE_BIN), Some("clip")));
 
+        // Once more in the same run: somebody took it away and put it back, with
+        // the date it had. That is never passed over in silence.
+        offer(&src, None);
+        assert_eq!((rows().await, queue.all().len()), (1, before + 2));
+
         // Restored and binned again: it is said again.
         db::restore_asset(&pool, "clip", None).await.unwrap();
         db::trash_asset(&pool, "clip").await.unwrap();
+        queue.folder_is_there(watch);
+        offer(&src, None);
+        assert_eq!((rows().await, queue.all().len()), (1, before + 3));
+
+        // And when nothing in the queue says it any more.
+        for j in queue.all().iter().filter(|j| j.phase == jobs::JobPhase::Skipped && j.id != told.id) {
+            queue.dismiss(&j.id).unwrap();
+        }
+        queue.folder_is_there(watch);
         offer(&src, None);
         assert_eq!((rows().await, queue.all().len()), (1, before + 2));
 
