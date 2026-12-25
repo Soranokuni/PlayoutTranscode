@@ -3313,7 +3313,8 @@ async fn put_job_priority(
     // Shown first: with "now" the job may start inside the second call, and a
     // job that has started shows no priority.
     let shown = state.jobs.set_priority(&id, body.priority);
-    if shown && state.service_handle.slots.set_priority(&id, body.priority) {
+    // One that waits for the end of another job takes it along to the slots.
+    if shown && (state.service_handle.slots.set_priority(&id, body.priority) || state.jobs.is_parked(&id)) {
         return Json(serde_json::json!({ "success": true })).into_response();
     }
     if shown {

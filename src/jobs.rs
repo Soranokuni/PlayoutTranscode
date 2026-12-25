@@ -426,6 +426,40 @@ pub struct JobQueue {
     /// An asset was published or changed. For the previews, which must not
     /// count as somebody watching the event stream.
     library_changed: Arc<tokio::sync::Notify>,
+    sources: Arc<Sources>,
+}
+
+const WAITS_FOR_SLOT: &str = "Waiting for a free slot";
+
+/// The files that are being ingested, by sampled fingerprint. A second one with
+/// the same waits for the end of the first, without a slot, and is judged then:
+/// before that there is no asset to compare it with, only a row that belongs to
+/// a running job.
+#[derive(Default)]
+struct Sources {
+    running: parking_lot::Mutex<std::collections::HashSet<i64>>,
+    /// The jobs that wait for one of them.
+    parked: parking_lot::Mutex<std::collections::HashSet<String>>,
+    freed: tokio::sync::Notify,
+}
+
+/// Held by a job from its first look at the file to its end, a panic included.
+pub struct SourceClaim(Arc<Sources>, i64);
+
+impl Drop for SourceClaim {
+    fn drop(&mut self) {
+        self.0.running.lock().remove(&self.1);
+        self.0.freed.notify_waiters();
+    }
+}
+
+/// See [`JobQueue::park`].
+pub struct Parked(Arc<Sources>, String);
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.0.parked.lock().remove(&self.1);
+    }
 }
 
 impl JobQueue {
@@ -444,6 +478,7 @@ impl JobQueue {
             event_tx,
             persist,
             library_changed: Arc::default(),
+            sources: Default::default(),
         }
     }
 
@@ -945,9 +980,61 @@ impl JobQueue {
     /// into `transcode_jobs` at every start.
     pub fn push_waiting(&self, mut job: JobRecord) {
         job.waiting_for_slot = true;
-        job.current_stage = "Waiting for a free slot".into();
+        job.current_stage = WAITS_FOR_SLOT.into();
         self.jobs.write().push(job.clone());
         self.announce(&job);
+    }
+
+    /// `None` while another job ingests a file with this fingerprint.
+    pub fn claim_source(&self, fingerprint: i64) -> Option<SourceClaim> {
+        let free = self.sources.running.lock().insert(fingerprint);
+        free.then(|| SourceClaim(self.sources.clone(), fingerprint))
+    }
+
+    /// Show that a job waits for the file that is ingested now, and keep its
+    /// place: it has a task, although it waits for no slot.
+    pub fn park(&self, id: &str, priority: Priority) -> Parked {
+        self.sources.parked.lock().insert(id.to_string());
+        self.show_waiting(id, "Waiting: the same file is being ingested", Some(priority));
+        Parked(self.sources.clone(), id.to_string())
+    }
+
+    /// It waits for a slot again.
+    pub fn show_waiting_for_slot(&self, id: &str) {
+        self.show_waiting(id, WAITS_FOR_SLOT, None);
+    }
+
+    fn show_waiting(&self, id: &str, stage: &str, priority: Option<Priority>) {
+        let mut jobs = self.jobs.write();
+        let Some(job) = jobs.iter_mut().find(|j| j.id == id && j.phase == JobPhase::Queued) else { return };
+        job.current_stage = stage.into();
+        job.priority = priority.unwrap_or(job.priority);
+        let job = job.clone();
+        drop(jobs);
+        self.announce(&job);
+    }
+
+    pub fn is_parked(&self, id: &str) -> bool {
+        self.sources.parked.lock().contains(id)
+    }
+
+    /// Until no job ingests a file with this fingerprint. `false` when
+    /// `go_on` says that nobody waits for it any more.
+    pub async fn source_is_free(&self, fingerprint: i64, go_on: impl Fn() -> bool) -> bool {
+        loop {
+            let freed = self.sources.freed.notified();
+            tokio::pin!(freed);
+            // Before the look, so that an end in between is not missed.
+            freed.as_mut().enable();
+            if !go_on() {
+                return false;
+            }
+            if !self.sources.running.lock().contains(&fingerprint) {
+                return true;
+            }
+            // A cancel and a stop do not tell.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
+        }
     }
 
     /// Show the priority of a job that waits. `false` when it does not.

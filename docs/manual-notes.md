@@ -82,3 +82,7 @@ written from this list.
 
 - The service version is shown at the top of the web UI, next to the name. The transcoder and
   Aether carry the same number when they were tested together.
+- The same file twice at the same time, from two folders or as an upload: the second waits ("Waiting: the same file
+  is being ingested") and is skipped when the first is ready. If the first is cancelled or breaks off, the second is
+  ingested; if something in the file itself is wrong, that counts for both. Before, the first could disappear from
+  the library.
