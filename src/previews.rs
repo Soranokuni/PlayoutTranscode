@@ -52,6 +52,10 @@ const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// one again.
 const PAUSE: Duration = Duration::from_secs(30);
 const LATER: Duration = Duration::from_secs(300);
+/// Sound and picture do not end together to the frame.
+const END_TOLERANCE_MS: i64 = 2_000;
+/// A file that is gone while its folder is there.
+const LATER_IF_GONE: Duration = Duration::from_secs(60 * 60);
 
 /// How fast a waveform may read an old file, in times real time. About 40 MB/s
 /// at the usual bitrate, on a disk that CasparCG may be playing from.
@@ -242,9 +246,46 @@ pub struct Worker {
     pub pool: Arc<SqlitePool>,
     pub tools: ToolPaths,
     pub light: bool,
+    /// Whether to make previews at all.
+    pub previews: bool,
+    /// Whether to look for black, silence and freeze in files that were
+    /// published without it. A whole decode of each, so after everything else.
+    pub findings: bool,
+}
+
+/// What was set aside, and until when. By asset, and whether it is the findings.
+type Later = HashMap<(String, bool), Instant>;
+
+/// One thing to do. The previews of a file are one, whatever is missing of them.
+#[derive(Debug, Clone)]
+struct Task {
+    row: db::PreviewCandidate,
+    findings: bool,
+}
+
+impl Task {
+    fn key(&self) -> (String, bool) {
+        (self.row.uuid.clone(), self.findings)
+    }
 }
 
 impl Worker {
+    async fn todo(&self) -> Result<Vec<Task>, sqlx::Error> {
+        let mut todo = Vec::new();
+        if self.previews {
+            let rows = db::preview_candidates(&self.pool).await?;
+            todo.extend(rows.into_iter().map(|row| Task { row, findings: false }));
+        }
+        if self.findings && !self.light {
+            let rows = db::analysis_candidates(&self.pool).await?;
+            todo.extend(rows.into_iter().map(|uuid| Task {
+                row: db::PreviewCandidate { uuid, due: false, tries: 0 },
+                findings: true,
+            }));
+        }
+        Ok(todo)
+    }
+
     fn situation(&self) -> Situation {
         let guard = &self.handle.air_guard;
         Situation {
@@ -263,12 +304,15 @@ impl Worker {
             tracing::warn!("Previews: the folder could not be checked: {}", e);
         }
         // Rows to come back to later, for a reason that is not in the file.
-        let mut later: HashMap<String, Instant> = HashMap::new();
+        let mut later: Later = HashMap::new();
+        // Whole decodes that something came between. They begin at the start again,
+        // so a film that never gets the hour it needs must not hold up the rest.
+        let mut cut_short: HashMap<String, u32> = HashMap::new();
         let mut said = String::new();
         let mut unannounced = false;
         let mut announced = Instant::now();
         loop {
-            let mut todo = match db::preview_candidates(&self.pool).await {
+            let mut todo = match self.todo().await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::warn!("Previews: could not read the registry: {}", e);
@@ -277,8 +321,9 @@ impl Worker {
             };
             later.retain(|_, until| *until > Instant::now());
             let waiting = todo.len();
-            todo.retain(|c| !later.contains_key(&c.uuid));
-            let backlog = todo.iter().filter(|c| !c.due).count();
+            todo.retain(|t| !later.contains_key(&t.key()));
+            todo.sort_by_key(|t| (t.findings, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
+            let backlog = todo.iter().filter(|t| !t.row.due).count();
             self.handle.previews.backlog.store(backlog, Ordering::SeqCst);
 
             // Old files are told in groups: each one would make every open
@@ -290,7 +335,7 @@ impl Worker {
             }
 
             let now = self.situation();
-            let Some(next) = todo.into_iter().find(|c| may_run(c.due, now)) else {
+            let Some(task) = todo.into_iter().find(|t| may_run(t.row.due, now)) else {
                 if waiting == 0 {
                     self.jobs.library_change().await;
                 } else {
@@ -301,12 +346,19 @@ impl Worker {
             };
 
             self.handle.previews.active.store(true, Ordering::SeqCst);
-            let made = self.make_one(&dir, &next).await;
+            let next = &task.row;
+            let made = if task.findings { self.look_at(&next.uuid, &later).await } else { self.make_one(&dir, next).await };
             self.handle.previews.active.store(false, Ordering::SeqCst);
             match made {
                 Ok(()) if next.due => self.announce(Some(&next.uuid)),
                 Ok(()) => unannounced = true,
+                Err(Failure::Interrupted) if task.findings => {
+                    *cut_short.entry(next.uuid.clone()).or_default() += 1;
+                }
                 Err(Failure::Interrupted) => {}
+                Err(Failure::NoFile) => {
+                    later.insert(task.key(), Instant::now() + LATER_IF_GONE);
+                }
                 Err(Failure::NotNow(why)) => {
                     // A share that is away, or a full disk, is the same for the
                     // next file: no reason to run through all of them.
@@ -314,15 +366,19 @@ impl Worker {
                         tracing::warn!("Previews: {}", why);
                     }
                     said = why;
-                    later.insert(next.uuid, Instant::now() + LATER);
+                    later.insert(task.key(), Instant::now() + LATER);
                     let _ = tokio::time::timeout(PAUSE, self.jobs.library_change()).await;
                 }
                 Err(Failure::Bad(why)) => {
                     tracing::warn!(uuid = %next.uuid, "No preview: {}", why);
                     // After three of them the row is no candidate, until its
                     // trim or its file is another one.
-                    if db::count_failed_preview(&self.pool, &next.uuid).await.is_err() {
-                        later.insert(next.uuid, Instant::now() + LATER);
+                    if task.findings {
+                        // Not soon: it is a whole decode. But the share may have
+                        // gone away in the middle, or a scanner held the sidecar.
+                        later.insert(task.key(), Instant::now() + Duration::from_secs(24 * 60 * 60));
+                    } else if db::count_failed_preview(&self.pool, &next.uuid).await.is_err() {
+                        later.insert(task.key(), Instant::now() + LATER);
                     }
                 }
             }
@@ -334,16 +390,55 @@ impl Worker {
             .broadcast("assets_changed", &serde_json::json!({ "uuid": uuid }).to_string());
     }
 
-    async fn make_one(&self, dir: &Path, next: &db::PreviewCandidate) -> Result<(), Failure> {
-        let no_answer = |e: sqlx::Error| Failure::NotNow(format!("the registry did not answer: {e}"));
-        let row = || async { db::find_by_uuid(&self.pool, &next.uuid).await.map_err(no_answer) };
-        let Some(asset) = row().await? else { return Ok(()) };
+    /// The row as it is now, with its file held.
+    async fn hold(&self, uuid: &str) -> Result<Option<(MediaAsset, Reading)>, Failure> {
+        let Some(asset) = self.row(uuid).await? else { return Ok(None) };
         let reading = Reading::of(&asset.current_path);
         // Once more: who deletes the row first and then waits for the readers
         // has either been seen here or sees this one.
-        let Some(asset) = row().await?.filter(|a| a.current_path == asset.current_path) else {
-            return Ok(());
+        let again = self.row(uuid).await?;
+        Ok(again.filter(|a| a.current_path == asset.current_path).map(|a| (a, reading)))
+    }
+
+    async fn row(&self, uuid: &str) -> Result<Option<MediaAsset>, Failure> {
+        db::find_by_uuid(&self.pool, uuid).await.map_err(no_answer)
+    }
+
+    /// Black, silence and freeze of an old file, for the registry and its sidecar.
+    async fn look_at(&self, uuid: &str, later: &Later) -> Result<(), Failure> {
+        let Some((asset, reading)) = self.hold(uuid).await? else { return Ok(()) };
+        let found = {
+            let work = self.work(Path::new(""), false, &reading, &asset, |m, a| m.findings(a));
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    found = &mut work => break found?,
+                    // Minutes of decoding, and somebody may wait for a thumbnail.
+                    _ = self.jobs.library_change(), if self.previews => {
+                        let rows = db::preview_candidates(&self.pool).await.unwrap_or_default();
+                        if rows.into_iter().any(|r| r.due && !later.contains_key(&(r.uuid, false))) {
+                            reading.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
         };
+        let json = serde_json::to_string(&found).unwrap_or_default();
+        // The sidecar first: once the registry has it, nobody comes back here.
+        let id = uuid.to_string();
+        let patched = tokio::task::spawn_blocking(move || {
+            crate::identity::patch_sidecar_analysis(Path::new(&asset.current_path), &id, &found)
+        });
+        if let Ok(Err(e)) = patched.await {
+            return Err(Failure::Bad(format!("the sidecar does not take the analysis: {e}")));
+        }
+        db::fill_analysis(&self.pool, uuid, &json).await.map_err(no_answer)?;
+        drop(reading);
+        Ok(())
+    }
+
+    async fn make_one(&self, dir: &Path, next: &db::PreviewCandidate) -> Result<(), Failure> {
+        let Some((asset, reading)) = self.hold(&next.uuid).await? else { return Ok(()) };
 
         // The one that is seen first. A failure of one is no failure of the other.
         let mut trouble = None;
@@ -388,7 +483,7 @@ impl Worker {
                     || !may_run(due, stop.situation())
             }));
             let maker = Maker { tools: &worker.tools, dir: &dir, gently: !due };
-            maker.ready_for(&a)?;
+            maker.can_read(&a)?;
             make(&maker, &a)
         })
         .await
@@ -462,12 +557,25 @@ fn clean_folder(dir: &Path, rows: &[db::PreviewOwner]) -> (Vec<String>, HashSet<
 // What
 // ---------------------------------------------------------------------------
 
+/// How far FFmpeg came, from its last line of numbers.
+fn decoded_ms(log: &str) -> Option<i64> {
+    let at = log.rsplit("time=").find_map(|t| t.split_whitespace().next()?.split(':').map(|n| n.parse::<f64>().ok()).collect::<Option<Vec<_>>>())?;
+    let [h, m, s] = at[..] else { return None };
+    Some(((h * 3600.0 + m * 60.0 + s) * 1000.0).round() as i64)
+}
+
+fn no_answer(e: sqlx::Error) -> Failure {
+    Failure::NotNow(format!("the registry did not answer: {e}"))
+}
+
 #[derive(Debug)]
 enum Failure {
     /// The run ended or something more important came. Not a try.
     Interrupted,
     /// Says nothing about the file.
     NotNow(String),
+    /// This one file is not there.
+    NoFile,
     Bad(String),
 }
 
@@ -488,19 +596,27 @@ struct Maker<'a> {
 }
 
 impl Maker<'_> {
-    fn ready_for(&self, a: &MediaAsset) -> Result<(), Failure> {
+    fn can_write(&self) -> Result<(), Failure> {
         std::fs::create_dir_all(self.dir)?;
-        crate::processor::check_disk_space(self.dir, MIN_FREE_BYTES).map_err(Failure::NotNow)?;
-        // A share that is away, or a file that is.
-        if !Path::new(&a.current_path).is_file() {
-            return Err(Failure::NotNow(format!("{} is not there", a.current_path)));
+        crate::processor::check_disk_space(self.dir, MIN_FREE_BYTES).map_err(Failure::NotNow)
+    }
+
+    fn can_read(&self, a: &MediaAsset) -> Result<(), Failure> {
+        let file = Path::new(&a.current_path);
+        if file.is_file() {
+            return Ok(());
         }
-        Ok(())
+        // Where its folder is away too, so are the other files.
+        if file.parent().is_some_and(Path::is_dir) {
+            return Err(Failure::NoFile);
+        }
+        Err(Failure::NotNow(format!("{} is not there", a.current_path)))
     }
 
     /// The filmstrip and the waveform. What is there from an earlier try, or
     /// from another row of the file, is not made again.
     fn shared(&self, a: &MediaAsset, last_try: bool) -> Result<Shared, Failure> {
+        self.can_write()?;
         let film = file_of(self.dir, Kind::Filmstrip, &a.uuid, &a.current_path);
         let wave = file_of(self.dir, Kind::Waveform, &a.uuid, &a.current_path);
         let made = |r: Result<bool, Failure>| match r {
@@ -515,12 +631,40 @@ impl Maker<'_> {
         Ok(Shared { filmstrip, waveform })
     }
 
+    fn findings(&self, a: &MediaAsset) -> Result<crate::analysis::Analysis, Failure> {
+        let mut args = vec!["-readrate".to_string(), BACKLOG_READ_RATE.to_string()];
+        args.extend(crate::analysis::args_for_a_file(&a.current_path));
+        let timeout = Duration::from_secs(600) + Duration::from_millis(a.duration_ms.max(0) as u64 * 2);
+        let (_, log) = self.ffmpeg_and_log(&args, timeout, read_all)?;
+        let log = String::from_utf8_lossy(&log);
+        // FFmpeg ends well where a file breaks off, or its share went away. What
+        // was not seen must not be told as "nothing there".
+        let seen = decoded_ms(&log).unwrap_or(0);
+        if seen < a.duration_ms - END_TOLERANCE_MS {
+            return Err(Failure::Bad(format!("only {seen} of {} ms could be read", a.duration_ms)));
+        }
+        let mut reader = crate::analysis::Reader::default();
+        for line in log.lines() {
+            reader.take(line);
+        }
+        Ok(reader.finish(a.duration_ms))
+    }
+
     fn ffmpeg<T: Send + 'static>(
         &self,
         args: &[String],
         timeout: Duration,
         read: impl FnOnce(std::process::ChildStdout) -> T + Send + 'static,
     ) -> Result<T, Failure> {
+        self.ffmpeg_and_log(args, timeout, read).map(|(answer, _)| answer)
+    }
+
+    fn ffmpeg_and_log<T: Send + 'static>(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        read: impl FnOnce(std::process::ChildStdout) -> T + Send + 'static,
+    ) -> Result<(T, Vec<u8>), Failure> {
         let mut cmd = Command::new(&self.tools.ffmpeg);
         cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-y"]).args(args);
         #[cfg(windows)]
@@ -529,9 +673,13 @@ impl Maker<'_> {
             let class = if self.gently { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
             cmd.creation_flags(CREATE_NO_WINDOW | class);
         }
-        let (status, result, stderr) = crate::child::read_with_timeout(&mut cmd, timeout, read)?;
+        let (status, result, stderr) = match crate::child::read_with_timeout(&mut cmd, timeout, read) {
+            // It hangs on this file, and would every time.
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(Failure::Bad(format!("ffmpeg: {e}"))),
+            other => other?,
+        };
         match result {
-            Some(r) if status.success() => Ok(r),
+            Some(r) if status.success() => Ok((r, stderr)),
             _ => {
                 let text = String::from_utf8_lossy(&stderr);
                 // The first one says why, those after it that it was in vain.
@@ -545,6 +693,7 @@ impl Maker<'_> {
     /// shows something and is not in a fade. If none does, the best of them:
     /// a clip that is black from end to end has a black thumbnail.
     fn thumb(&self, a: &MediaAsset) -> Result<i64, Failure> {
+        self.can_write()?;
         let file = file_of(self.dir, Kind::Thumb, &a.uuid, &a.current_path);
         let (tmp, keep) = (file.with_extension("a.tmp"), file.with_extension("b.tmp"));
         let _tidy = RemoveOnDrop(vec![tmp.clone(), keep.clone()]);
@@ -667,12 +816,13 @@ fn thumb_moments(from: i64, to: i64) -> Vec<i64> {
 }
 
 /// Both fields of an interlaced picture as one full picture, without combing.
-/// Progressive pictures pass untouched.
+/// Progressive pictures pass untouched. It looks at one picture at a time and is
+/// the dearest step, so it comes after the choice of pictures.
 const NO_COMBING: &str = "estdif=mode=frame:deint=interlaced";
 
 fn thumb_args(path: &str, from: i64, length: i64, shown: i64, jpeg: &Path) -> Vec<String> {
     let graph = format!(
-        "[0:v:0]{NO_COMBING},fps=1000/{LOOK_STEP_MS},split[a][b];\
+        "[0:v:0]fps=1000/{LOOK_STEP_MS},{NO_COMBING},split[a][b];\
          [a]select=eq(n\\,{shown}),scale=480:270:force_original_aspect_ratio=decrease:out_range=full,setsar=1,format=yuvj420p[j];\
          [b]scale={LOOK_W}:{LOOK_H}:out_range=full,format=gray[g]"
     );
@@ -715,7 +865,7 @@ fn film_list(path: &str, times: &[i64]) -> String {
 
 fn film_graph(before: &str, tiles: i64) -> String {
     format!(
-        "[0:v:0]{NO_COMBING}{before},scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease:out_range=full,\
+        "[0:v:0]{before}{NO_COMBING},scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease:out_range=full,\
          pad={TILE_W}:{TILE_H}:-1:-1,setsar=1,split[a][b];\
          [a]format=yuvj420p,tile={tiles}x1[s];[b]format=gray[g]"
     )
@@ -745,7 +895,7 @@ fn long_film_args(list: &Path, tiles: i64, jpeg: &Path) -> Vec<String> {
 /// last picture is held, for a file whose length is not a whole number of them.
 fn short_film_args(path: &str, duration_ms: i64, tiles: i64, jpeg: &Path) -> Vec<String> {
     let every = format!(
-        ",fps={}/{duration_ms}:start_time=0,tpad=stop_mode=clone:stop={tiles},trim=end_frame={tiles}",
+        "fps={}/{duration_ms}:start_time=0,tpad=stop_mode=clone:stop={tiles},trim=end_frame={tiles},",
         tiles * 1000
     );
     let mut args = [
@@ -1049,7 +1199,9 @@ mod tests {
         let clip = |name: &str, sound: bool, secs: i64| {
             let file = root.join(name);
             let mut cmd = Command::new(&tools.ffmpeg);
-            cmd.args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=s=640x360:r=25:d={secs}")]);
+            // Black in its last second.
+            let picture = format!("testsrc2=s=640x360:r=25:d={secs},drawbox=t=fill:c=black:enable='gte(t,{})'", secs - 1);
+            cmd.args(["-v", "error", "-f", "lavfi", "-i", &picture]);
             if sound {
                 cmd.args(["-f", "lavfi", "-i", &format!("sine=d={secs}")]);
             }
@@ -1079,6 +1231,9 @@ mod tests {
         ready("mute", clip("mute.mp4", false, 4), 4_000).await;
         std::fs::write(root.join("bad.mp4"), b"no media").unwrap();
         ready("bad", root.join("bad.mp4").to_string_lossy().into_owned(), 4_000).await;
+        let sidecar = crate::identity::sidecar_path_for(&root.join("sound.mp4"));
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, r#"{"playoutvue_id":"sound","trim_in_ms":7}"#).unwrap();
         let worker = Worker {
             handle: handle.clone(),
             generation,
@@ -1086,10 +1241,12 @@ mod tests {
             pool: pool.clone(),
             tools: tools.clone(),
             light: false,
+            previews: true,
+            findings: true,
         };
         let running = tokio::spawn(worker.clone().run());
         let nothing_left = || async {
-            for _ in 0..600 {
+            for _ in 0..2_400 {
                 if db::preview_candidates(&pool).await.unwrap().is_empty() {
                     return;
                 }
@@ -1109,6 +1266,28 @@ mod tests {
         let bad = row("bad").await;
         assert_eq!((bad.status.as_str(), bad.trim_out_ms, bad.thumb_ms), ("ready", 4_000, None), "only the preview is missing");
 
+        // The look for black, silence and freeze comes after all of them.
+        let looked_at = |uuid: &'static str| async move {
+            for _ in 0..2_400 {
+                if row(uuid).await.analysis_json.is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("nobody looked at {uuid}");
+        };
+        looked_at("sound").await;
+        looked_at("mute").await;
+        let sidecar = std::fs::read_to_string(crate::identity::sidecar_path_for(Path::new(&sound.current_path))).unwrap();
+        let sidecar: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+        let black = sidecar["analysis"]["black"][0][0].as_i64().unwrap();
+        assert!((2_960..=3_040).contains(&black) && sidecar["trim_in_ms"] == 7, "{sidecar}");
+        assert_eq!(row("bad").await.analysis_json, None);
+        let in_light = Worker { light: true, ..worker.clone() };
+        assert!(in_light.todo().await.unwrap().iter().all(|t| !t.findings));
+        let found: crate::analysis::Analysis = serde_json::from_str(&row("mute").await.analysis_json.unwrap()).unwrap();
+        assert_eq!(found.black.len(), 1, "{found:?}");
+
         // A new trim wakes it.
         db::set_trim(&pool, "sound", 2_500, 4_000).await.unwrap();
         jobs.broadcast("assets_changed", "{}");
@@ -1119,7 +1298,11 @@ mod tests {
         let hour = clip("long.mp4", true, 120);
         ready("long", hour.clone(), 120_000).await;
         jobs.broadcast("assets_changed", "{}");
-        while !READING.lock().iter().any(|(p, _)| *p == hour) {
+        for n in 0.. {
+            if READING.lock().iter().any(|(p, _)| *p == hour) {
+                break;
+            }
+            assert!(n < 2_000, "nobody reads it");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1132,9 +1315,85 @@ mod tests {
         let half: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).collect();
         assert!(half.is_empty(), "{half:?}");
 
+        // The decode of an old file, 20 times as fast as it plays, gives way to a
+        // thumbnail somebody waits for, starts again, and lets go of its file.
+        let old = clip("old.mp4", true, 120);
+        db::insert_processing(&pool, "old", 1, None, &old, "old").await.unwrap();
+        let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = 120000, trim_out_ms = 120000,
+                   thumb_ms = 1000, previews_json = '{}' WHERE uuid = 'old'";
+        sqlx::query(sql).execute(&*pool).await.unwrap();
+        let reads = || async {
+            for _ in 0..2_000 {
+                if READING.lock().iter().any(|(p, _)| *p == old) {
+                    return tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("nobody reads it");
+        };
+        jobs.broadcast("assets_changed", "{}");
+        reads().await;
+        db::set_trim(&pool, "sound", 0, 1_500).await.unwrap();
+        jobs.broadcast("assets_changed", "{}");
+        nothing_left().await;
+        assert!(row("sound").await.thumb_ms.unwrap() < 1_500);
+        assert_eq!(row("old").await.analysis_json, None, "interrupted, not finished first");
+        reads().await;
+
+        // It stops for a pause. One that broke off or is gone holds nobody up, and
+        // is not said to have nothing in it.
+        handle.slots.pause(Some("now".into()));
+        for n in 0.. {
+            if !READING.lock().iter().any(|(p, _)| *p == old) {
+                break;
+            }
+            assert!(n < 400, "it reads on");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let whole = std::fs::read(clip("whole.ts", true, 8)).unwrap();
+        std::fs::write(root.join("half.ts"), &whole[..whole.len() / 2]).unwrap();
+        let old_one = |uuid: &'static str, name: &str, ms: i64| {
+            let (pool, path) = (pool.clone(), root.join(name).to_string_lossy().into_owned());
+            async move {
+                db::insert_processing(&pool, uuid, 1, None, &path, uuid).await.unwrap();
+                let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = ?1, trim_out_ms = ?1,
+                           thumb_ms = 1000, previews_json = '{}' WHERE uuid = ?2";
+                sqlx::query(sql).bind(ms).bind(uuid).execute(&*pool).await.unwrap();
+            }
+        };
+        old_one("whole", "whole.ts", 8_000).await;
+        old_one("half", "half.ts", 8_000).await;
+        old_one("away", "away.ts", 8_000).await;
+        // The registry says "done" only where the sidecar has it too.
+        std::fs::write(root.join("torn.ts"), &whole).unwrap();
+        let torn = crate::identity::sidecar_path_for(&root.join("torn.ts"));
+        std::fs::create_dir_all(torn.parent().unwrap()).unwrap();
+        std::fs::write(&torn, "{").unwrap();
+        old_one("torn", "torn.ts", 8_000).await;
+        // The newest comes first, unless it was cut short.
+        sqlx::query("UPDATE media_assets SET rowid = 1000 WHERE uuid = 'old'").execute(&*pool).await.unwrap();
+        handle.slots.pause(None);
+        jobs.broadcast("assets_changed", "{}");
+        looked_at("whole").await;
+        for uuid in ["half", "away", "torn"] {
+            assert_eq!(row(uuid).await.analysis_json, None, "{uuid}");
+        }
+        assert_eq!(row("old").await.analysis_json, None, "the one that was cut short comes after them");
+        reads().await;
+        let gone = db::purge_single_asset_with_context(&pool, "old", db::PurgeMode::DeleteMediaIfUnreferenced, Some(&root), None);
+        let gone = gone.await.unwrap();
+        assert!(gone.media_removed && gone.cleanup_failures.is_empty(), "{gone:?}");
+
         running.abort();
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn how_far_a_decode_came_is_in_its_last_line() {
+        let log = "frame=1 time=00:00:01.00 bitrate=N/A\nframe= 130 fps=0.0 q=-0.0 Lsize=N/A time=01:02:05.20 bitrate=N/A speed= 260x\n";
+        assert_eq!(decoded_ms(log), Some(3_725_200));
+        assert_eq!((decoded_ms("time=N/A bitrate=N/A"), decoded_ms("")), (None, None));
     }
 
     #[test]

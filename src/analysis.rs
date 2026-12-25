@@ -74,6 +74,17 @@ pub fn add_detectors(args: &mut [String]) -> Reader {
     }
 }
 
+/// The same look at a file that was published without it. Decodes everything
+/// and writes nothing.
+pub fn args_for_a_file(path: &str) -> Vec<String> {
+    [
+        "-v", "info", "-nostats", "-threads", "2", "-i", path,
+        "-map", "0:v:0", "-vf", &VIDEO[1..], "-map", "0:a:0?", "-af", &AUDIO[1..], "-f", "null", "-",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 /// Reads what the detectors say from FFmpeg's log.
 #[derive(Debug, Clone, Default)]
 pub struct Reader {

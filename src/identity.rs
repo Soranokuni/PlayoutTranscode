@@ -410,6 +410,7 @@ pub fn patch_sidecar_keyframe_safe_start(
     media_path: &Path,
     keyframe_safe_start_ms: i64,
 ) -> Result<bool, String> {
+    let _one = SIDECAR_CHANGE.lock();
     let sidecar_path = sidecar_path_for(media_path);
     if !sidecar_path.exists() {
         return Ok(false);
@@ -438,6 +439,10 @@ pub fn patch_sidecar_keyframe_safe_start(
     publish_patched_sidecar(&sidecar_path, &doc)?;
     Ok(true)
 }
+
+/// A change reads the sidecar and writes it back. Two at once would lose one of
+/// them: a trim of the operator, say, to an analysis that just ended.
+static SIDECAR_CHANGE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Same staging-then-rename as `write_sidecar_payload`: a half-written
 /// sidecar is what PlayOut hydrates from.
@@ -474,6 +479,30 @@ pub fn patch_sidecar_trim(
     trim_in_ms: i64,
     trim_out_ms: i64,
 ) -> Result<bool, String> {
+    let keys = [
+        ("trim_in_ms", serde_json::json!(trim_in_ms)),
+        ("trim_out_ms", serde_json::json!(trim_out_ms)),
+    ];
+    patch_own_sidecar(media_path, uuid, &keys)
+}
+
+/// The findings of a file that was looked at after its publish, under the same
+/// conditions as a trim.
+pub fn patch_sidecar_analysis(
+    media_path: &Path,
+    uuid: &str,
+    analysis: &crate::analysis::Analysis,
+) -> Result<bool, String> {
+    let json = serde_json::to_value(analysis).map_err(|e| e.to_string())?;
+    patch_own_sidecar(media_path, uuid, &[("analysis", json)])
+}
+
+fn patch_own_sidecar(
+    media_path: &Path,
+    uuid: &str,
+    keys: &[(&str, serde_json::Value)],
+) -> Result<bool, String> {
+    let _one = SIDECAR_CHANGE.lock();
     let sidecar_path = sidecar_path_for(media_path);
     if !sidecar_path.exists() {
         return Ok(false);
@@ -495,13 +524,12 @@ pub fn patch_sidecar_trim(
     if !owner.eq_ignore_ascii_case(uuid) {
         return Ok(false);
     }
-    if obj.get("trim_in_ms").and_then(|v| v.as_i64()) == Some(trim_in_ms)
-        && obj.get("trim_out_ms").and_then(|v| v.as_i64()) == Some(trim_out_ms)
-    {
+    if keys.iter().all(|(k, v)| obj.get(*k) == Some(v)) {
         return Ok(false);
     }
-    obj.insert("trim_in_ms".to_string(), serde_json::json!(trim_in_ms));
-    obj.insert("trim_out_ms".to_string(), serde_json::json!(trim_out_ms));
+    for (k, v) in keys {
+        obj.insert(k.to_string(), v.clone());
+    }
 
     publish_patched_sidecar(&sidecar_path, &doc)?;
     Ok(true)
@@ -1405,6 +1433,13 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sidecar).unwrap()).unwrap();
         assert_eq!((doc["trim_in_ms"].as_i64(), doc["trim_out_ms"].as_i64()), (Some(5_000), Some(50_000)));
         assert_eq!(doc["fps_num"], 25, "other keys survive");
+
+        let found = crate::analysis::Analysis { black: vec![[0, 400]], ..Default::default() };
+        assert!(patch_sidecar_analysis(&media, "abc", &found).unwrap());
+        assert!(!patch_sidecar_analysis(&media, "abc", &found).unwrap());
+        assert!(!patch_sidecar_analysis(&media, "sub-clip", &Default::default()).unwrap());
+        let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!((&doc["analysis"]["black"], &doc["trim_in_ms"]), (&serde_json::json!([[0, 400]]), &serde_json::json!(5_000)));
 
         // Already there, someone else's (a legacy sub-clip on the parent's
         // file), or no sidecar at all: nothing written.
