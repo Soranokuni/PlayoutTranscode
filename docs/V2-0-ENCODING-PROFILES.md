@@ -51,6 +51,10 @@ rate* is the field rate of interlaced material and the frame rate
 | `output_loudness_unverified` | warning: the re-measure did not run |
 | `hdr_not_tonemapped` | warning: HDR source, no zscale/tonemap in this ffmpeg |
 | `hdr_tonemapped_to_sdr` | info |
+| `subtitles_dropped` | warning: subtitle streams of the source, or captions in its SMPTE 436M data, that are not in the output; `measured` has kind and language |
+| `captions_broken` | warning: CEA-608/708 inside the picture is missing from the output or no longer whole (every source that is not 25 frames a second) |
+| `captions_kept` | info: CEA-608/708 inside the picture is in the output, frame for frame |
+| `ancillary_dropped` | info: SMPTE 436M data was not carried over; no captions in the first 20 s nor in 20 s from the middle |
 | `video_copied`, `video_not_copied` | info, only with `copy_conforming_video`: the picture was kept, or `measured` says why it was encoded |
 
 **Keeping the picture** (`[encoding] copy_conforming_video`, off by default, only in `config.toml`: `PUT /api/config` passes over it; `src/conform.rs`): `-c:v copy` for a file that is already what this encoder makes. The sound always goes through the chain above, so its level, channels and length are those of a normal encode. All of these have to hold, and anything else, a failed step included, means a normal encode:

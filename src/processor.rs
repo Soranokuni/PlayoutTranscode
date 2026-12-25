@@ -1,4 +1,4 @@
-use crate::{bootstrap, config, conform, db, encoder, fingerprint, identity, jobs, probe, profiles};
+use crate::{bootstrap, captions, config, conform, db, encoder, fingerprint, identity, jobs, probe, profiles};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -2418,6 +2418,10 @@ fn process_file_inner(
                     ..identity::ValidationFinding::info("video_not_copied", "The picture was encoded: it was not exactly what this service makes")
                 },
             }));
+            for lost in captions::findings(tools, &probe_data, input_path, &staged_output_path) {
+                qc_report.warnings_count += usize::from(lost.severity == identity::Severity::Warning);
+                qc_report.findings.push(lost);
+            }
 
             let mezzanine_ok = qc_report.passed;
             // For the notifications: the first that kept it from being ready.
@@ -4977,6 +4981,37 @@ mod tests {
         let (status, code, why) = verdict_on_the_picture(&pool).await;
         assert_eq!((status.as_str(), code.as_str()), ("ready", "video_not_copied"));
         assert!(why.unwrap().contains("sar"), "the probe does not say it");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// It plays, and it says what is not in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_film_with_subtitles_is_ready_and_says_that_it_lost_them() {
+        let (queue, pool, mut cfg, root) = adoption_fixture("subtitles").await;
+        cfg.audio_policy = Some(config::AudioPolicy { mode: config::AudioMode::AnalyzeOnly, ..cfg.effective_audio_policy() });
+        let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
+        std::fs::write(&src, b"the source").unwrap();
+        let tools = stub_tools(&root.join("tools"));
+        let probe = root.join("tools").join("probe.json");
+        let with = std::fs::read_to_string(&probe).unwrap().replace(
+            r#""channels":2}]"#,
+            r#""channels":2},
+               {"codec_type":"subtitle","codec_name":"dvb_teletext","tags":{"language":"ell"}},
+               {"codec_type":"subtitle","codec_name":"dvb_teletext","tags":{"language":"ell"}},
+               {"codec_type":"subtitle","codec_name":"dvb_subtitle","tags":{"LANGUAGE":"und"}},
+               {"codec_type":"subtitle"}]"#,
+        );
+        std::fs::write(&probe, with).unwrap();
+        one_job(&queue, &pool, &cfg, tools, &src, AfterEncode(Box::new(|| {})), Measurer(Box::new(|| Ok(None)))).await;
+        let (status, report, warnings): (String, String, String) =
+            sqlx::query_as("SELECT status, qc_report_json, warnings FROM media_assets").fetch_one(&pool).await.unwrap();
+        let report: identity::QcReport = serde_json::from_str(&report).unwrap();
+        let lost = report.findings.iter().find(|f| f.code == "subtitles_dropped").expect("it is said");
+        assert_eq!((status.as_str(), report.passed, lost.severity), ("ready", true, identity::Severity::Warning));
+        assert_eq!(lost.measured.as_deref(), Some("?, DVB, Teletext (ell)"));
+        assert_eq!(report.warnings_count, report.findings.iter().filter(|f| f.severity == identity::Severity::Warning).count());
+        assert!(warnings.contains("subtitles_dropped"), "{warnings}");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }

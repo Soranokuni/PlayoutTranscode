@@ -10,6 +10,7 @@ pub mod air_guard;
 pub mod analysis;
 pub mod app;
 pub mod bootstrap;
+pub mod captions;
 pub mod child;
 pub mod config;
 mod config_file;

@@ -146,6 +146,12 @@ pub struct ProbeData {
     /// picture as it is.
     #[serde(skip)]
     pub keep_video: bool,
+    /// Kind and language of each subtitle stream. None of them is encoded.
+    #[serde(skip)]
+    pub subtitles: Vec<String>,
+    /// Streams of ancillary data (SMPTE 436M), by their index in the file.
+    #[serde(skip)]
+    pub anc_streams: Vec<usize>,
     /// Set on output probes by the QC re-measure only.
     pub output_loudness: Option<OutputLoudness>,
 }
@@ -371,6 +377,9 @@ struct StreamInfo {
     color_primaries: Option<String>,
     color_range: Option<String>,
     channel_layout: Option<String>,
+    index: Option<usize>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
 }
 
 /// ffprobe writes `unknown` for an unset property; treat it as unset.
@@ -403,6 +412,21 @@ fn audio_streams_from(streams: &[StreamInfo]) -> Vec<AudioStreamInfo> {
             channels: s.channels.as_ref().and_then(|v| v.parse_i64()).unwrap_or(0),
             channel_layout: known_tag(s.channel_layout.as_ref()),
             sample_rate: s.sample_rate.as_ref().and_then(|v| v.parse_i64()).unwrap_or(0),
+        })
+        .collect()
+}
+
+fn subtitles_from(streams: &[StreamInfo]) -> Vec<String> {
+    let language = |s: &StreamInfo| {
+        let tag = s.tags.iter().find(|(key, _)| key.eq_ignore_ascii_case("language"));
+        tag.map(|(_, value)| value.trim().to_string()).filter(|l| !l.is_empty() && l != "und")
+    };
+    streams
+        .iter()
+        .filter(|s| s.codec_type == "subtitle")
+        .map(|s| {
+            let kind = crate::captions::kind(s.codec_name.as_deref().unwrap_or_default());
+            language(s).map_or(kind.clone(), |l| format!("{kind} ({l})"))
         })
         .collect()
 }
@@ -548,6 +572,13 @@ pub fn probe_media(tools: &ToolPaths, input_path: &Path) -> Result<ProbeData, St
         idet: None,
         ffmpeg_caps: None,
         keep_video: false,
+        subtitles: subtitles_from(&parsed.streams),
+        anc_streams: parsed
+            .streams
+            .iter()
+            .filter(|s| s.codec_name.as_deref() == Some("smpte_436m_anc"))
+            .filter_map(|s| s.index)
+            .collect(),
         output_loudness: None,
     })
 }
