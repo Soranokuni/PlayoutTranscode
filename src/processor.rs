@@ -973,6 +973,28 @@ const ENCODE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// input opened with `-analyzeduration 500M`, which on a share is slow.
 const ENCODE_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Runs a database call while the service may be stopping.
+///
+/// Not `handle.block_on`: by then the worker runtime a job runs on is shutting
+/// down, and sqlx's timer panics on it ("A Tokio 1.x context was found, but it
+/// is being shutdown"), which skips everything after it. A throwaway runtime on
+/// its own thread is not tied to the stopping one; the pool's SQLite
+/// connections run on their own threads. `None` when that did not work either.
+fn block_on_apart<T: Send>(future: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .map(|rt| rt.block_on(future))
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
+}
+
 /// The full hash of the source, possibly still being computed on a thread of its
 /// own while the file is analysed.
 struct SourceHash<'a> {
@@ -980,7 +1002,8 @@ struct SourceHash<'a> {
     pending: std::cell::Cell<Option<std::thread::JoinHandle<Result<String, String>>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path: &'a Path,
-    /// Called once, with a hash that came from the thread.
+    /// Called once, with a hash that came from the thread, unless the job is
+    /// to stop.
     keep: Box<dyn Fn(&str) + 'a>,
 }
 
@@ -1017,6 +1040,7 @@ impl<'a> SourceHash<'a> {
             .get_or_init(|| {
                 let result = self.pending.take()?.join();
                 match result.unwrap_or_else(|_| Err("Full hash panicked".into())) {
+                    Ok(_) if crate::child::interrupted() => None,
                     Ok(h) => {
                         (self.keep)(&h);
                         Some(h)
@@ -1617,21 +1641,8 @@ fn process_file_inner(
         // next start's adoption key on.
         queue.requeue_interrupted(&job.id);
         publisher.cleanup_staging(&staged_output_path);
-        // Not `handle.block_on`: by now the worker runtime this job runs on is
-        // shutting down, and sqlx's timer panics on it ("A Tokio 1.x context
-        // was found, but it is being shutdown"), which skipped everything
-        // after it. A throwaway runtime on its own thread is not tied to the
-        // stopping one; the pool's SQLite connections run on their own threads.
-        let purged = std::thread::scope(|s| {
-            s.spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map(|rt| rt.block_on(db::purge_row_by_uuid(pool, &metadata_uuid)))
-            })
-            .join()
-        });
-        if !matches!(purged, Ok(Ok(Ok(_)))) {
+        let purged = block_on_apart(db::purge_row_by_uuid(pool, &metadata_uuid));
+        if !matches!(purged, Some(Ok(_))) {
             tracing::warn!(
                 "Could not remove the row of interrupted job {}; startup recovery will",
                 job.id
@@ -1666,19 +1677,21 @@ fn process_file_inner(
 
     let source_sha256 = SourceHash::new(source_sha256, read_beside, input_path, |h| {
         if let (Some(size), Some(mtime)) = (initial_source_size, initial_source_mtime) {
-            if let Err(e) = handle.block_on(db::store_source_sha256(
+            let stored = block_on_apart(db::store_source_sha256(
                 pool,
                 &source_path_str,
                 size,
                 mtime,
                 fingerprint,
                 h,
-            )) {
-                tracing::debug!("Could not cache the source hash: {}", e);
+            ));
+            if !matches!(stored, Some(Ok(_))) {
+                tracing::debug!("Could not cache the source hash: {:?}", stored);
             }
         }
-        if let Err(e) = handle.block_on(db::set_source_sha256(pool, &metadata_uuid, h)) {
-            tracing::warn!("Could not record the source hash of {}: {}", metadata_uuid, e);
+        let set = block_on_apart(db::set_source_sha256(pool, &metadata_uuid, h));
+        if !matches!(set, Some(Ok(_))) {
+            tracing::warn!("Could not record the source hash of {}: {:?}", metadata_uuid, set);
         }
     });
 
@@ -4386,30 +4399,82 @@ mod tests {
         }
     }
 
-    /// The passes that may run side by side, driven through a whole job.
-    /// Whether they do depends on the disk; the outcome must not.
+    struct Measurer(Box<dyn Fn() -> Result<Option<probe::MeasuredLoudness>, String> + Send + Sync>);
+
+    impl probe::LoudnessMeasurer for Measurer {
+        fn measure_loudness(
+            &self,
+            _tools: &bootstrap::ToolPaths,
+            _input_path: &Path,
+            _source: &probe::ProbeData,
+            _policy: &config::AudioPolicy,
+        ) -> Result<Option<probe::MeasuredLoudness>, String> {
+            (self.0)()
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_passes_around_the_encode_end_well_in_every_way() {
+    async fn the_passes_side_by_side_end_well_in_every_way() {
+        the_passes_end_well(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_passes_one_by_one_end_well_in_every_way() {
+        the_passes_end_well(false).await;
+    }
+
+    /// The passes around the encode, driven through a whole job.
+    async fn the_passes_end_well(beside: bool) {
         #[derive(Clone, Copy, PartialEq, Debug)]
         enum Then {
             Nothing,
+            StopInAnalysis,
+            CancelInAnalysis,
+            SourceGrowsInAnalysis,
             Stop,
             Cancel,
             LoudnessFails,
+            ProfileOff,
         }
-        for then in [Then::Nothing, Then::Stop, Then::Cancel, Then::LoudnessFails] {
-            let (queue, pool, cfg, root) = adoption_fixture("beside").await;
+        for then in [
+            Then::Nothing,
+            Then::StopInAnalysis,
+            Then::CancelInAnalysis,
+            Then::SourceGrowsInAnalysis,
+            Then::Stop,
+            Then::Cancel,
+            Then::LoudnessFails,
+            Then::ProfileOff,
+        ] {
+            let (queue, pool, mut cfg, root) = adoption_fixture("beside").await;
+            cfg.profile_a.enabled = then != Then::ProfileOff;
+            // With one of them off, the loudness waits for the scan, and a stop
+            // in it meets the finished hash.
+            cfg.profile_c.enabled = then != Then::StopInAnalysis;
+            cfg.ingestion.clean_source_after_success = then == Then::SourceGrowsInAnalysis;
             let tools = stub_tools(&root.join("tools"));
             let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
             std::fs::write(&src, b"the source").unwrap();
             let hash = fingerprint::compute_full_sha256(&src).unwrap();
             let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
 
+            // Like the runtime of the ingest, it goes away when the service is
+            // stopped, with the job still at it.
+            let worker = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let on = worker.handle().clone();
+            let worker = std::sync::Arc::new(std::sync::Mutex::new(Some(worker)));
+
             let started = std::time::Instant::now();
             tokio::task::spawn_blocking({
                 let (queue, pool, cfg, root) = (queue.clone(), pool.clone(), cfg.clone(), root.clone());
-                let running = running.clone();
+                let (running, worker, src) = (running.clone(), worker.clone(), src.clone());
                 move || {
+                    let _on = on.enter();
+                    crate::disk::ASSUMED.set(Some(beside));
                     let (q, r) = (queue.clone(), running.clone());
                     let slow = root.join("tools").join("slow");
                     // From here the output's loudness pass hangs, and what comes
@@ -4443,14 +4508,31 @@ mod tests {
                         is_silent: false,
                         is_short: false,
                     };
-                    let measurer = MockLoudnessMeasurer {
-                        measurements: std::sync::Mutex::new(vec![if then == Then::LoudnessFails {
-                            Err("no decoder".into())
-                        } else {
-                            Ok(Some(measured))
-                        }]),
-                        calls_seen: Default::default(),
-                    };
+                    let measurer = Measurer(Box::new({
+                        let (queue, running, src) = (queue.clone(), running.clone(), src.clone());
+                        move || {
+                            // The hash of so small a file is long there.
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            match then {
+                                Then::StopInAnalysis => {
+                                    running.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    worker.lock().unwrap().take().unwrap().shutdown_background();
+                                    std::thread::sleep(std::time::Duration::from_millis(300));
+                                    Err("interrupted".into())
+                                }
+                                Then::CancelInAnalysis => {
+                                    queue.request_cancel(&queue.all()[0].id).unwrap();
+                                    Err("interrupted".into())
+                                }
+                                Then::SourceGrowsInAnalysis => {
+                                    std::fs::write(&src, b"the source, and more of it").unwrap();
+                                    Ok(Some(measured.clone()))
+                                }
+                                Then::LoudnessFails => Err("no decoder".into()),
+                                _ => Ok(Some(measured.clone())),
+                            }
+                        }
+                    }));
                     let running: StillRunning =
                         std::sync::Arc::new(move || running.load(std::sync::atomic::Ordering::SeqCst));
                     process_file_sync_with_runner_and_measurer(
@@ -4471,6 +4553,9 @@ mod tests {
             .await
             .unwrap();
             assert!(started.elapsed() < std::time::Duration::from_secs(20), "{then:?}");
+            if let Some(worker) = worker.lock().unwrap().take() {
+                worker.shutdown_background();
+            }
 
             let job = queue.all().remove(0);
             let rows: Vec<(String, Option<String>)> =
@@ -4484,6 +4569,20 @@ mod tests {
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect();
             match then {
+                // What was hashed is not what is there now, so it stays.
+                Then::SourceGrowsInAnalysis => {
+                    assert!(src.exists());
+                    let cached: Vec<(i64, String)> =
+                        sqlx::query_as("SELECT size_bytes, sha256 FROM source_hash_cache")
+                            .fetch_all(&pool)
+                            .await
+                            .unwrap();
+                    assert_eq!(cached, [(b"the source".len() as i64, hash)]);
+                }
+                Then::ProfileOff => {
+                    assert_eq!(job.error.as_deref(), Some("Profile disabled"));
+                    assert_eq!((rows[0].0.as_str(), rows[0].1.as_deref()), ("error", Some(hash.as_str())));
+                }
                 Then::Nothing => {
                     assert_eq!(job.phase, jobs::JobPhase::Completed, "{:?}", job.error);
                     assert_eq!(rows[0].1.as_deref(), Some(hash.as_str()));
@@ -4500,11 +4599,11 @@ mod tests {
                     assert!(!sidecar.contains("keyframe_scan_failed"), "{sidecar}");
                 }
                 // No half row and no file; the next start takes the source again.
-                Then::Stop => {
-                    assert_eq!(job.phase, jobs::JobPhase::Queued);
+                Then::Stop | Then::StopInAnalysis => {
+                    assert_eq!(job.phase, jobs::JobPhase::Queued, "{then:?}");
                     assert!(rows.is_empty() && files.is_empty(), "{rows:?} {files:?}");
                 }
-                Then::Cancel => {
+                Then::Cancel | Then::CancelInAnalysis => {
                     assert_eq!(job.phase, jobs::JobPhase::Cancelled);
                     assert!(rows.is_empty() && files.is_empty(), "{rows:?} {files:?}");
                 }

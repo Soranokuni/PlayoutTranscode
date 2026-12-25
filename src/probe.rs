@@ -991,8 +991,10 @@ const MEASURE_ONLY: &str = "aresample=192000,loudnorm=print_format=json:linear=t
 /// the output is within the tolerance of 1 LU.
 const QUICK_MARGIN_LU: f64 = 0.5;
 /// From this length on. The full analysis counts the last 3 s of a programme
-/// twice, which on a clip of 15 s has been worth 0.4 LU.
-const QUICK_MIN_SECS: f64 = 120.0;
+/// twice, which on a clip of 15 s has been worth 0.4 LU. At 5 minutes it is
+/// worth 0.34 LU when those seconds are 10 LU louder than everything before,
+/// which the margin above still covers.
+const QUICK_MIN_SECS: f64 = 300.0;
 
 fn quick_is_enough(quick: &OutputLoudness, target_lufs: f64) -> bool {
     // False for a NaN or an infinity.
@@ -1004,7 +1006,7 @@ fn quick_is_enough(quick: &OutputLoudness, target_lufs: f64) -> bool {
 /// so the two numbers are comparable.
 ///
 /// A long programme that is clearly on target is measured the quick way. The
-/// full analysis has the word on everything else, so no verdict changes.
+/// full analysis has the word on everything else.
 pub fn measure_output_loudness(
     tools: &ToolPaths,
     path: &Path,

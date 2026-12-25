@@ -9,6 +9,10 @@ use std::path::Path;
 /// enclosure that does not say, a mechanical disk. Two passes over one file on
 /// a mechanical disk are slower side by side than one after the other.
 pub fn reads_side_by_side(path: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(assumed) = ASSUMED.get() {
+        return assumed;
+    }
     #[cfg(windows)]
     {
         windows_disk::has_no_seek_penalty(path).unwrap_or(false)
@@ -18,6 +22,13 @@ pub fn reads_side_by_side(path: &Path) -> bool {
         let _ = path;
         false
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The answer on this thread, so that a test does not depend on the disk
+    /// under `%TEMP%`.
+    pub static ASSUMED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(windows)]
