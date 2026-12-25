@@ -193,3 +193,47 @@ async fn a_hint_from_another_computer_is_told_so() {
     );
     assert_eq!(hint("127.0.0.1:5000", "192.0.2.7").await["mode"], "guarded");
 }
+
+/// The test of the graphics card loads the card, so it is refused wherever
+/// CasparCG may be using it.
+#[tokio::test]
+async fn the_card_is_tested_only_where_nothing_is_on_air() {
+    use playout_transcode::card::Card;
+    use serde_json::json;
+    let with = |card: Card, alone: bool| common::TestServerOptions {
+        config: Box::new(move |c| {
+            c.encoding.hardware_encoder = card;
+            c.encoding.hardware_without_aether = alone;
+        }),
+        ..Default::default()
+    };
+    let ask = async |s: &common::TestServer| {
+        let r = s.post_json("/api/v2/hardware-test", json!({})).await;
+        (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap()["error"].clone())
+    };
+
+    let s = common::spawn_test_server_with(with(Card::Off, true)).await;
+    assert_eq!(ask(&s).await, (409, json!("hardware_off")));
+    let s = common::spawn_test_server_with(with(Card::Nvenc, false)).await;
+    assert_eq!(ask(&s).await, (409, json!("maybe_on_air")), "no Aether ever said a word");
+
+    let s = common::spawn_test_server_with(with(Card::Nvenc, true)).await;
+    assert_eq!(ask(&s).await, (202, json!(null)));
+    let mut now = json!(null);
+    for _ in 0..200 {
+        now = s.get_json("/api/v2/hardware-test").await;
+        if now["running"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // There is no film to test with, and so no verdict.
+    assert_eq!((&now["running"], &now["hardware_encoder"]), (&json!(false), &json!("nvenc")));
+    let profiles = now["profiles"].as_array().unwrap();
+    assert!(profiles.iter().all(|p| p["used_now"] == false && p["why_not"].is_string()), "{now}");
+
+    // From the first word of an Aether on, this computer is not one without.
+    let hint = s.client().put(s.url("/api/v2/host-hint")).json(&json!({"on_air": true})).send().await.unwrap();
+    assert_eq!(hint.status(), 200);
+    assert_eq!(ask(&s).await, (409, json!("maybe_on_air")));
+}

@@ -5418,7 +5418,7 @@ mod tests {
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
         let runs = runs.lock().unwrap().clone();
-        (job.phase, job.attempt as u32, runs, said)
+        (job.phase, job.attempt, runs, said)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
