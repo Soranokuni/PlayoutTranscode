@@ -12,6 +12,7 @@
           @click="$emit('open', id)"
         >
           {{ t(`settings.${id}`) }}
+          <i v-if="unsaved(id)" :title="t('settings.dirty')"><span class="sr">{{ t('settings.dirty') }}</span></i>
         </button>
       </template>
     </nav>
@@ -51,25 +52,28 @@ import AppIcon from '../components/ui/AppIcon.vue'
 import FoldersSection from '../components/settings/FoldersSection.vue'
 import LogSection from '../components/settings/LogSection.vue'
 import LookSection from '../components/settings/LookSection.vue'
+import NoticesSection from '../components/settings/NoticesSection.vue'
 import QualitySection from '../components/settings/QualitySection.vue'
 import ServiceSection from '../components/settings/ServiceSection.vue'
 import { t } from '../i18n'
 import { stayNear } from '../lib/focus'
 import type { SettingsSection } from '../lib/route'
 import { useConfigForm } from '../composables/useConfigForm'
+import { useNotifications } from '../composables/useNotifications'
 import { useStream } from '../composables/useEventStream'
 
 const props = defineProps<{ section: SettingsSection }>()
 const emit = defineEmits<{ open: [section: SettingsSection] }>()
 
 const GROUPS: { head?: 'settings.technical'; ids: SettingsSection[] }[] = [
-  { ids: ['folders', 'quality', 'service', 'look'] },
+  { ids: ['folders', 'quality', 'service', 'notices', 'look'] },
   { head: 'settings.technical', ids: ['database', 'log'] },
 ]
 const PARTS = {
   folders: FoldersSection,
   quality: QualitySection,
   service: ServiceSection,
+  notices: NoticesSection,
   look: LookSection,
   // Large, and rarely opened.
   database: defineAsyncComponent(() => import('../components/DbViewer.vue')),
@@ -78,6 +82,9 @@ const PARTS = {
 
 const { fetchConfig } = useStream()
 const { form, dirty, saving, saveError, lockout, nextAddress, save, discard } = useConfigForm()
+const notices = useNotifications()
+/** The notices are saved by themselves, so the bar below says nothing of them. */
+const unsaved = (id: SettingsSection) => id === 'notices' && notices.dirty.value && props.section !== id
 const isForm = computed(() => ['folders', 'quality', 'service'].includes(props.section))
 const askBody = computed(() => {
   const what = lockout.value ?? []
@@ -110,7 +117,9 @@ function onArrow(e: KeyboardEvent) {
 function onKey(e: KeyboardEvent) {
   if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyS') return
   e.preventDefault()
-  if (dirty.value) void stay(() => save())
+  if (props.section === 'notices') {
+    if (notices.dirty.value) void stay(notices.save)
+  } else if (dirty.value) void stay(() => save())
 }
 onMounted(() => {
   void fetchConfig()
@@ -155,9 +164,26 @@ nav button.is-active {
   background: color-mix(in srgb, var(--accent-primary) 16%, transparent);
   font-weight: var(--fw-semibold);
 }
+nav button i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-left: var(--space-1);
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--status-warning);
+}
+.sr {
+  position: absolute;
+  width: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 .body {
   min-width: 0;
   overflow: auto;
+  /* The notices have their save bar inside, over the end of the page. */
+  scroll-padding-bottom: 64px;
   padding: var(--space-4);
 }
 .body:focus {

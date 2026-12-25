@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 
 export const PAGES = ['home', 'library', 'queue', 'settings'] as const
 export type PageId = (typeof PAGES)[number]
-const SECTIONS = ['folders', 'quality', 'service', 'look', 'database', 'log'] as const
+const SECTIONS = ['folders', 'quality', 'service', 'notices', 'look', 'database', 'log'] as const
 export type SettingsSection = (typeof SECTIONS)[number]
 
 const parts = ref<string[]>([])

@@ -40,6 +40,7 @@ import { go, page, PAGES, section, type PageId } from './lib/route'
 import { actionsKey, createActions } from './composables/useActions'
 import { configFormKey, createConfigForm } from './composables/useConfigForm'
 import { streamKey, useEventStream } from './composables/useEventStream'
+import { useNotifications } from './composables/useNotifications'
 import { uploading, uploadsOpen } from './composables/useUploads'
 
 const stream = useEventStream()
@@ -104,8 +105,9 @@ async function answer() {
   }
 }
 
+const notices = useNotifications()
 function onLeave(e: BeforeUnloadEvent) {
-  if (settings.dirty.value || uploading.value) e.preventDefault()
+  if (settings.dirty.value || notices.dirty.value || uploading.value) e.preventDefault()
 }
 onMounted(() => {
   void load()

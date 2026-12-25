@@ -1,4 +1,5 @@
 import { call } from '../api/call'
+import { notify, notifying } from '../lib/notify'
 import { ref, shallowRef, computed, inject, onMounted, onUnmounted, type InjectionKey } from 'vue'
 import {
   apiFetch,
@@ -1106,10 +1107,12 @@ export function useEventStream() {
   let asleep = false
   function connectSSE() {
     if (isAuthRequired()) return
+    // Nobody sees the page, but Windows may still have to show something.
+    const only = asleep ? '?only=notice' : ''
     if (sseConnection) sseConnection.close()
     window.clearTimeout(reconnectTimer)
     reconnectTimer = 0
-    sseConnection = new EventSource(eventSourceUrl('/api/events'))
+    sseConnection = new EventSource(eventSourceUrl(`/api/events${only}`))
 
     sseConnection.addEventListener('progress', (e) => {
       try { handleSSEEvent('progress', JSON.parse(e.data)) } catch { /* ignore parse errors */ }
@@ -1133,6 +1136,9 @@ export function useEventStream() {
     // it has already lost events for, and silently shows a stale queue.
     sseConnection.addEventListener('resync', (e) => {
       try { handleSSEEvent('resync', JSON.parse(e.data)) } catch { handleSSEEvent('resync', {}) }
+    })
+    sseConnection.addEventListener('notice', (e) => {
+      try { notify(JSON.parse(e.data)) } catch { /* nothing to show */ }
     })
     // Aether went on or off air.
     sseConnection.addEventListener('air_guard', () => {
@@ -1248,6 +1254,7 @@ export function useEventStream() {
         window.clearTimeout(reconnectTimer)
         sseConnection?.close()
         sseConnection = null
+        if (notifying()) connectSSE()
       }, SLEEP_AFTER_MS)
     } else if (!isAuthRequired()) {
       // `connected` fetches everything again after the stream was closed.
