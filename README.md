@@ -152,6 +152,9 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `POST /api/assets/{uuid}/subclip`: Create a virtual subclip without duplicating physical media.
 - `POST /api/assets/{uuid}/trash`: Soft-delete an asset to the Recycle Bin.
 - `POST /api/assets/{uuid}/restore`: Restore an asset from the Recycle Bin.
+- `POST /api/v2/assets/{uuid}/previews`: Make the thumbnail, filmstrip and waveform of one asset, in any profile.
+- `POST /api/v2/assets/{uuid}/play`: Get a short-lived address (`/api/v2/play/<ticket>`) that a browser can play the file from, without the API token in it.
+- `PUT /api/v2/in-use`, `GET /api/v2/in-use`, `POST /api/v2/in-use/check`: What Aether's rundowns use, and whether a file is among it.
 - `DELETE /api/assets/{uuid}/purge`: Permanently delete an asset from disk (reference-checked).
 - `POST /api/assets/{uuid}/regenerate-sidecar`: Re-export `.uuid.json` metadata sidecar.
 
@@ -172,10 +175,12 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `GET /api/jobs/failed`: List failed jobs with error logs.
 - `POST /api/jobs/{id}/retry`: Retry a failed job.
 - `POST /api/jobs/{id}/cancel`: Cancel an active or pending job.
+- `PUT /api/jobs/{id}/place`: Move a waiting job right before or after another one.
 - `GET /api/events`: Server-Sent Events (SSE) stream emitting real-time job progress and completion events.
 
 ### System & Diagnostics
 - `GET /api/health`: Service health, uptime, and database status.
+- `GET /api/v2/overview`: Room on the disks, how fast they fill, what the recycle bin holds, and the speed of the last 24 hours.
 - `GET /api/toolchain`: Probed status of `ffmpeg` and `ffprobe` binaries.
 - `GET /api/config`: Read current runtime configuration.
 - `PUT /api/config`: Update and reload configuration dynamically.

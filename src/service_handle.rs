@@ -871,7 +871,9 @@ pub fn start_processing_loop(
 
             let (previews, findings) =
                 (cfg.performance.makes_previews(), cfg.performance.finds_black_silence_freeze());
-            if previews || findings {
+            // In the light profile it waits, without a timer, to be asked for one.
+            let on_request = cfg.performance.previews != config::Switch::Off;
+            if on_request || findings {
                 let worker = crate::previews::Worker {
                     handle: gate.clone(),
                     generation,
@@ -880,6 +882,7 @@ pub fn start_processing_loop(
                     tools: tools.clone(),
                     light: cfg.performance.profile == config::PerformanceProfile::Light,
                     previews,
+                    on_request,
                     findings,
                 };
                 tokio::spawn(worker.run());

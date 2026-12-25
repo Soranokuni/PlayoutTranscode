@@ -245,6 +245,12 @@ pub struct Progress {
     backlog: AtomicUsize,
     /// The operator wants the old files now. Until they are done, or the run ends.
     asked: AtomicBool,
+    /// There is a worker that makes the previews of a single file when asked.
+    takes_single: AtomicBool,
+    /// The files somebody asked for by hand, and whether the worker has yet to
+    /// hear of it. In memory: on disk `preview_due` marks every new file, which
+    /// the light profile leaves alone.
+    single: parking_lot::Mutex<HashMap<String, bool>>,
     wake: tokio::sync::Notify,
 }
 
@@ -292,6 +298,18 @@ impl ServiceHandle {
         p.wake.notify_one();
         Ok(())
     }
+
+    /// Somebody wants to see the previews of this one file, in any profile.
+    /// Under the rules of a new file, and before everything else that is old.
+    pub fn make_previews_of(&self, uuid: &str) -> Result<(), &'static str> {
+        let p = &self.previews;
+        if !p.takes_single.load(Ordering::SeqCst) {
+            return Err("not_running");
+        }
+        p.single.lock().insert(uuid.to_string(), true);
+        p.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// While there is a worker. Gone with it, however it ends: the next run asks again.
@@ -302,6 +320,7 @@ impl Working {
         progress.light.store(light, Ordering::SeqCst);
         // Asked for in the moment the last run ended.
         progress.asked.store(false, Ordering::SeqCst);
+        progress.single.lock().clear();
         progress.works.store(true, Ordering::SeqCst);
         Self(progress.clone())
     }
@@ -310,7 +329,7 @@ impl Working {
 impl Drop for Working {
     fn drop(&mut self) {
         let p = &self.0;
-        for flag in [&p.works, &p.active, &p.asked] {
+        for flag in [&p.works, &p.active, &p.asked, &p.takes_single] {
             flag.store(false, Ordering::SeqCst);
         }
         p.backlog.store(0, Ordering::SeqCst);
@@ -325,8 +344,10 @@ pub struct Worker {
     pub pool: Arc<SqlitePool>,
     pub tools: ToolPaths,
     pub light: bool,
-    /// Whether to make previews at all.
+    /// Whether to make previews by itself.
     pub previews: bool,
+    /// Whether to make those of a file that somebody asks for.
+    pub on_request: bool,
     /// Whether to look for black, silence and freeze in files that were
     /// published without it. A whole decode of each, so after everything else.
     pub findings: bool,
@@ -358,9 +379,17 @@ fn old_ones_are_done(todo: &[Task], later: &Later) -> bool {
 impl Worker {
     async fn todo(&self) -> Result<Vec<Task>, sqlx::Error> {
         let mut todo = Vec::new();
-        if self.previews {
-            let rows = db::preview_candidates(&self.pool).await?;
-            todo.extend(rows.into_iter().map(|row| Task { row, findings: false }));
+        let single = &self.handle.previews.single;
+        let asked: HashSet<String> = single.lock().keys().cloned().collect();
+        if self.previews || !asked.is_empty() {
+            let mut rows = db::preview_candidates(&self.pool).await?;
+            // Made, or hopeless. Not one that was asked for again just now.
+            single.lock().retain(|uuid, news| *news || !asked.contains(uuid) || rows.iter().any(|r| r.uuid == *uuid));
+            rows.retain(|r| self.previews || asked.contains(&r.uuid));
+            todo.extend(rows.into_iter().map(|mut row| {
+                row.due |= asked.contains(&row.uuid);
+                Task { row, findings: false }
+            }));
         }
         if self.findings && !self.light {
             let rows = db::analysis_candidates(&self.pool).await?;
@@ -381,6 +410,13 @@ impl Worker {
         let Some(dir) = dir_of(&self.pool) else { return };
         let progress = &self.handle.previews;
         let _working = Working::new(progress, self.light);
+        let by_itself = self.previews || self.findings;
+        progress.works.store(by_itself, Ordering::SeqCst);
+        progress.takes_single.store(self.on_request, Ordering::SeqCst);
+        // Not even a look at the folder before somebody asks.
+        while !by_itself && progress.single.lock().is_empty() {
+            progress.wake.notified().await;
+        }
         if let Err(e) = tidy(&self.pool, &dir).await {
             tracing::warn!("Previews: the folder could not be checked: {}", e);
         }
@@ -394,6 +430,10 @@ impl Worker {
         let mut announced = Instant::now();
         loop {
             let asked = progress.asked.load(Ordering::SeqCst);
+            for (uuid, news) in progress.single.lock().iter_mut().filter(|(_, news)| **news) {
+                *news = false;
+                later.remove(&(uuid.clone(), false));
+            }
             let found = self.todo().await;
             let known = found.is_ok();
             let mut todo = found.unwrap_or_else(|e| {
@@ -404,7 +444,7 @@ impl Worker {
             let done = known && old_ones_are_done(&todo, &later);
             let waiting = todo.len();
             todo.retain(|t| !later.contains_key(&t.key()));
-            todo.sort_by_key(|t| (t.findings, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
+            todo.sort_by_key(|t| (t.findings, !t.row.due, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
             let backlog = todo.iter().filter(|t| !t.row.due).count();
             progress.backlog.store(backlog, Ordering::SeqCst);
             if asked && done {
@@ -443,6 +483,7 @@ impl Worker {
                 }
                 Err(Failure::Interrupted) => {}
                 Err(Failure::NoFile) => {
+                    progress.single.lock().remove(&next.uuid);
                     later.insert(task.key(), Instant::now() + LATER_IF_GONE);
                 }
                 Err(Failure::NotNow(why)) => {
@@ -503,6 +544,11 @@ impl Worker {
                     _ = self.jobs.library_change(), if self.previews => {
                         let rows = db::preview_candidates(&self.pool).await.unwrap_or_default();
                         if rows.into_iter().any(|r| r.due && !later.contains_key(&(r.uuid, false))) {
+                            reading.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ = self.handle.previews.wake.notified() => {
+                        if !self.handle.previews.single.lock().is_empty() {
                             reading.0.store(true, Ordering::SeqCst);
                         }
                     }
@@ -1299,6 +1345,104 @@ mod tests {
         assert!(paced >= Duration::from_millis(500) && paced < Duration::from_secs(4), "{paced:?}");
     }
 
+    async fn published(pool: &SqlitePool, uuid: &str, path: &str, ms: i64) {
+        db::insert_processing(pool, uuid, 1, None, path, uuid).await.unwrap();
+        // As after a publish: the light profile must not take that for a wish.
+        let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = ?1, trim_out_ms = ?1,
+                   preview_due = 1 WHERE uuid = ?2";
+        sqlx::query(sql).bind(ms).bind(uuid).execute(pool).await.unwrap();
+    }
+
+    fn light_worker(handle: &ServiceHandle, pool: &Arc<SqlitePool>, tools: ToolPaths) -> Worker {
+        Worker {
+            handle: handle.clone(),
+            generation: handle.run_nothing(),
+            jobs: JobQueue::new(tokio::sync::broadcast::channel(64).0, None),
+            pool: pool.clone(),
+            tools,
+            light: true,
+            previews: false,
+            on_request: true,
+            findings: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_light_profile_makes_what_was_asked_for_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("jobs.db")).await.unwrap());
+        for uuid in ["a", "b", "c"] {
+            published(&pool, uuid, &format!("D:/t/{uuid}.mp4"), 4_000).await;
+        }
+        let handle = quiet_handle();
+        assert_eq!(handle.make_previews_of("b"), Err("not_running"));
+        let worker = light_worker(&handle, &pool, ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() });
+        let _run = Working::new(&handle.previews, true);
+        handle.previews.takes_single.store(true, Ordering::SeqCst);
+        let todo = || async { worker.todo().await.unwrap().into_iter().map(|t| (t.row.uuid, t.row.due)).collect::<Vec<_>>() };
+        assert!(todo().await.is_empty());
+
+        // Twice is once. It waits for no operator and no ingest, and for a pause.
+        handle.make_previews_of("b").unwrap();
+        handle.make_previews_of("b").unwrap();
+        assert_eq!(todo().await, [("b".to_string(), true)]);
+        assert!(may_run(true, handle.previews.situation(&handle)));
+        // The others of the normal profile stay what they are.
+        db::nobody_waits_for_previews(&pool).await.unwrap();
+        let normal = Worker { previews: true, light: false, ..worker.clone() };
+        let due: Vec<_> = normal.todo().await.unwrap().into_iter().filter(|t| t.row.due).map(|t| t.row.uuid).collect();
+        assert_eq!(due, ["b"]);
+
+        // Done, and forgotten, but not a wish that came meanwhile.
+        db::save_thumb(&pool, "b", 500).await.unwrap();
+        db::save_shared_previews(&pool, "D:/t/b.mp4", "{}").await.unwrap();
+        assert!(todo().await.is_empty() && handle.previews.single.lock().contains_key("b"));
+        handle.previews.single.lock().insert("b".into(), false);
+        assert!(todo().await.is_empty() && handle.previews.single.lock().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
+    async fn the_light_profile_makes_one_file_while_aether_is_on_air() {
+        let bin = PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
+        let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let tools = ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("data").join("jobs.db")).await.unwrap());
+        let clip = root.join("clip.mp4").to_string_lossy().into_owned();
+        let mut cmd = Command::new(&tools.ffmpeg);
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4", "-f", "lavfi", "-i", "sine=d=4"]);
+        assert!(cmd.args(["-c:v", "libx264", "-preset", "ultrafast", &clip]).status().unwrap().success());
+        let other = root.join("other.mp4").to_string_lossy().into_owned();
+        std::fs::copy(&clip, &other).unwrap();
+        published(&pool, "mine", &clip, 4_000).await;
+        published(&pool, "other", &other, 4_000).await;
+
+        let handle = quiet_handle();
+        hint(&handle, true);
+        let running = tokio::spawn(light_worker(&handle, &pool, tools).run());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(db::preview_candidates(&pool).await.unwrap().len(), 2, "nothing by itself");
+        assert_eq!(handle.catch_up(true), Err("not_running"), "as before");
+        handle.make_previews_of("mine").unwrap();
+        for n in 0.. {
+            if db::preview_candidates(&pool).await.unwrap().len() == 1 {
+                break;
+            }
+            assert!(n < 1_200, "it is not made");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left = db::preview_candidates(&pool).await.unwrap();
+        assert!(left.len() == 1 && left[0].uuid == "other", "{left:?}");
+        running.abort();
+        let _ = running.await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn what_was_asked_for_ends_when_only_hopeless_files_are_left() {
         let task = |uuid: &str, due| Task { row: db::PreviewCandidate { uuid: uuid.into(), due, tries: 0 }, findings: false };
@@ -1434,6 +1578,7 @@ mod tests {
             tools: tools.clone(),
             light: false,
             previews: true,
+            on_request: true,
             findings: true,
         };
         let running = tokio::spawn(worker.clone().run());

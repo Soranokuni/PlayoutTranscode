@@ -24,30 +24,57 @@ pub fn reads_side_by_side(path: &Path) -> bool {
     }
 }
 
+/// The room on a volume, for this account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Space {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// What this account may still write on the volume of `folder`. `None` when
 /// nobody can say.
 pub fn free_bytes(folder: &Path) -> Option<u64> {
+    space(folder).map(|s| s.free_bytes)
+}
+
+/// `None` when nobody can say, as for a folder that is not there.
+pub fn space(folder: &Path) -> Option<Space> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0u64;
-        // SAFETY: NUL-terminated and alive through the call; two of the three
-        // answers are not wanted.
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: NUL-terminated and alive through the call; the third answer
+        // is not wanted.
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
                 wide.as_ptr(),
                 &mut free,
-                std::ptr::null_mut(),
+                &mut total,
                 std::ptr::null_mut(),
             )
         };
-        (ok != 0).then_some(free)
+        (ok != 0).then_some(Space { free_bytes: free, total_bytes: total })
     }
     #[cfg(not(windows))]
     {
         let _ = folder;
         None
+    }
+}
+
+/// Whether what one folder gains is missing from the other.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let of = windows_disk::volume_of;
+        of(a).is_some_and(|v| of(b) == Some(v))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let of = |p: &Path| p.metadata().map(|m| m.dev()).ok();
+        of(a).is_some_and(|v| of(b) == Some(v))
     }
 }
 
@@ -72,6 +99,27 @@ mod windows_disk {
         IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    /// The volume a folder is on: its own name, whatever drive letter or folder
+    /// it is mounted at, or `\\server\share\` for a share.
+    pub fn volume_of(path: &Path) -> Option<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut mount = [0u16; 1024];
+        let mut volume = [0u16; 64];
+        let text = |w: &[u16]| {
+            let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+            String::from_utf16_lossy(&w[..end]).to_lowercase()
+        };
+        // SAFETY: both names are NUL-terminated and the buffers have the length
+        // that is given.
+        unsafe {
+            if GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) == 0 {
+                return None;
+            }
+            let named = GetVolumeNameForVolumeMountPointW(mount.as_ptr(), volume.as_mut_ptr(), volume.len() as u32);
+            Some(text(if named != 0 { &volume } else { &mount }))
+        }
+    }
 
     /// `None` when the volume cannot be asked. Needs no elevation: the volume is
     /// opened for its properties only.
@@ -141,5 +189,18 @@ mod tests {
         assert!(!reads_side_by_side(Path::new("")));
         // The answer for a real disk depends on the disk; it must only come.
         let _ = reads_side_by_side(&std::env::temp_dir());
+    }
+
+    #[test]
+    fn two_folders_of_one_disk_share_its_room() {
+        let here = std::env::temp_dir();
+        assert!(same_volume(&here, &here.join(".")));
+        assert!(!same_volume(&here, Path::new(r"\\192.0.2.7\media")));
+        #[cfg(windows)]
+        {
+            let s = space(&here).expect("the disk of %TEMP%");
+            assert!(s.free_bytes <= s.total_bytes && s.total_bytes > 0, "{s:?}");
+            assert_eq!(space(&here.join("not-there-at-all")), None);
+        }
     }
 }
