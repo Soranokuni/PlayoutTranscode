@@ -146,6 +146,7 @@ export const el = {
   'queue.history': 'Τελευταίες 5 μέρες ({n})',
   'queue.historyDone': 'Έτοιμο',
   'queue.historySkipped': 'Υπάρχει ήδη',
+  'queue.historyInBin': 'Είναι στον κάδο',
   'queue.historyFailed': 'Το ίδιο αρχείο είχε αποτύχει',
   'queue.historyCancelled': 'Ακυρώθηκε',
   'queue.duplicateOf': 'ίδιο με {id}',
@@ -216,6 +217,8 @@ export const el = {
   'error.cancelled.hint': 'Το ακύρωσε κάποιος. Δεν μπήκε τίποτα στη βιβλιοθήκη.',
   'error.held_after_cancel': 'Το είχες ακυρώσει',
   'error.held_after_cancel.hint': 'Γι’ αυτό δεν μπήκε στην εκκίνηση. Βάλ’ το τώρα ή άσ’ το.',
+  'error.in_recycle_bin': 'Είναι στον κάδο',
+  'error.in_recycle_bin.hint': 'Γι’ αυτό δεν ξαναμπήκε. Βγάλ’ το από τον κάδο ή βάλε το αρχείο πάλι.',
   'error.duplicate_skipped': 'Υπάρχει ήδη',
   'error.duplicate_skipped.hint': 'Παλιότερη έκδοση το έγραφε ως αποτυχία. Δεν είναι.',
 

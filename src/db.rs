@@ -314,6 +314,12 @@ pub async fn recover_failed_assets(
     for status in ["error", "processing"] {
         let rows = find_all_with_status(pool, status).await?;
         for a in rows {
+            // In the recycle bin it is a person's decision, not debris. Without
+            // its row the file would be ingested again.
+            if a.deleted_at.is_some() {
+                out.kept_dead += 1;
+                continue;
+            }
             // T-5 put a new kind of row into `error`: a mezzanine that encoded
             // cleanly and then failed QC. Its `current_path` is the *published*
             // file, not a source in the watch folder, and it carries the
@@ -1100,6 +1106,9 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         ("preview_tries", "INTEGER", "0"),
         ("preview_due", "INTEGER", "0"),
         ("ingest_source", "TEXT", "NULL"),
+        // See `check_bin_hold`.
+        ("bin_told_for", "TEXT", "NULL"),
+        ("bin_released_for", "TEXT", "NULL"),
     ] {
         let sql = if default == "NULL" {
             format!(
@@ -2571,7 +2580,7 @@ pub async fn purge_unusable_rows_by_fingerprint(
 ) -> Result<FingerprintPurge, sqlx::Error> {
     let rows: Vec<(String, String, i64, i64, i64, String, Option<String>)> = sqlx::query_as(
         "SELECT uuid, status, trim_in_ms, trim_out_ms, duration_ms, current_path, parent_uuid
-         FROM media_assets WHERE fingerprint = ?1",
+         FROM media_assets WHERE fingerprint = ?1 AND deleted_at IS NULL",
     )
     .bind(fingerprint)
     .fetch_all(pool)
@@ -3954,6 +3963,71 @@ pub async fn store_source_sha256(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// A file that is not ingested because its clip is in the recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinHold {
+    pub uuid: String,
+    /// The queue has said so before.
+    pub told: bool,
+}
+
+/// Is the clip of exactly these bytes in the recycle bin, and is it to stay
+/// there?
+///
+/// Sources stay in the watch folder and every start offers all of them, so a
+/// binned clip used to come back as a new asset at the next restart.
+///
+/// `put_there`: when the file came to its place. After the clip went into the
+/// bin, somebody put it there again and wants it. `asked`: a person asked for
+/// it, which is remembered, so that a restart in the middle does not lose it.
+///
+/// Both marks hold the `deleted_at` they were made for. A clip that is restored
+/// and binned again starts anew.
+pub async fn check_bin_hold(
+    pool: &SqlitePool,
+    fingerprint: i64,
+    source_sha256: &str,
+    put_there: Option<chrono::DateTime<chrono::Utc>>,
+    asked: bool,
+) -> Result<Option<BinHold>, sqlx::Error> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT uuid, deleted_at, bin_told_for, bin_released_for FROM media_assets
+          WHERE fingerprint = ?1 AND source_sha256 = ?2
+            AND deleted_at IS NOT NULL AND parent_uuid IS NULL
+          ORDER BY deleted_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(fingerprint)
+    .bind(source_sha256)
+    .fetch_optional(pool)
+    .await?;
+    let Some((uuid, deleted_at, told_for, released_for)) = row else {
+        return Ok(None);
+    };
+    if released_for.as_ref() == Some(&deleted_at) {
+        return Ok(None);
+    }
+    let put_there_since = put_there
+        .zip(chrono::DateTime::parse_from_rfc3339(&deleted_at).ok())
+        .is_some_and(|(there, binned)| there > binned);
+    if asked || put_there_since {
+        sqlx::query("UPDATE media_assets SET bin_released_for = ?1 WHERE uuid = ?2 AND deleted_at = ?1")
+            .bind(&deleted_at)
+            .bind(&uuid)
+            .execute(pool)
+            .await?;
+        return Ok(None);
+    }
+    if told_for.as_ref() == Some(&deleted_at) {
+        return Ok(Some(BinHold { uuid, told: true }));
+    }
+    sqlx::query("UPDATE media_assets SET bin_told_for = ?1 WHERE uuid = ?2 AND deleted_at = ?1")
+        .bind(&deleted_at)
+        .bind(&uuid)
+        .execute(pool)
+        .await?;
+    Ok(Some(BinHold { uuid, told: false }))
 }
 
 /// What a watch-folder offer of a cancelled source should do.
