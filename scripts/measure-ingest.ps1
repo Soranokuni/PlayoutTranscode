@@ -111,7 +111,7 @@ function Get-LogTimeMs([string]$Prefix, [string]$Path) {
 function Get-Stage($Call, [string]$Source) {
     $a = $Call.args
     # Since 4.0.0: thumbnail, filmstrip and waveform, made after the file is ready.
-    if ($a -contains "pipe:1") { return "previews (after ready)" }
+    if ($a -contains "pipe:1" -and $a -notcontains "-progress") { return "previews (after ready)" }
     $onSource = $a -contains $Source
     if ($Call.tool -eq "ffprobe") {
         if ($a -contains "-show_entries") { return "keyframes" }
