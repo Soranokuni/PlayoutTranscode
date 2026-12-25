@@ -136,6 +136,11 @@ Properties inherited from these args:
 - Container: MP4, faststart (`+faststart`). `-map_metadata -1` strips source metadata except the injected `playoutvue_id` tag.
 - Audio mapping is optional (`0:a:0?`): sources without audio still encode.
 - `-threads` is always explicit: `ffmpeg_threads` override, else `cpu_cores / max_concurrency` (min 1) (`src/config.rs:74-94`).
+  An encode that starts while no other job runs or waits, with Aether there and reporting off air, gets
+  `cpu_cores` threads, or every logical core up to 16 when that is 0. Never with `ffmpeg_threads` set, nor on a
+  system that refuses the CPU share, since nothing could hold it back when Aether goes on air. Measured on 40 s
+  of 1080p25, 1080i50 and 576p25 with 12 threads instead of 3: 2.2 to 2.3 times as fast, SSIM equal or up by
+  0.0001, VMAF within 0.02, 1 to 2% more bytes. While Aether is on air: see `air_guard` in the contract.
 - `-video_track_timescale` = `fps_den × 1000` = 1000.
 
 ## 4. Audio branch (`src/profiles.rs:202-225`)

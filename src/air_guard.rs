@@ -78,6 +78,8 @@ struct State {
     /// `None` until the first hint this registry ever got.
     heard: Option<Heard>,
     last_hint: Option<Instant>,
+    /// By this run of the service, and not only read back from the last one.
+    heard_in_this_run: bool,
     applied: Option<Limits>,
     cpu_refused: Option<String>,
 }
@@ -96,6 +98,7 @@ impl AirGuard {
                 settings: AirGuardConfig::default(),
                 heard: None,
                 last_hint: None,
+                heard_in_this_run: false,
                 applied: None,
                 cpu_refused: None,
             })),
@@ -160,6 +163,7 @@ impl AirGuard {
         let changed = st.heard != Some(heard);
         st.heard = Some(heard);
         st.last_hint = Some(now);
+        st.heard_in_this_run = true;
         if changed || st.still_limited() {
             self.enforce(&mut st);
         }
@@ -195,6 +199,25 @@ impl AirGuard {
 
     pub fn mode(&self) -> Mode {
         self.state.lock().mode()
+    }
+
+    /// Whether Aether is there right now and says it is not on air. Not the
+    /// opposite of [`Self::mode`]: with an Aether that does not report, or that
+    /// is gone, nobody knows, and the answer is no.
+    pub fn aether_is_off_air(&self) -> bool {
+        self.off_air_at(Instant::now())
+    }
+
+    fn off_air_at(&self, now: Instant) -> bool {
+        let st = self.state.lock();
+        // Without the guard, or with all of the CPU as its share, nothing would
+        // slow the encode down again when Aether goes on air.
+        let g = &st.settings;
+        let can_slow_down = g.enabled && g.cpu_percent.max(g.cpu_percent_tight) < 100;
+        can_slow_down
+            && st.heard_in_this_run
+            && st.heard.is_some_and(|h| !h.on_air)
+            && !st.contact_lost(now)
     }
 
     pub fn status(&self) -> serde_json::Value {
@@ -347,6 +370,12 @@ impl Slots {
         self.hand_out();
     }
 
+    /// Whether at most one job runs and none waits.
+    pub fn quiet(&self) -> bool {
+        let st = self.0.lock();
+        st.running <= 1 && st.waiting.iter().all(|w| w.is_closed())
+    }
+
     pub fn try_acquire(&self) -> Option<Slot> {
         let mut st = self.0.lock();
         let free = st.has_room() && st.waiting.iter().all(|w| w.is_closed());
@@ -416,6 +445,56 @@ mod tests {
 
     fn hint(on_air: bool, headroom: Option<Headroom>) -> HostHint {
         HostHint { on_air, headroom }
+    }
+
+    /// The condition for an encode to take the whole computer.
+    #[test]
+    fn only_an_aether_that_is_there_and_off_air_counts_as_off_air() {
+        let (g, _, _) = guard(false);
+        let t0 = Instant::now();
+        assert!(!g.off_air_at(t0), "never heard: the Aether of an older version");
+        g.hint_at(hint(false, None), false, t0);
+        assert!(!g.off_air_at(t0), "another computer");
+        g.hint_at(hint(false, None), true, t0);
+        assert!(g.off_air_at(t0 + Duration::from_secs(14)));
+        assert!(!g.off_air_at(t0 + Duration::from_secs(15)), "gone");
+        g.hint_at(hint(true, None), true, t0);
+        assert!(!g.off_air_at(t0));
+        g.hint_at(hint(false, None), true, t0);
+        g.configure(&AirGuardConfig { enabled: false, ..Default::default() });
+        assert!(!g.off_air_at(t0), "nothing would slow it down on air");
+        g.configure(&AirGuardConfig { cpu_percent: 100, ..Default::default() });
+        assert!(!g.off_air_at(t0), "nor here");
+
+        // A restart remembers the state, and has not heard from anybody.
+        let saved = g.saved().unwrap();
+        let (g, _, _) = guard(false);
+        g.restore(&saved);
+        assert!(!g.off_air_at(Instant::now()));
+        g.hint(hint(false, None), true);
+        assert!(g.off_air_at(Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn quiet_means_one_job_and_nobody_waiting() {
+        let slots = Slots::default();
+        slots.set_max(2);
+        let a = slots.try_acquire().unwrap();
+        assert!(slots.quiet());
+        let b = slots.try_acquire().unwrap();
+        assert!(!slots.quiet());
+        slots.one_at_a_time(true);
+        drop(b);
+        let waiting = tokio::spawn({
+            let slots = slots.clone();
+            async move { slots.acquire().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!slots.quiet());
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(slots.quiet());
+        drop(a);
     }
 
     fn percents(calls: &Calls) -> Vec<Option<u32>> {

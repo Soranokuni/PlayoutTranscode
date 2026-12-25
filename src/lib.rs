@@ -11,6 +11,7 @@ pub mod app;
 pub mod bootstrap;
 pub mod child;
 pub mod config;
+pub mod container;
 pub mod db;
 pub mod disk;
 pub mod encoder;

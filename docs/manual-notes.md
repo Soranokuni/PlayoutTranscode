@@ -35,6 +35,11 @@ written from this list.
   Aether goes away without saying it is off air (a crash), the limit stays, also after a restart of
   the service, until Aether comes back or somebody presses **Full speed** there. Settings:
   `[air_guard]` in `config.toml`. An older Aether does not report, and nothing changes for it.
+- When one file is ingested and Aether is open and off air, the encode uses the whole computer and takes less
+  than half the time, with the same picture. It holds back by itself when Aether goes on air. If
+  "Threads per encode" or "CPU cores budget" is set in the settings, that number stands.
+- An MP4, MOV or MXF that arrived whole starts about 6 seconds after the copy ends; it used to take 12 to 15.
+  A copy that is slow or stops half-way is not taken early. A longer wait set in the settings stays as it is.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

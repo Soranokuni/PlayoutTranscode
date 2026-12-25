@@ -289,7 +289,10 @@ maxrate = "8M"
 bufsize = "12M"
 
 [ingestion]
-# Seconds a file must sit unchanged before it is considered complete.
+# Seconds a file must sit unchanged before it is considered complete. With
+# poll_secs up to 10 and stable_polls_min up to 2, an MP4, MOV or MXF that is
+# whole by its own structure and that nobody has open is taken right after them.
+# Every other file also waits for its stable polls.
 settle_secs = 5
 poll_secs = 10
 max_concurrency = 2

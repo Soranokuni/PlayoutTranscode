@@ -160,6 +160,9 @@ pub async fn run_service(
 
     // Before anything can spawn FFmpeg: this PC may be on air right now, with
     // the service restarting under it.
+    if let Err(e) = crate::child::try_cpu_share() {
+        tracing::warn!("The CPU share of FFmpeg cannot be limited here ({}): every encode keeps to the threads of the settings", e);
+    }
     service_handle.air_guard.configure(&app_config.air_guard);
     match db::meta_get(&pool, db::META_AIR_GUARD).await {
         Ok(Some(saved)) => service_handle.air_guard.restore(&saved),

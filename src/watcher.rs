@@ -208,6 +208,9 @@ pub async fn watch_loop(
     // Paths `notify` has reported and that are not yet queued.
     let mut hot: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let hot_ticks = poll_secs.max(1);
+    // An operator who made the wait longer than the default wants it.
+    let mut early = (stable_polls_min <= 2 && poll_secs <= 10).then(EarlyWatch::default);
+    let mut early_rests_until = std::time::Instant::now();
     let rules = ReadinessRules {
         settle_secs,
         stable_polls_min,
@@ -357,7 +360,125 @@ pub async fn watch_loop(
             }
         }
 
+        // The files that say themselves that they are complete need not wait for
+        // the polls. A folder full of new files is left to the usual rule.
+        if let Some(watch) = early.as_mut().filter(|_| {
+            !hot.is_empty()
+                && hot.len() <= EARLY_MAX_FILES
+                && std::time::Instant::now() >= early_rests_until
+        }) {
+            let started = std::time::Instant::now();
+            let paths: Vec<PathBuf> = hot.iter().cloned().collect();
+            let mut w = std::mem::take(watch);
+            let settle = std::time::Duration::from_secs(settle_secs);
+            let looked = tokio::task::spawn_blocking(move || {
+                let ready = w.look(&paths, std::time::Instant::now(), settle, |p| {
+                    is_file_available_for_reading(p).then(|| crate::container::is_complete(p))
+                });
+                (w, ready)
+            })
+            .await;
+            match looked {
+                Ok((w, ready)) => {
+                    *watch = w;
+                    for (path, identity) in ready {
+                        hot.remove(&path);
+                        if queued.get(&path) == Some(&identity) {
+                            continue;
+                        }
+                        tracing::info!("Watch: complete file ready: {}", path.display());
+                        if tx.send(path.clone()).await.is_err() {
+                            tracing::error!("Watch: channel closed, stopping");
+                            return;
+                        }
+                        queued.insert(path, identity);
+                    }
+                }
+                Err(e) => tracing::error!("Watch: completeness check failed: {}", e),
+            }
+            // The polls of all files are counted in turns of this loop, and a
+            // slow share would stretch them.
+            if started.elapsed() > EARLY_MAX_TIME {
+                early_rests_until = std::time::Instant::now() + EARLY_REST;
+            }
+        }
+
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// More new files than this at once are not looked at every second.
+const EARLY_MAX_FILES: usize = 50;
+/// A look that takes longer is not repeated for a while.
+const EARLY_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+const EARLY_REST: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Finds the files that can be taken before the stable polls are over: held
+/// still for the settle time under our own eyes, with nobody writing to them,
+/// and complete by their container.
+///
+/// Our own clock and not the file's date, which a copy may take from the
+/// original. A pause of the network ends the wait early only for a file whose
+/// structure says that nothing is missing (`container.rs`).
+#[derive(Default)]
+struct EarlyWatch(HashMap<PathBuf, Still>);
+
+struct Still {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    since: std::time::Instant,
+    /// Looked at in this state and not taken: the usual rule decides.
+    asked: bool,
+}
+
+impl EarlyWatch {
+    fn look(
+        &mut self,
+        paths: &[PathBuf],
+        now: std::time::Instant,
+        settle: std::time::Duration,
+        // `None` while somebody has it open.
+        complete: impl Fn(&Path) -> Option<bool>,
+    ) -> Vec<(PathBuf, (u64, u64))> {
+        let paths: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        self.0.retain(|p, _| paths.contains(p));
+        let mut ready = Vec::new();
+        for path in paths {
+            let Ok(meta) = fs::metadata(path) else {
+                self.0.remove(path);
+                continue;
+            };
+            let (size, modified) = (meta.len(), meta.modified().ok());
+            let still = self.0.entry(path.clone()).or_insert(Still {
+                size,
+                modified,
+                since: now,
+                asked: false,
+            });
+            if (still.size, still.modified) != (size, modified) {
+                *still = Still { size, modified, since: now, asked: false };
+            }
+            // At least a moment, also with a settle time of 0.
+            let settle = settle.max(std::time::Duration::from_secs(1));
+            if still.asked || now.saturating_duration_since(still.since) < settle {
+                continue;
+            }
+            let Some(complete) = complete(path) else {
+                // A copy that set the final size first. Asked again only after
+                // another settle time: asking holds the file for a moment, in
+                // which a writer that opens it anew would be refused.
+                still.since = now;
+                continue;
+            };
+            still.asked = true;
+            if complete {
+                let secs = modified
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                ready.push((path.clone(), (size, secs)));
+            }
+        }
+        ready
     }
 }
 
@@ -516,6 +637,71 @@ fn create_notify_watcher(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The whole loop: a file renamed into place is offered once, though both
+    /// the early look and the polls would have it; one of another kind comes
+    /// through the polls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_file_is_offered_once_by_the_early_look_or_by_the_polls() {
+        let dir = std::env::temp_dir().join(format!("pt-watch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let watching = tokio::spawn(watch_loop(dir.clone(), 1, 1, 2, vec![], vec![], tx));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        let boxed = |name: &[u8], body: &[u8]| {
+            [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
+        };
+        let index = boxed(b"moov", &boxed(b"mvhd", &[1; 100]));
+        let whole = [boxed(b"ftyp", b"isom0000"), index, boxed(b"mdat", &[7; 9_000])].concat();
+        fs::write(dir.join("a.mp4.part"), &whole).unwrap();
+        fs::rename(dir.join("a.mp4.part"), dir.join("a.mp4")).unwrap();
+        fs::write(dir.join("b.avi"), &whole).unwrap();
+
+        let mut offered = Vec::new();
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while let Ok(Some(path)) = tokio::time::timeout_at(until, rx.recv()).await {
+            offered.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        offered.sort();
+        assert_eq!(offered, ["a.mp4", "b.avi"]);
+        watching.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A slow copy with a pause in it, as over a network: not taken during the
+    /// pause, however long, and taken soon after the last byte.
+    #[test]
+    fn a_file_is_taken_early_only_when_it_is_complete_and_still() {
+        let path = std::env::temp_dir().join(format!("pt-early-{}.mp4", uuid::Uuid::new_v4()));
+        let paths = [path.clone()];
+        let t0 = std::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        let mut w = EarlyWatch::default();
+        // Complete at 300 bytes.
+        let writing = std::cell::Cell::new(false);
+        let whole = |p: &Path| (!writing.get()).then(|| fs::metadata(p).unwrap().len() == 300);
+        let mut look = |t: u64| w.look(&paths, t0 + secs(t), secs(5), whole).len();
+
+        assert_eq!(look(0), 0, "not there yet");
+        fs::write(&path, [1u8; 100]).unwrap();
+        assert_eq!((look(1), look(4)), (0, 0));
+        fs::write(&path, [1u8; 200]).unwrap();
+        // The network is gone for a minute.
+        for t in 5..65 {
+            assert_eq!(look(t), 0, "{t}");
+        }
+        fs::write(&path, [1u8; 300]).unwrap();
+        writing.set(true);
+        for t in 65..=80 {
+            assert_eq!(look(t), 0, "the copy still has it open");
+        }
+        writing.set(false);
+        assert_eq!((look(81), look(84)), (0, 0), "asked at 80, and not again at once");
+        assert_eq!(look(85), 1);
+        assert_eq!(look(86), 0, "handed on once");
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn test_is_temp_file_name_hidden_and_prefixes() {

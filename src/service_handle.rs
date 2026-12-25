@@ -989,10 +989,19 @@ fn dispatch_one(
         let run_gate = gate.clone();
         let still_running: crate::processor::StillRunning =
             Arc::new(move || run_gate.is_current_run(generation));
+        // More threads than the settings give, only where it costs nobody
+        // anything: no other job, and Aether there and off air. If it goes on
+        // air meanwhile, the CPU share holds for the running encode too.
+        let alone_gate = gate.clone();
+        let runner = crate::processor::RealTranscodeRunner {
+            alone: Arc::new(move || {
+                alone_gate.slots.quiet() && alone_gate.air_guard.aether_is_off_air()
+            }),
+        };
         let _ = tokio::task::spawn_blocking(move || {
             // Permit is moved here and kept alive for the full duration of processing
             let _held_permit = permit;
-            crate::processor::process_file_sync_gated(
+            crate::processor::process_file_sync_with_runner(
                 &jq,
                 &t,
                 &tg,
@@ -1001,6 +1010,7 @@ fn dispatch_one(
                 &p,
                 apids,
                 existing,
+                &runner,
                 still_running,
             );
         })
