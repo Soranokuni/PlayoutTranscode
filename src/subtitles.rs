@@ -74,9 +74,10 @@ impl Saved {
     }
 
     /// Give them the names that belong to `media`. Those that cannot have it are
-    /// dropped, and are not saved any more.
-    pub fn place(&mut self, media: &Path) {
+    /// deleted, and are not saved any more: their labels.
+    pub fn place(&mut self, media: &Path) -> Vec<String> {
         let mut taken = Vec::new();
+        let mut lost = Vec::new();
         self.files.retain_mut(|(stream, file)| {
             let language = stream.language_in_a_name();
             let number = taken.iter().filter(|l| **l == language).count() + 1;
@@ -93,10 +94,12 @@ impl Saved {
                 Err(e) => {
                     tracing::warn!("Could not keep the subtitles {}: {}", to.display(), e);
                     let _ = std::fs::remove_file(&*file);
+                    lost.push(stream.label());
                     false
                 }
             }
         });
+        lost
     }
 
     pub fn keep(mut self) {
@@ -158,6 +161,51 @@ pub fn remove(media: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Delete what jobs that were cut off left in `sidecars`. By its whole name: the
+/// sidecars are there too.
+pub fn sweep(sidecars: &Path, max_age_secs: u64) -> usize {
+    crate::processor::remove_old_files(sidecars, max_age_secs, |_, name| name.starts_with(".tmp_") && name.ends_with(".srt"))
+}
+
+/// FFmpeg moves a whole SRT that has a text before its zero until that text is
+/// at zero, and all others are late. So it writes them an hour late, and
+/// [`on_time`] takes the hour off again.
+const LATE_SECS: i64 = 3600;
+
+/// `text` as FFmpeg wrote it, on the clock of the picture. A text that was over
+/// before the first picture is left out, and one that was still there starts
+/// with it. `None` without any.
+fn on_time(text: &str) -> Option<String> {
+    let millis = |time: &str| {
+        let (clock, part) = time.split_once(',')?;
+        let mut all = 0;
+        for piece in clock.split(':') {
+            all = all * 60 + piece.parse::<i64>().ok()?;
+        }
+        Some(all * 1000 + part.parse::<i64>().ok()? - LATE_SECS * 1000)
+    };
+    let times = |line: &str| {
+        let (from, to) = line.split_once(" --> ")?;
+        Some((millis(from)?, millis(to.split(' ').next()?)?))
+    };
+    let clock = |ms: i64| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    let lines: Vec<&str> = text.lines().collect();
+    let starts: Vec<usize> = (1..lines.len()).filter(|n| lines[n - 1].parse::<u64>().is_ok() && times(lines[*n]).is_some()).collect();
+    let mut out = String::new();
+    let mut count = 0;
+    for (n, start) in starts.iter().enumerate() {
+        let (from, to) = times(lines[*start])?;
+        let end = starts.get(n + 1).map_or(lines.len(), |next| next - 1);
+        let body = lines[start + 1..end].join("\n");
+        if to <= 0 || body.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        out += &format!("{count}\n{} --> {}\n{}\n\n", clock(from.max(0)), clock(to), body.trim_end());
+    }
+    (count > 0).then_some(out)
+}
+
 /// Write the text subtitles of `input` beside the sidecar that `media` will have,
 /// under names of their own until [`Saved::place`]. Their time starts where that
 /// of the encode does: FFmpeg counts both from the start of the file.
@@ -178,7 +226,8 @@ pub fn save(tools: &ToolPaths, config: &AppConfig, src: &ProbeData, input: &Path
     command.args(["-fflags", "+genpts+discardcorrupt", "-i"]).arg(input);
     for (stream, encoder) in wanted {
         let file = folder.join(format!(".tmp_{uuid}_{}.srt", stream.index));
-        command.args(["-map", &format!("0:{}", stream.index), "-c:s", encoder, "-f", "srt"]).arg(&file);
+        command.args(["-map", &format!("0:{}", stream.index), "-c:s", encoder]);
+        command.args(["-output_ts_offset", &LATE_SECS.to_string(), "-f", "srt"]).arg(&file);
         // Before it is there: whatever happens, `Saved` removes it.
         saved.files.push((stream.clone(), file));
     }
@@ -197,9 +246,10 @@ pub fn save(tools: &ToolPaths, config: &AppConfig, src: &ProbeData, input: &Path
         return Saved::default();
     }
     saved.files.retain(|(stream, file)| {
-        let good = std::fs::read_to_string(file).is_ok_and(|text| text.contains(" --> "));
+        let text = std::fs::read_to_string(&*file).ok().and_then(|text| on_time(&text));
+        let good = text.is_some_and(|text| std::fs::write(&*file, text).is_ok());
         if !good {
-            tracing::warn!("The subtitles {} of {} have no text", stream.label(), input.display());
+            tracing::warn!("The subtitles {} of {} could not be saved", stream.label(), input.display());
             let _ = std::fs::remove_file(file);
         }
         good
@@ -248,6 +298,30 @@ mod tests {
     }
 
     #[test]
+    fn a_text_before_the_picture_moves_no_other() {
+        let late = "1\r\n00:59:57,000 --> 00:59:58,500\r\nover\r\n\r\n2\r\n00:59:59,000 --> 01:00:01,000\r\nstill there\r\n\r\n\
+                    3\n01:00:02,040 --> 01:00:03,000\n7\n\ntwo --> lines\n\n4\n01:00:05,000 --> 01:00:06,000\n\n\n5\n101:00:00,000 --> 101:00:01,000\nend\n\n";
+        let right = "1\n00:00:00,000 --> 00:00:01,000\nstill there\n\n2\n00:00:02,040 --> 00:00:03,000\n7\n\ntwo --> lines\n\n\
+                     3\n100:00:00,000 --> 100:00:01,000\nend\n\n";
+        assert_eq!(on_time(late).as_deref(), Some(right));
+        assert_eq!(on_time(""), None);
+        assert_eq!(on_time("1\n00:10:00,000 --> 00:20:00,000\nover\n\n"), None);
+    }
+
+    #[test]
+    fn the_sweep_at_the_start_leaves_every_sidecar() {
+        let dir = folder().join("sidecars");
+        for name in ["clip.uuid.json", "clip.ell.srt", ".tmp_1_2.srt", ".clip.json", "clip.tmp_json"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        assert_eq!(sweep(&dir, 600), 0, "a job may still be at it");
+        assert_eq!(sweep(&dir, 0), 1);
+        assert!(!dir.join(".tmp_1_2.srt").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn the_files_of_a_job_that_did_not_publish_are_deleted() {
         let dir = folder();
         let media = dir.join("videos").join("clip_1.mp4");
@@ -273,7 +347,7 @@ mod tests {
         assert_eq!(left(), 0);
         let mut kept = job();
         std::fs::remove_file(dir.join("sidecars").join(".tmp_1_1.srt")).unwrap();
-        kept.place(&media);
+        assert_eq!(kept.place(&media), ["SRT"]);
         assert_eq!(kept.labels(), ["SRT (ell)"], "one that is not there is not said to be saved");
         kept.keep();
         assert_eq!(left(), 2);
@@ -327,6 +401,35 @@ mod tests {
         assert_eq!(saved(&two), (vec!["two.ell.srt".into(), "two.eng.srt".into()], vec![tagged, plain.into()]));
         let mp4 = make("text.mp4", "-i SRT -map 2 -c:s mov_text -metadata:s:s:0 language=ell");
         assert_eq!(saved(&mp4), (vec!["text.ell.srt".into()], vec![plain.into()]));
+        // Cut out of a longer film without encoding: the first text began before
+        // the first picture.
+        let whole = make("whole.mp4", "-i SRT -map 2 -c:s mov_text -metadata:s:s:0 language=ell -g 25");
+        let cut = dir.join("cut.mp4");
+        let out = Command::new(&tools.ffmpeg)
+            .args(["-v", "error", "-ss", "1", "-i"])
+            .arg(&whole)
+            .args(["-map", "0", "-c", "copy"])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (files, texts) = saved(&cut);
+        assert_eq!(files, ["cut.ell.srt"]);
+        let packets = Command::new(&tools.ffprobe)
+            .args(["-v", "error", "-select_streams", "s", "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        let packets = String::from_utf8(packets.stdout).unwrap();
+        let at: Vec<f64> = packets.lines().map(|l| l.trim().trim_end_matches(',').parse().unwrap()).collect();
+        assert!(at[0] < 0.0, "{at:?}");
+        assert!(texts[0].contains(&format!("\n00:00:{:06.3} --> ", at[at.len() - 1]).replace('.', ",")), "{texts:?} {at:?}");
+        // The programme is stopped while they are read.
+        {
+            let src = crate::probe::probe_media(&tools, &two).unwrap();
+            let _stop = crate::child::interrupt_scope(std::sync::Arc::new(|| true));
+            assert!(save(&tools, &config, &src, &two, &dir.join("videos").join("stop.mp4"), "job").labels().is_empty());
+        }
         // Letters that are not UTF-8: not saved, rather than with holes.
         let odd = make("odd.mkv", "-i LATIN -map 2 -c:s copy");
         assert_eq!(saved(&odd), (vec![], vec![]));

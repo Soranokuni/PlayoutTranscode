@@ -59,16 +59,7 @@ pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path,
             unread.push("SMPTE 436M");
         }
     }
-    lost.sort();
-    lost.dedup();
-    if !lost.is_empty() {
-        out.push(ValidationFinding::warning(
-            "subtitles_dropped",
-            "The source has subtitles that are not in the finished file",
-            Some(lost.join(", ")),
-            None,
-        ));
-    }
+    add_dropped(&mut out, lost);
     if without {
         out.push(ValidationFinding::info(
             "ancillary_dropped",
@@ -106,6 +97,22 @@ pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path,
         ));
     }
     out
+}
+
+/// Say that these subtitles are lost, in one finding with those already said.
+pub fn add_dropped(findings: &mut Vec<ValidationFinding>, mut lost: Vec<String>) {
+    const CODE: &str = "subtitles_dropped";
+    if lost.is_empty() {
+        return;
+    }
+    if let Some(before) = findings.iter().position(|f| f.code == CODE) {
+        let said = findings.remove(before).measured.unwrap_or_default();
+        lost.extend(said.split(", ").map(Into::into));
+    }
+    lost.sort();
+    lost.dedup();
+    let text = "The source has subtitles that are not in the finished file";
+    findings.insert(0, ValidationFinding::warning(CODE, text, Some(lost.join(", ")), None));
 }
 
 /// Where to look: the start and the middle, `secs` each.

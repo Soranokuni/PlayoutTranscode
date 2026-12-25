@@ -856,10 +856,8 @@ pub fn start_processing_loop(
                 }
             }
 
-            let orphan_cleaned: usize = ["videos", "sidecars"]
-                .iter()
-                .map(|folder| crate::processor::cleanup_orphan_staging_files(&target.join(folder), 1800))
-                .sum();
+            let orphan_cleaned = crate::processor::cleanup_orphan_staging_files(&target.join("videos"), 1800)
+                + crate::subtitles::sweep(&target.join("sidecars"), 1800);
             if orphan_cleaned > 0 {
                 handle_for_thread.add_log(
                     "info",

@@ -2507,8 +2507,7 @@ fn process_file_inner(
             if stop_now() {
                 return Processed::Done;
             }
-            texts.place(&final_output_path);
-            let all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path, texts);
+            let mut all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path, texts);
             // As above: what a stop cut short is not a finding.
             if stop_now() {
                 return Processed::Done;
@@ -2539,6 +2538,8 @@ fn process_file_inner(
                     ..identity::ValidationFinding::info("not_encoded_on_card", "The picture was encoded with libx264 and not on the graphics card")
                 },
             }));
+            // As late as can be: nothing would remove them after a crash.
+            captions::add_dropped(&mut all_lost, texts.place(&final_output_path));
             let kept_texts = texts.labels();
             if !kept_texts.is_empty() {
                 qc_report.findings.push(identity::ValidationFinding {
@@ -3703,6 +3704,13 @@ pub fn check_disk_space(target_dir: &Path, min_bytes_required: u64) -> Result<()
 }
 
 pub fn cleanup_orphan_staging_files(target_dir: &Path, max_age_secs: u64) -> usize {
+    remove_old_files(target_dir, max_age_secs, |path, filename| {
+        crate::watcher::is_temp_file_name(path) || filename.starts_with(".tmp_") || filename.ends_with(".tmp_json")
+    })
+}
+
+/// Only what `is_debris` says of a path and its name.
+pub fn remove_old_files(target_dir: &Path, max_age_secs: u64, is_debris: impl Fn(&Path, &str) -> bool) -> usize {
     let mut removed = 0;
     let Ok(entries) = std::fs::read_dir(target_dir) else {
         return 0;
@@ -3713,10 +3721,7 @@ pub fn cleanup_orphan_staging_files(target_dir: &Path, max_age_secs: u64) -> usi
         let path = entry.path();
         if path.is_file() {
             let filename = path.file_name().unwrap_or_default().to_string_lossy();
-            if crate::watcher::is_temp_file_name(&path)
-                || filename.starts_with(".tmp_")
-                || filename.ends_with(".tmp_json")
-            {
+            if is_debris(&path, &filename) {
                 if let Ok(metadata) = entry.metadata() {
                     if let Ok(modified) = metadata.modified() {
                         if let Ok(age) = now.duration_since(modified) {
