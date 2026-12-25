@@ -129,6 +129,8 @@ export type JobPriority = 'low' | 'normal' | 'high' | 'now'
 /** The limit while Aether is on air on the same computer. */
 export interface AirGuardStatus {
   mode: 'normal' | 'guarded'
+  /** Aether has reported since the service started. */
+  heard: boolean
   /** Aether said "on air" and has not been heard for 15 s. */
   contact_lost: boolean
   cpu_percent: number | null

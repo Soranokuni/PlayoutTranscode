@@ -162,7 +162,8 @@ impl AirGuard {
         let changed = st.heard != Some(heard);
         st.heard = Some(heard);
         st.last_hint = Some(now);
-        st.heard_in_this_run = true;
+        // The first of a run is news too: `heard` in the status changes.
+        let first = !std::mem::replace(&mut st.heard_in_this_run, true);
         if changed || st.still_limited() {
             self.enforce(&mut st);
         }
@@ -172,7 +173,7 @@ impl AirGuard {
             mode: st.mode(),
             reason: (!enabled).then_some("disabled"),
         };
-        (answer, changed)
+        (answer, changed || first)
     }
 
     /// The operator's way out when Aether is gone for good. Refused while
@@ -234,6 +235,8 @@ impl AirGuard {
             "mode": st.mode(),
             // Null until Aether has ever been heard.
             "on_air": st.heard.map(|h| h.on_air),
+            // Since this service started. `on_air` can be from the run before.
+            "heard": st.heard_in_this_run,
             "headroom": st.heard.map(|h| h.headroom),
             "contact_lost": guarded && st.contact_lost(now),
             "cpu_percent": st.applied.map(|l| l.cpu_percent),
@@ -584,7 +587,9 @@ mod tests {
         assert!(g.aether_is_not_known_on_air(), "which is enough for the full profile");
         g.hint_at(hint(false, None), false, t0);
         assert!(!g.off_air_at(t0), "another computer");
-        g.hint_at(hint(false, None), true, t0);
+        assert_eq!(g.status_at(t0)["heard"], false);
+        let (_, news) = g.hint_at(hint(false, None), true, t0);
+        assert!(news && g.status_at(t0)["heard"] == true);
         assert!(g.off_air_at(t0 + Duration::from_secs(14)));
         assert!(!g.off_air_at(t0 + Duration::from_secs(15)), "gone");
         g.hint_at(hint(true, None), true, t0);
