@@ -309,6 +309,10 @@ audio_bitrate = "320k"
 tune = "film"
 probesize = "500M"
 analyzeduration = "500M"
+# Keep the picture of a file that is already what this service would make: 1080p25
+# or 1080i50 H.264 with closed 2 s GOPs, compared frame by frame afterwards. In
+# any doubt it is encoded. The sound is always made again.
+copy_conforming_video = false
 
 # One section per broadcast profile. The profile is chosen automatically from
 # the source probe; these set its rate control.

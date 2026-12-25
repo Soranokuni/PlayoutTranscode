@@ -142,6 +142,10 @@ pub struct ProbeData {
     pub idet: Option<IdetCounts>,
     /// For a source only: decides whether an HDR one can be tone-mapped.
     pub ffmpeg_caps: Option<FfmpegCaps>,
+    /// For a source only: `conform::check` found nothing against keeping its
+    /// picture as it is.
+    #[serde(skip)]
+    pub keep_video: bool,
     /// Set on output probes by the QC re-measure only.
     pub output_loudness: Option<OutputLoudness>,
 }
@@ -543,6 +547,7 @@ pub fn probe_media(tools: &ToolPaths, input_path: &Path) -> Result<ProbeData, St
         audio_streams,
         idet: None,
         ffmpeg_caps: None,
+        keep_video: false,
         output_loudness: None,
     })
 }

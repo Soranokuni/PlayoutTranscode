@@ -272,14 +272,21 @@ it('does not turn an open window into another one', async () => {
 
 it('drops a cut that was made on the other film', async () => {
   await library()
+  const look = async (n: number) => (document.querySelector<HTMLElement>(`[data-clip="uuid-${n}"]`)!.click(), settle())
   const out = () => [...detail().querySelectorAll<HTMLElement>('.trim button')].map((b) => b.textContent!.trim())
   detail().querySelector<HTMLElement>('.player, video')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', bubbles: true }))
   await settle()
   expect(out()).toContain('Άκυρο')
+  await look(2)
+  await look(1)
+  expect(out()).toContain('Άκυρο')
+  // The panel shows another clip when it happens.
+  await look(2)
   routes['GET /api/assets'] = [clip(1, { current_path: 'D:\\out\\9.mp4' }), clip(2)]
-  FakeEvents.last.say('assets_changed', { uuid: 'uuid-1' })
   routes['GET /api/assets/uuid-1'] = clip(1, { current_path: 'D:\\out\\9.mp4' })
+  FakeEvents.last.say('assets_changed', { uuid: 'uuid-1' })
   await settle()
   await settle()
+  await look(1)
   expect(out()).not.toContain('Άκυρο')
 })

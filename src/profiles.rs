@@ -1044,6 +1044,18 @@ impl EncodingProfile {
             "-1".to_string(),
         ]);
 
+        // Our own MP4 around the same picture; `conform.rs` checked it and will
+        // compare the two.
+        if source.keep_video {
+            args.extend(["-c:v", "copy", "-tag:v", "avc1", "-video_track_timescale"].map(String::from));
+            args.push(video_track_timescale(fps_num, fps_den).to_string());
+            args.extend(["-f", "mp4", "-movflags", "+faststart"].map(String::from));
+            args.extend(["-threads".to_string(), per_encode_threads.to_string()]);
+            args.extend(audio_args(config, source, audio_policy, measured_loudness));
+            args.extend(["-max_muxing_queue_size", "4096", output_path].map(String::from));
+            return Ok(args);
+        }
+
         let video = plan_video(self, source);
         args.extend_from_slice(&["-vf".to_string(), video.filter]);
 

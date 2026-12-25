@@ -74,12 +74,17 @@ pub fn add_detectors(args: &mut [String]) -> Reader {
     }
 }
 
+/// The detectors of the picture alone, for one that is not encoded.
+pub fn video_detectors() -> &'static str {
+    &VIDEO[1..]
+}
+
 /// The same look at a file that was published without it. Decodes everything
 /// and writes nothing.
 pub fn args_for_a_file(path: &str) -> Vec<String> {
     [
         "-v", "info", "-nostats", "-threads", "2", "-i", path,
-        "-map", "0:v:0", "-vf", &VIDEO[1..], "-map", "0:a:0?", "-af", &AUDIO[1..], "-f", "null", "-",
+        "-map", "0:v:0", "-vf", video_detectors(), "-map", "0:a:0?", "-af", &AUDIO[1..], "-f", "null", "-",
     ]
     .map(String::from)
     .to_vec()
@@ -122,6 +127,13 @@ impl Reader {
             return line.contains("freeze_duration:");
         }
         true
+    }
+
+    /// Take the picture from another reader, which saw it where this one could
+    /// not.
+    pub fn with_picture_of(self, other: Reader) -> Self {
+        let found = Analysis { silence: self.found.silence, ..other.found };
+        Self { found, silence_from: self.silence_from, freeze_from: other.freeze_from }
     }
 
     /// What was found, within the file. A picture that is still frozen at the
