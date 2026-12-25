@@ -59,6 +59,19 @@ mod playout_contract {
         qc_report: Option<PlayoutQcReport>,
         #[serde(default)]
         loudness: Option<PlayoutLoudness>,
+        #[serde(default)]
+        analysis: Option<PlayoutAnalysis>,
+    }
+
+    /// The `analysis` object of the master plan, 4.3.
+    #[derive(Debug, Deserialize)]
+    struct PlayoutAnalysis {
+        #[serde(default)]
+        black: Vec<[i64; 2]>,
+        #[serde(default)]
+        silence: Vec<[i64; 2]>,
+        #[serde(default)]
+        freeze: Vec<[i64; 2]>,
     }
 
     /// PlayOut's `V2QcReportDto` and `V2QcFindingDto`.
@@ -264,6 +277,31 @@ mod playout_contract {
             (l.integrated_lufs, l.lra_lu, l.mode.as_deref()),
             (Some(-23.0), Some(7.0), Some("ebu_r128"))
         );
+    }
+
+    /// Not there when nobody looked, and spans in the milliseconds of the trims
+    /// when somebody did.
+    #[tokio::test]
+    async fn the_analysis_is_absent_or_in_milliseconds_of_the_file() {
+        let s = common::spawn_test_server().await;
+        let uuid = "b6a7b8c9-d0e1-4345-babc-456789012345";
+        publish(&s, uuid, "black.mp4", 10_000, 25, 1, true).await;
+        assert!(fetch(&s, uuid).await.analysis.is_none());
+
+        sqlx::query("UPDATE media_assets SET analysis_json = ?1 WHERE uuid = ?2")
+            .bind(r#"{"black":[[0,1200]],"silence":[[0,1500],[9000,10000]],"freeze":[]}"#)
+            .bind(uuid)
+            .execute(&*s.pool)
+            .await
+            .unwrap();
+        let a = fetch(&s, uuid).await;
+        let found = a.analysis.expect("analysis served");
+        assert_eq!(found.black, [[0, 1200]]);
+        assert_eq!(found.silence, [[0, 1500], [9000, 10_000]]);
+        assert!(found.freeze.is_empty());
+        for [from, to] in found.black.into_iter().chain(found.silence) {
+            assert!(0 <= from && from < to && to <= a.duration_ms);
+        }
     }
 
     /// C-14. PlayOut's v2 path reads `trim_out_ms = 0` as invalid bounds and

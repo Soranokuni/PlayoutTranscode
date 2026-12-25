@@ -360,3 +360,30 @@ async fn regenerating_a_subclips_sidecar_is_refused_and_writes_nothing() {
         "no sidecar may be written for the parent's file"
     );
 }
+
+/// The profile and the analysis switch: saved, given back, and asking for a
+/// restart of the ingest like the other settings it works with.
+#[tokio::test]
+async fn the_performance_profile_is_saved_and_a_wrong_one_refused() {
+    let s = common::spawn_test_server().await;
+    let get = || async { s.client().get(s.url("/api/v2/config")).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
+    assert_eq!(
+        get().await["performance"],
+        serde_json::json!({ "profile": "normal", "analysis": "auto", "analysis_active": false })
+    );
+    let put = |body: serde_json::Value| s.client().put(s.url("/api/v2/config")).header("X-Confirm-Destructive", "yes").json(&body).send();
+    let r = put(serde_json::json!({ "performance": { "profile": "full" } })).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        get().await["performance"],
+        serde_json::json!({ "profile": "full", "analysis": "auto", "analysis_active": true })
+    );
+    let r = put(serde_json::json!({ "performance": { "analysis": "off" } })).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let now = get().await["performance"].clone();
+    assert_eq!((&now["profile"], &now["analysis_active"]), (&serde_json::json!("full"), &serde_json::json!(false)));
+    let saved = std::fs::read_to_string(&s.config_path).unwrap();
+    assert!(saved.contains("[performance]") && saved.contains("profile = \"full\""), "{saved}");
+    let r = put(serde_json::json!({ "performance": { "profile": "turbo" } })).await.unwrap();
+    assert!(r.status().is_client_error());
+}

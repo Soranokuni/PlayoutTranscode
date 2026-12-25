@@ -40,6 +40,12 @@ written from this list.
   "Threads per encode" or "CPU cores budget" is set in the settings, that number stands.
 - An MP4, MOV or MXF that arrived whole starts about 6 seconds after the copy ends; it used to take 12 to 15.
   A copy that is slow or stops half-way is not taken early. A longer wait set in the settings stays as it is.
+- Settings, Service: **Performance** has three choices. Light encodes one file at a time, whatever "Max
+  concurrent" says, and never takes the whole computer. Normal is the default. Full takes the whole computer
+  for a single file even when Aether does not report, and also looks for black, silence and freeze. Every
+  check of a file is made in all three. While Aether is on air, all three hold back the same way.
+- **Black, silence, freeze** can be switched on or off by itself in the same place. What is found is kept with
+  the clip, for Aether to show. A file is never refused for it, and old clips do not have it.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

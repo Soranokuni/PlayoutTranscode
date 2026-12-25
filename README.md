@@ -327,6 +327,22 @@ enabled = true
 cpu_percent = 40
 cpu_percent_tight = 20
 
+[performance]
+# "light":  one job at a time, whatever max_concurrency says.
+# "normal": a job that is alone takes every core while Aether reports that it is
+#           off air. With an Aether that does not report, as many threads as the
+#           settings above give.
+# "full":   the same whenever Aether is not known to be on air, and looks for
+#           black, silence and freeze.
+# Every core only with the air guard enabled and its shares below 100, because it
+# is what slows a running encode down when Aether goes on air.
+# Every check of the file runs in all three. ffmpeg_threads and cpu_cores, when
+# set, hold in all three.
+profile = "normal"
+# Look for black, silence and freeze during the encode: "auto" (only in the full
+# profile), "on" or "off". They are shown, never a reason to refuse a file.
+analysis = "auto"
+
 # ---------------------------------------------------------------------------
 # Optional policy sections. Absent from a fresh config.toml; add them only to
 # override the defaults shown.

@@ -933,6 +933,58 @@ pub struct AppConfig {
     pub toolchain_policy: Option<ToolchainPolicy>,
     #[serde(default)]
     pub air_guard: AirGuardConfig,
+    #[serde(default)]
+    pub performance: PerformanceConfig,
+}
+
+/// How much of the computer the ingest may take. No profile leaves out a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PerformanceProfile {
+    /// One job at a time, never more threads than the settings give.
+    Light,
+    /// A job that is alone takes every core while Aether says it is off air.
+    #[default]
+    Normal,
+    /// The same whenever Aether is not known to be on air.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Switch {
+    /// As the profile has it.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub profile: PerformanceProfile,
+    /// Look for black, silence and freeze during the encode (`analysis.rs`).
+    pub analysis: Switch,
+}
+
+impl PerformanceConfig {
+    pub fn finds_black_silence_freeze(&self) -> bool {
+        match self.analysis {
+            Switch::On => true,
+            Switch::Off => false,
+            Switch::Auto => self.profile == PerformanceProfile::Full,
+        }
+    }
+
+    /// `max_concurrency` stays as the operator set it; the light profile only
+    /// does not use all of it.
+    pub fn jobs_at_once(&self, max_concurrency: usize) -> usize {
+        match self.profile {
+            PerformanceProfile::Light => max_concurrency.min(1),
+            _ => max_concurrency,
+        }
+    }
 }
 
 /// What the service leaves to playout while Aether is on air (`air_guard.rs`).
@@ -997,6 +1049,7 @@ impl Default for AppConfig {
             retry_policy_v2: None,
             toolchain_policy: None,
             air_guard: AirGuardConfig::default(),
+            performance: PerformanceConfig::default(),
         }
     }
 }
@@ -1152,6 +1205,7 @@ impl AppConfig {
             ),
             ("logging", &["level", "log_file", "retain_days"]),
             ("air_guard", &["enabled", "cpu_percent", "cpu_percent_tight"]),
+            ("performance", &["profile", "analysis"]),
             (
                 "audio_policy",
                 &[
@@ -1732,6 +1786,30 @@ fn prompt_with_default(label: &str, default: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_without_performance_works_as_before() {
+        let mut v = toml::Value::try_from(AppConfig::default()).unwrap();
+        v.as_table_mut().unwrap().remove("performance").unwrap();
+        let c: AppConfig = v.try_into().unwrap();
+        assert_eq!(c.performance.profile, PerformanceProfile::Normal);
+        assert!(!c.performance.finds_black_silence_freeze());
+        assert_eq!(c.performance.jobs_at_once(3), 3);
+    }
+
+    #[test]
+    fn the_light_profile_runs_one_job_and_the_switch_beats_the_profile() {
+        let mut p = PerformanceConfig { profile: PerformanceProfile::Light, analysis: Switch::Auto };
+        assert_eq!((p.jobs_at_once(3), p.jobs_at_once(1)), (1, 1));
+        assert!(!p.finds_black_silence_freeze());
+        p.analysis = Switch::On;
+        assert!(p.finds_black_silence_freeze());
+        p.profile = PerformanceProfile::Full;
+        p.analysis = Switch::Auto;
+        assert!(p.finds_black_silence_freeze());
+        p.analysis = Switch::Off;
+        assert!(!p.finds_black_silence_freeze());
+    }
 
     #[test]
     fn test_v1_config_load_and_derive_v2_policies() {

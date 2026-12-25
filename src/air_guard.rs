@@ -208,13 +208,16 @@ impl AirGuard {
         self.off_air_at(Instant::now())
     }
 
+    /// The weaker question, for the full profile: nothing says that Aether is
+    /// on air.
+    pub fn aether_is_not_known_on_air(&self) -> bool {
+        let st = self.state.lock();
+        st.can_slow_down() && st.mode() == Mode::Normal
+    }
+
     fn off_air_at(&self, now: Instant) -> bool {
         let st = self.state.lock();
-        // Without the guard, or with all of the CPU as its share, nothing would
-        // slow the encode down again when Aether goes on air.
-        let g = &st.settings;
-        let can_slow_down = g.enabled && g.cpu_percent.max(g.cpu_percent_tight) < 100;
-        can_slow_down
+        st.can_slow_down()
             && st.heard_in_this_run
             && st.heard.is_some_and(|h| !h.on_air)
             && !st.contact_lost(now)
@@ -297,6 +300,13 @@ impl State {
         } else {
             Mode::Normal
         }
+    }
+
+    /// Without the guard, or with all of the CPU as its share, nothing would
+    /// slow a running encode down when Aether goes on air.
+    fn can_slow_down(&self) -> bool {
+        let g = &self.settings;
+        g.enabled && g.cpu_percent.max(g.cpu_percent_tight) < 100
     }
 
     /// The limit is over and Windows did not take it off.
@@ -453,6 +463,7 @@ mod tests {
         let (g, _, _) = guard(false);
         let t0 = Instant::now();
         assert!(!g.off_air_at(t0), "never heard: the Aether of an older version");
+        assert!(g.aether_is_not_known_on_air(), "which is enough for the full profile");
         g.hint_at(hint(false, None), false, t0);
         assert!(!g.off_air_at(t0), "another computer");
         g.hint_at(hint(false, None), true, t0);
@@ -464,7 +475,7 @@ mod tests {
         g.configure(&AirGuardConfig { enabled: false, ..Default::default() });
         assert!(!g.off_air_at(t0), "nothing would slow it down on air");
         g.configure(&AirGuardConfig { cpu_percent: 100, ..Default::default() });
-        assert!(!g.off_air_at(t0), "nor here");
+        assert!(!g.off_air_at(t0) && !g.aether_is_not_known_on_air(), "nor here");
 
         // A restart remembers the state, and has not heard from anybody.
         let saved = g.saved().unwrap();
@@ -544,6 +555,7 @@ mod tests {
         let late = t0 + Duration::from_secs(16);
         assert_eq!(g.status_at(late)["contact_lost"], true);
         assert_eq!(g.mode(), Mode::Guarded, "silence lifts nothing");
+        assert!(!g.aether_is_not_known_on_air(), "for the full profile neither");
         assert_eq!(g.release_at(late), Ok(true));
         assert_eq!(g.mode(), Mode::Normal);
         assert_eq!(g.release_at(late), Ok(false), "nothing left to lift");

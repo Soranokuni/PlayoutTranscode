@@ -2412,6 +2412,11 @@ fn process_file_inner(
                 .as_ref()
                 .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
 
+            let analysis_json = result
+                .analysis
+                .as_ref()
+                .and_then(|a| serde_json::to_string(a).ok());
+
             let validation_report = identity::ValidationReport {
                 mezzanine_ok,
                 duration_ms,
@@ -2519,6 +2524,7 @@ fn process_file_inner(
                         Some(db::PublishedQc {
                             report_json: qc_report_json.as_deref(),
                             loudness_json: loudness_json.as_deref(),
+                            analysis_json: analysis_json.as_deref(),
                         }),
                     ))
                 },
@@ -4262,6 +4268,7 @@ mod tests {
                     error: Some("Mock empty response".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    analysis: None,
                 }
             }
         }
@@ -4318,6 +4325,7 @@ mod tests {
                 error: None,
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                analysis: None,
             }
         }
     }
@@ -5300,6 +5308,7 @@ mod tests {
                     error: Some("file locked by another process".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    analysis: None,
                 },
                 encoder::EncodeResult {
                     output_path: PathBuf::from("staged1.mp4"),
@@ -5307,6 +5316,7 @@ mod tests {
                     error: Some("file locked by another process".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    analysis: None,
                 },
             ]),
             attempts_seen: std::sync::atomic::AtomicUsize::new(0),

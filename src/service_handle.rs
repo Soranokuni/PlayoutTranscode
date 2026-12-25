@@ -631,6 +631,7 @@ pub fn runtime_config_hash(config: &AppConfig) -> u64 {
     config.ingestion.include_extensions.hash(&mut h);
     config.ingestion.exclude_extensions.hash(&mut h);
     config.ingestion.auto_retry_on_start.hash(&mut h);
+    config.performance.hash(&mut h);
     config.encoding.cpu_cores.hash(&mut h);
     config.encoding.ffmpeg_threads.hash(&mut h);
 
@@ -820,7 +821,9 @@ pub fn start_processing_loop(
             if let Ok(mut slot) = handle_for_thread.retry_tx.lock() {
                 *slot = Some(retry_tx);
             }
-            handle_for_thread.slots.set_max(cfg.ingestion.max_concurrency);
+            handle_for_thread
+                .slots
+                .set_max(cfg.performance.jobs_at_once(cfg.ingestion.max_concurrency));
 
             let excl_ext = cfg.ingestion.exclude_extensions.clone();
             let incl_ext = cfg.ingestion.include_extensions.clone();
@@ -991,11 +994,19 @@ fn dispatch_one(
             Arc::new(move || run_gate.is_current_run(generation));
         // More threads than the settings give, only where it costs nobody
         // anything: no other job, and Aether there and off air. If it goes on
-        // air meanwhile, the CPU share holds for the running encode too.
+        // air meanwhile, the CPU share holds for the running encode too. The
+        // full profile does not ask for an Aether that says so.
         let alone_gate = gate.clone();
+        let profile = c.performance.profile;
         let runner = crate::processor::RealTranscodeRunner {
             alone: Arc::new(move || {
-                alone_gate.slots.quiet() && alone_gate.air_guard.aether_is_off_air()
+                let guard = &alone_gate.air_guard;
+                alone_gate.slots.quiet()
+                    && match profile {
+                        config::PerformanceProfile::Light => false,
+                        config::PerformanceProfile::Normal => guard.aether_is_off_air(),
+                        config::PerformanceProfile::Full => guard.aether_is_not_known_on_air(),
+                    }
             }),
         };
         let _ = tokio::task::spawn_blocking(move || {

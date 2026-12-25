@@ -2115,6 +2115,12 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
         "retry_policy_v2": effective_retry,
         "toolchain_policy": effective_toolchain,
         "air_guard": config.air_guard,
+        "performance": {
+            "profile": config.performance.profile,
+            "analysis": config.performance.analysis,
+            // Read-only: what "auto" comes to.
+            "analysis_active": config.performance.finds_black_silence_freeze(),
+        },
     }))
 }
 
@@ -2150,6 +2156,16 @@ struct ConfigUpdate {
     toolchain_policy: Option<crate::config::ToolchainPolicy>,
     #[serde(default)]
     air_guard: Option<AirGuardConfigUpdate>,
+    #[serde(default)]
+    performance: Option<PerformanceConfigUpdate>,
+}
+
+#[derive(Deserialize)]
+struct PerformanceConfigUpdate {
+    #[serde(default)]
+    profile: Option<crate::config::PerformanceProfile>,
+    #[serde(default)]
+    analysis: Option<crate::config::Switch>,
 }
 
 #[derive(Deserialize)]
@@ -2351,6 +2367,15 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         }
         if let Some(v) = g.cpu_percent_tight {
             config.air_guard.cpu_percent_tight = v;
+        }
+    }
+
+    if let Some(p) = body.performance {
+        if let Some(v) = p.profile {
+            config.performance.profile = v;
+        }
+        if let Some(v) = p.analysis {
+            config.performance.analysis = v;
         }
     }
 

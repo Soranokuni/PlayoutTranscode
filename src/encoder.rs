@@ -88,6 +88,8 @@ pub struct EncodeResult {
     pub stderr_tail: Vec<String>,
     #[allow(dead_code)]
     pub exit_pid: Option<u32>,
+    /// Black, silence and freeze, when they were looked for.
+    pub analysis: Option<crate::analysis::Analysis>,
 }
 
 /// Reduce a stderr buffer to a single human-readable summary line.
@@ -194,9 +196,15 @@ pub fn transcode_file(
                 error: Some(format!("Failed to build FFmpeg arguments: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                analysis: None,
             };
         }
     };
+
+    let looks = config.performance.finds_black_silence_freeze();
+    if looks {
+        crate::analysis::add_detectors(&mut args);
+    }
 
     let output_path_str = output_path.to_string_lossy();
     let insert_pos = args
@@ -228,6 +236,7 @@ pub fn transcode_file(
                 error: Some(format!("Failed to spawn ffmpeg: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                analysis: None,
             };
         }
     };
@@ -264,6 +273,7 @@ pub fn transcode_file(
                 error: Some("Failed to pipe stderr from ffmpeg process".to_string()),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                analysis: None,
             };
         }
     };
@@ -277,6 +287,7 @@ pub fn transcode_file(
                 error: Some("Failed to pipe stdout from ffmpeg process".to_string()),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                analysis: None,
             };
         }
     };
@@ -287,6 +298,7 @@ pub fn transcode_file(
     // to be drained on its own thread regardless: a full pipe blocks FFmpeg,
     // and a verbose encode fills 64 KiB long before it finishes.
     let stderr_thread = std::thread::spawn(move || {
+        let mut detected = crate::analysis::Reader::default();
         let mut reader = BufReader::new(stderr);
         let mut lines: Vec<String> = Vec::new();
         let mut buf = String::new();
@@ -301,7 +313,7 @@ pub fn transcode_file(
                 }
             }
             let line = buf.trim_end_matches(|c| c == '\n' || c == '\r');
-            if line.is_empty() {
+            if line.is_empty() || looks && detected.take(line) {
                 continue;
             }
             lines.push(line.to_string());
@@ -309,7 +321,7 @@ pub fn transcode_file(
                 lines.remove(0);
             }
         }
-        lines
+        (lines, detected)
     });
 
     // stdout carries the `-progress` blocks: newline-terminated key=value, one
@@ -368,7 +380,7 @@ pub fn transcode_file(
         };
     }
 
-    let stderr_lines = stderr_thread.join().unwrap_or_default();
+    let (stderr_lines, detected) = stderr_thread.join().unwrap_or_default();
 
     let status = match child.wait() {
         Ok(s) => s,
@@ -384,6 +396,7 @@ pub fn transcode_file(
                 error: Some(format!("Failed to wait on ffmpeg: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                analysis: None,
             };
         }
     };
@@ -422,6 +435,7 @@ pub fn transcode_file(
             error: None,
             stderr_tail: Vec::new(),
             exit_pid: Some(pid),
+            analysis: looks.then(|| detected.finish(duration_ms)),
         }
     } else {
         let tail_len = stderr_lines.len().min(50);
@@ -435,6 +449,7 @@ pub fn transcode_file(
             error: Some(short),
             stderr_tail: tail,
             exit_pid: Some(pid),
+            analysis: None,
         }
     }
 }
