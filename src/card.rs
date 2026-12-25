@@ -407,7 +407,7 @@ fn test_with(
         });
         // Not a verdict about the card.
         if !free() {
-            return Err("Aether went on air, or the service stops: the test ended without a result".into());
+            return Err("Aether went on air, CasparCG started, or the service stops: the test ended without a result".into());
         }
         out.push(Verdict {
             profile: short(id).to_string(),
