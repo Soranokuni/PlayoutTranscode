@@ -623,6 +623,17 @@ async fn each_asset_that_changed_is_announced() {
     assert_eq!(told(), 3);
 }
 
+#[tokio::test]
+async fn its_entry_alone_goes_too_after_a_clear_yes() {
+    let s = server().await;
+    let old = clip(&s, "old", 60_000, PAL).await;
+    let new = clip(&s, "new", 60_000, PAL).await;
+    swap(&s, &old, &new).await;
+    let path = format!("/api/v2/assets/{}/purge?delete_file=false&confirm_replaced=true", new.uuid);
+    assert_eq!(s.confirmed(Method::DELETE, &path, json!({})).await.status(), 200);
+    assert!(db::find_by_uuid_raw(&s.pool, &new.uuid).await.unwrap().is_none() && old.file.is_file());
+}
+
 /// Whoever looks for it in the bin has to see which film it is.
 #[tokio::test]
 async fn the_old_file_gets_its_picture_in_the_bin() {
