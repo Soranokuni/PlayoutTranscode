@@ -10,7 +10,8 @@
 use crate::ingest_start::{self, Deferred, IngestStarter};
 use crate::media_root::ClaimError;
 use crate::{
-    bootstrap, config, db, instance_lock, jobs, logging, paths, profiles, server, service_handle,
+    bootstrap, config, db, instance_lock, jobs, logging, notify, paths, profiles, server,
+    service_handle,
 };
 
 use anyhow::Result;
@@ -96,6 +97,7 @@ pub async fn run_service(
 ) -> Result<()> {
     use std::path::PathBuf;
 
+    let began = chrono::Utc::now().to_rfc3339();
     let (app_config, config_path) = config::AppConfig::load(config_path_override.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to load configuration: {}", e))?;
 
@@ -273,6 +275,22 @@ pub async fn run_service(
         pool: pool.clone(),
         runtime: tokio::runtime::Handle::current(),
     };
+    // Nothing refuses the start from here on, so from here on it is a run that
+    // somebody has to end.
+    service_handle
+        .notices
+        .start(notify::Deps {
+            pool: pool.clone(),
+            config: starter.config.clone(),
+            jobs: job_queue.clone(),
+            handle: service_handle.clone(),
+            secrets: Arc::new(notify::CredentialManager::new(&paths::data_dir())),
+            event_log: write_to_event_log,
+            room: notify::real_room,
+            times: notify::Times::default(),
+            began,
+        })
+        .await;
     let server_cfg = starter.config.clone();
     let sh = service_handle.clone();
     let jq = job_queue.clone();
@@ -436,22 +454,18 @@ pub async fn run_service(
 
     // `&mut` so the handle survives the select: on the stop paths the server is
     // still draining and has to be awaited below.
-    let mut server_already_exited = false;
-    tokio::select! {
-        result = &mut server_task => {
-            server_already_exited = true;
-            match result {
-                Err(e) => tracing::error!("Server task failed: {}", e),
-                Ok(Err(e)) => tracing::error!("Server exited with an error: {}", e),
-                Ok(Ok(())) => {}
-            }
-        }
-        _ = shutdown.wait() => {
-            tracing::info!("Stop requested; shutting down");
-        }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Shutting down...");
-        }
+    let ended_by_itself = until_the_end(&mut server_task, &shutdown).await;
+    match &ended_by_itself {
+        Some(Err(e)) => tracing::error!("Server task failed: {}", e),
+        Some(Ok(Err(e))) => tracing::error!("Server exited with an error: {}", e),
+        Some(Ok(Ok(()))) | None => {}
+    }
+    let server_already_exited = ended_by_itself.is_some();
+
+    // First of all: Windows gives a service little time when it shuts down. Not
+    // when the server ended by itself, which nobody asked for.
+    if !server_already_exited {
+        service_handle.notices.ends_as_asked().await;
     }
 
     // Reached on every exit path, including the SCM `Stop` control: stop the
@@ -500,6 +514,7 @@ pub async fn run_service(
     // Drain the coalescing persister before the pool goes away, so a stop does
     // not discard the final state of the jobs it just stopped (T2-4).
     job_queue.flush_persister().await;
+    service_handle.notices.stop().await;
     if let Some(handle) = persister {
         handle.abort();
     }
@@ -511,6 +526,30 @@ pub async fn run_service(
     tracing::info!("Shutdown complete");
 
     Ok(())
+}
+
+/// Until somebody asks for the stop, or the server ends although nobody did: then
+/// its result. A stop also ends the server, at once if no page is open, so what
+/// was asked is looked at first.
+async fn until_the_end<T>(
+    server: &mut tokio::task::JoinHandle<T>,
+    shutdown: &ShutdownToken,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.wait() => tracing::info!("Stop requested; shutting down"),
+        _ = tokio::signal::ctrl_c() => tracing::info!("Shutting down..."),
+        result = server => return Some(result),
+    }
+    None
+}
+
+/// Only on Windows, and best effort there.
+fn write_to_event_log(text: &str) {
+    #[cfg(windows)]
+    crate::win_service::report_to_event_log(text, crate::win_service::EventLevel::Warning);
+    #[cfg(not(windows))]
+    let _ = text;
 }
 
 /// What the operator reads when the start is refused, in the log, on the console
@@ -612,6 +651,21 @@ fn resolve_web_ui_dir(exe_dir: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_that_was_asked_for_is_never_taken_for_a_server_that_ended() {
+        for asked in [true, false].repeat(50) {
+            let shutdown = ShutdownToken::new();
+            let mut server = tokio::spawn(async {});
+            while !server.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            if asked {
+                shutdown.trigger();
+            }
+            assert_eq!(until_the_end(&mut server, &shutdown).await.is_none(), asked);
+        }
+    }
 
     #[tokio::test]
     async fn a_job_of_a_folder_that_is_away_is_not_failed_at_startup() {

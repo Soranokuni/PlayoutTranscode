@@ -955,6 +955,38 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     .execute(&pool)
     .await?;
 
+    // What the operator was told, or is about to be, so that a restart does not
+    // tell it again.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS notices (
+            key    TEXT PRIMARY KEY NOT NULL,
+            kind   TEXT NOT NULL,
+            name   TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            at     TEXT NOT NULL,
+            told   INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
+    // Each message to each channel: 'waiting', 'sent' or 'failed'.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS notice_messages (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel TEXT NOT NULL,
+            kind    TEXT NOT NULL,
+            at      TEXT NOT NULL,
+            body    TEXT NOT NULL,
+            state   TEXT NOT NULL,
+            tries   INTEGER NOT NULL DEFAULT 0,
+            error   TEXT,
+            done_at TEXT
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS transcode_jobs (
             id TEXT PRIMARY KEY NOT NULL,

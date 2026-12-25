@@ -103,6 +103,75 @@ it('sends lists as lists', async () => {
   expect(sent()[0].ingestion).not.toHaveProperty('exclude_extensions')
 })
 
+const notices = (over: Record<string, unknown> = {}) => ({
+  events: { job_failed: true, low_space: true, stopped: true, job_done: false },
+  low_space_gb: 500,
+  language: 'el',
+  email: { enabled: true, host: 'mail.test', port: 587, security: 'starttls', user: 'u', from: 'a@test', to: ['b@test'], password_set: true, ...(over.email as object) },
+  event_log: false,
+  webhook: { enabled: false, url_set: false, secret_set: false, ...(over.webhook as object) },
+  last: [],
+})
+
+it('warns that a password is forgotten when it would go to another server, and never keeps one in the page', async () => {
+  await mountApp({ 'GET /api/v2/notifications': notices(), 'PUT /api/v2/notifications': notices() })
+  await open('/settings/notices')
+  expect(document.body.textContent).not.toContain('Άλλαξες πού πηγαίνει')
+  await type('Server email', 'mail2.test')
+  expect(document.body.textContent).toContain('Άλλαξες πού πηγαίνει')
+  await type('Κωδικός', 'just-a-test')
+  expect(document.body.textContent).not.toContain('Άλλαξες πού πηγαίνει')
+  await save()
+  expect(sent()[0]).toMatchObject({ email: { host: 'mail2.test', to: ['b@test'], password: 'just-a-test' } })
+  expect(sent()[0].email).not.toHaveProperty('password_set')
+  expect(sent()[0]).not.toHaveProperty('last')
+  expect(field('Κωδικός').value).toBe('')
+  // Untouched, it is not mentioned.
+  await type('Χρήστης', 'v')
+  await save()
+  expect(sent()[1].email).not.toHaveProperty('password')
+})
+
+it('saves what was typed before it tries it, and says in plain words why it failed', async () => {
+  await mountApp({
+    'GET /api/v2/notifications': notices(),
+    'PUT /api/v2/notifications': notices(),
+    'POST /api/v2/notifications/test': { ok: false, error: 'login' },
+  })
+  await open('/settings/notices')
+  await type('Από', 'c@test')
+  button('Στείλε δοκιμή').click()
+  await settle()
+  expect(calls.filter((c) => c.path.includes('notifications') && c.method !== 'GET').map((c) => c.method)).toEqual(['PUT', 'POST'])
+  expect(document.querySelector('.save [role=alert]')?.textContent).toContain('δεν δέχτηκε τον χρήστη ή τον κωδικό')
+})
+
+it('saves the notices with Ctrl+S, warns before they are lost, and keeps the focus on the page', async () => {
+  await mountApp({
+    'GET /api/v2/notifications': notices(),
+    'PUT /api/v2/notifications': () => ({ status: 422, body: { errors: [{ key: 'email.host', code: 'required' }] } }),
+  })
+  await open('/settings/notices')
+  await type('Από', 'd@test')
+  const leaving = new Event('beforeunload', { cancelable: true })
+  window.dispatchEvent(leaving)
+  expect(leaving.defaultPrevented).toBe(true)
+  // Another section says that something waits here.
+  await open('/settings/look')
+  expect(document.querySelector('nav [title="Έχεις αλλαγές που δεν σώθηκαν."]')).not.toBeNull()
+  await open('/settings/notices')
+  document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyS', ctrlKey: true, bubbles: true }))
+  await settle()
+  const said = () => document.querySelector('.save [role=alert]')?.textContent
+  expect(said()).toContain('λείπει')
+  await type('Από', 'e@test')
+  expect(said()).toBeUndefined()
+  button('Άκυρο στις αλλαγές').focus()
+  button('Άκυρο στις αλλαγές').click()
+  await settle()
+  expect(document.activeElement).not.toBe(document.body)
+})
+
 it('goes on with the keyboard after a new key and after a question', async () => {
   await mountApp({ 'PUT /api/config': () => ({ status: 409, body: { error: 'confirm_needed', lockout: ['api_token'] } }) })
   await open('/settings/service')
@@ -116,4 +185,40 @@ it('goes on with the keyboard after a new key and after a question', async () =>
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   await settle()
   expect(document.activeElement).toBe(button('Αποθήκευση'))
+})
+
+it('a hidden page listens for notices alone, and only when Windows may show them', async () => {
+  const shown: { title: string; body?: string; silent?: boolean }[] = []
+  class FakeNotification {
+    static permission = 'granted'
+    static requestPermission = async () => 'granted'
+    onclick: (() => void) | null = null
+    constructor(title: string, o: NotificationOptions) {
+      shown.push({ title, body: o.body, silent: o.silent ?? undefined })
+    }
+    close() {}
+  }
+  vi.stubGlobal('Notification', FakeNotification)
+  vi.stubGlobal('isSecureContext', true)
+  vi.resetModules()
+  localStorage.setItem('playout-transcode.notify', 'on')
+  await mountApp()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  const see = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    document.dispatchEvent(new Event('visibilitychange'))
+    calls.length = 0
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(calls).toEqual([])
+    expect(FakeEvents.last.url).toContain('only=notice')
+    FakeEvents.last.say('notice', { id: 7, kind: 'job_failed', title: 'Απέτυχε', message: '<b>x</b>.mov' })
+    expect(shown).toEqual([{ title: 'Απέτυχε', body: '<b>x</b>.mov', silent: true }])
+    see.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(FakeEvents.last.url).not.toContain('only=')
+  } finally {
+    vi.useRealTimers()
+    see.mockRestore()
+    localStorage.removeItem('playout-transcode.notify')
+  }
 })

@@ -84,14 +84,24 @@ fn service_main(_args: Vec<OsString>) {
     }
 }
 
-/// Write one error to the Windows Application log.
+pub(crate) enum EventLevel {
+    Error,
+    Warning,
+}
+
+/// Write one entry to the Windows Application log.
 ///
 /// Best effort. The event source is not registered (that needs HKLM, so it is
 /// the installer's job), and Event Viewer then prints a line about a missing
 /// description above our text; the text itself is always shown.
-fn report_to_event_log(message: &str) {
+pub(crate) fn report_to_event_log(message: &str, level: EventLevel) {
     use windows_sys::Win32::System::EventLog::{
         DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
+        EVENTLOG_WARNING_TYPE,
+    };
+    let level = match level {
+        EventLevel::Error => EVENTLOG_ERROR_TYPE,
+        EventLevel::Warning => EVENTLOG_WARNING_TYPE,
     };
     let wide = |s: &str| {
         s.encode_utf16()
@@ -110,7 +120,7 @@ fn report_to_event_log(message: &str) {
         }
         ReportEventW(
             handle,
-            EVENTLOG_ERROR_TYPE,
+            level,
             0,
             1,
             std::ptr::null_mut(),
@@ -212,7 +222,7 @@ fn service_body() -> Result<(), String> {
             tracing::error!("Service exited with an error: {}", e);
             // The log files may be exactly what failed, and `services.msc` only
             // shows a stopped service, so say why where Windows admins look.
-            report_to_event_log(&format!("PlayoutTranscode stopped: {e}"));
+            report_to_event_log(&format!("PlayoutTranscode stopped: {e}"), EventLevel::Error);
             // A service-specific code, so `sc query` distinguishes "we stopped"
             // from "Windows could not start us".
             //

@@ -26,6 +26,7 @@ pub mod instance_lock;
 pub mod jobs;
 pub mod logging;
 pub mod media_root;
+pub mod notify;
 pub mod overview;
 pub mod paths;
 pub mod play;

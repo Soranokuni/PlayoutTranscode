@@ -2306,6 +2306,12 @@ fn process_file_inner(
             );
 
             let mezzanine_ok = qc_report.passed;
+            // For the notifications: the first that kept it from being ready.
+            let errors = |f: &&identity::ValidationFinding| f.severity == identity::Severity::Error;
+            let fault = (!mezzanine_ok).then(|| {
+                let first = qc_report.findings.iter().find(errors).or(qc_report.findings.first());
+                first.map_or_else(|| "output_validation_failed".to_string(), |f| f.code.clone())
+            });
             let warnings_list: Vec<String> = qc_report
                 .findings
                 .iter()
@@ -2619,6 +2625,7 @@ fn process_file_inner(
                     j.progress = 100.0;
                 },
             );
+            queue.tell_published(&job.id, fault.as_deref());
 
             let storage_policy = config.effective_storage_policy();
             let cleanup_result = validate_and_cleanup_source(

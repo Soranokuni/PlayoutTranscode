@@ -40,7 +40,7 @@ pub struct Overview {
 type Folders = (String, String);
 
 #[derive(Default)]
-struct Asked {
+pub(crate) struct Asked {
     /// The thread that asks the folders has not come back yet.
     asking: AtomicBool,
     /// What the last one that came back had found, also if it was too late for
@@ -187,6 +187,8 @@ fn time(text: Option<&str>) -> Option<DateTime<Utc>> {
 #[derive(Debug, Clone, Default)]
 struct Found {
     target: Option<Space>,
+    /// The target folder answers. Only for [`room`].
+    there: bool,
     /// And whether it is the volume of the target folder.
     watch: Option<(Space, bool)>,
     published: Option<u64>,
@@ -243,6 +245,23 @@ impl Questions {
         let bin = bytes(&self.only_in_bin);
         found.lock().bin = Some(bin);
     }
+}
+
+/// Whether the target folder answers, and the room on its disk, for
+/// `notify.rs`, which has an `asked` of its own: the page may be counting files.
+pub(crate) async fn room(
+    asked: &Arc<Asked>,
+    target: &str,
+    look: fn(&Path) -> (bool, Option<Space>),
+) -> (bool, Option<Space>) {
+    let folder = PathBuf::from(target);
+    let question = move |found: &Mutex<Found>| {
+        let (there, space) = look(&folder);
+        let mut found = found.lock();
+        (found.there, found.target) = (there, space);
+    };
+    let found = ask(asked, &(target.to_string(), String::new()), DISK_LIMIT, question).await;
+    (found.there, found.target)
 }
 
 /// What `question` finds about `folders` within `limit`, on a thread of its own.

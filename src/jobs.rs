@@ -436,7 +436,12 @@ pub struct JobQueue {
     /// count as somebody watching the event stream.
     library_changed: Arc<tokio::sync::Notify>,
     sources: Arc<Sources>,
+    /// For the notifications. Must not wait.
+    when_one_ends: Arc<std::sync::OnceLock<WhenOneEnds>>,
 }
+
+/// Gets the job, and what the check found if its file was published as faulty.
+pub(crate) type WhenOneEnds = Box<dyn Fn(&JobRecord, Option<&str>) + Send + Sync>;
 
 const WAITS_FOR_SLOT: &str = "Waiting for a free slot";
 
@@ -488,6 +493,28 @@ impl JobQueue {
             persist,
             library_changed: Arc::default(),
             sources: Default::default(),
+            when_one_ends: Arc::default(),
+        }
+    }
+
+    /// Call `f` for every job that failed for good or was published. Once.
+    pub(crate) fn when_one_ends(&self, f: WhenOneEnds) {
+        let _ = self.when_one_ends.set(f);
+    }
+
+    fn tell_failure(&self, job: &JobRecord) {
+        if job.phase == JobPhase::Failed && !job.cancel_requested {
+            if let Some(tell) = self.when_one_ends.get() {
+                tell(job, None);
+            }
+        }
+    }
+
+    /// The file of this job is in the library. `fault`: what the check found,
+    /// if it did not pass.
+    pub fn tell_published(&self, id: &str, fault: Option<&str>) {
+        if let (Some(tell), Some(job)) = (self.when_one_ends.get(), self.get(id)) {
+            tell(&job, fault);
         }
     }
 
@@ -570,6 +597,7 @@ impl JobQueue {
     pub fn push(&self, job: JobRecord) {
         self.jobs.write().push(job.clone());
         self.announce(&job);
+        self.tell_failure(&job);
         self.enqueue_persist(job);
     }
 
@@ -636,6 +664,18 @@ impl JobQueue {
         stage_description: Option<String>,
         f: impl FnOnce(&mut JobRecord),
     ) -> Result<(), String> {
+        let job = self.transition_quietly(id, next, stage_description, f)?;
+        self.tell_failure(&job);
+        Ok(())
+    }
+
+    fn transition_quietly(
+        &self,
+        id: &str,
+        next: JobPhase,
+        stage_description: Option<String>,
+        f: impl FnOnce(&mut JobRecord),
+    ) -> Result<JobRecord, String> {
         let mut jobs = self.jobs.write();
         if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
             job.transition_to(next, stage_description)?;
@@ -643,8 +683,8 @@ impl JobQueue {
             let job_clone = job.clone();
             drop(jobs);
             self.announce(&job_clone);
-            self.enqueue_persist(job_clone);
-            Ok(())
+            self.enqueue_persist(job_clone.clone());
+            Ok(job_clone)
         } else {
             Err(format!("Job {} not found", id))
         }
@@ -772,7 +812,8 @@ impl JobQueue {
     /// Undo [`Self::requeue_for_retry`] when the dispatcher refused the job.
     pub fn revert_retry(&self, id: &str, reason: &str) {
         let reason = reason.to_string();
-        let _ = self.transition(id, JobPhase::Failed, Some("Failed".into()), |j| {
+        // Whoever asked for the retry gets the answer.
+        let _ = self.transition_quietly(id, JobPhase::Failed, Some("Failed".into()), |j| {
             j.error = Some(reason);
         });
     }

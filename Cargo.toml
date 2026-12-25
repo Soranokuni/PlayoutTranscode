@@ -44,6 +44,8 @@ sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "derive"] }
 fnv = "1.0"
 tracing-appender = "0.2"
 toml_edit = "0.25"
+# Without `hostname`: a mail server is not told what this computer is called.
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "native-tls"] }
 
 [dev-dependencies]
 # Async client for the integration harness in tests/common. The main crate only
@@ -59,6 +61,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Ioctl",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
     "Win32_System_Console",

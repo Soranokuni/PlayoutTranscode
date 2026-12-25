@@ -376,6 +376,45 @@ from the middle of each tenth of the **source** of a job that is processed now, 
   in the `light` profile and with `[performance] previews = "off"`. Going on air and the end of the job stop one that
   is being made.
 
+## 6k. Notifications (4.0.0, additive)
+
+```
+GET  /api/v2/notifications → { "events": { "job_failed", "low_space", "stopped", "job_done" }, "low_space_gb", "language": "el"|"en",
+                               "event_log": bool,
+                               "email": { "enabled", "host", "port", "security": "starttls"|"tls"|"none", "user", "from", "to": […], "password_set" },
+                               "webhook": { "enabled", "host": string|null, "url_set", "secret_set" },
+                               "last": [ { "channel": "email"|"webhook", "at", "ok", "error"? } ], "broken"?: true }
+PUT  /api/v2/notifications   the same shape, all optional, + email.password, webhook.url, webhook.secret → 200, the body of GET
+POST /api/v2/notifications/test  { "channel": "email"|"webhook" } → 200 { "ok": bool, "error"?, "status"?: number }
+```
+
+- **Kinds.** `job_failed`: a file failed for good, or was published with status `error`. `low_space`: less than
+  `low_space_gb` (10^9 bytes; 0 is never) free for the target folder, looked at every 5 minutes, and again only after
+  there was a tenth more than that. `stopped`: the ingest ended by itself or did not start, a watch or the target folder
+  has been away for 5 minutes, or nobody had ended the last run of the service (once in an
+  hour); again only after it worked in between. When a channel is turned on, what is wrong then is told again.
+  `job_done`: for an open page only. What a person cancelled or stopped is not told, nor what failed while the event was off.
+- What happens within 60 s of the first goes in one message for each kind, with at most 10 names. File names only, no
+  folders. Three tries, after 1 and 5 minutes; a refused login is not tried again. A message that waits when the
+  service closes is sent after the start. `last` is the newest result of each channel, a test message included.
+- **PUT** needs `X-Confirm-Destructive: yes`. It holds at once and changes only `[notifications]` in `config.toml`, as in
+  §6i, with the same `409` and `500` refusals. Of what somebody edited in the file meanwhile, only this section comes in
+  force. `PUT /api/config` never touches the section.
+- `password`, `url` and `secret` are only written, and `""` deletes. They are in the Windows Credential Manager of the
+  account the service runs as, never in a file, log or answer; the audit line has their names. A change of `email.host`,
+  `port`, `security` or `user` without a new password deletes the old one, and a new `url` without a `secret` its secret.
+  Also when `config.toml` was edited by hand the password goes to no other server: `password_set` is then false.
+- 422 `{ "error": "invalid", "errors": [{ "key": "email.host", "code" }] }`, all of them listed. Codes: `required` (a
+  channel that is on lacks it), `bad_address`, `bad_value`, `needs_security` (a password or secret would cross the
+  network in the clear). 500 `{ "error": "credential_store" }`: nothing was changed.
+- `broken`: the section cannot be read, or is not complete. All of it is off, the rest of the file holds, and the next
+  `PUT` puts it right.
+- **Test** sends with what is saved, also when the channel is off. `error`: `unreachable`, `timeout`, `tls`, `login`,
+  `rejected`, `not_set_up`. 429 with `busy`: one at a time, and one in 5 s.
+- **Webhook**: `POST`, JSON `{ "kind", "at", "title", "message", "items": [{ "name", "reason" }] }`, with the secret as
+  `Authorization: Bearer`. Any 2xx is taken as received; redirects are not followed. `kind` is `test` for a test.
+- `GET /api/events?only=notice` has nothing but `notice` events, not even `connected`.
+
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 
 Wire format is a JSON envelope string broadcast on a tokio broadcast channel (`src/jobs.rs:167-170`), re-emitted as an SSE `event`/`data` pair:
@@ -392,6 +431,7 @@ Event types actually emitted by the server:
 | `assets_changed` | `{ "uuid": string \| null }` — emitted after any 2xx asset/folder/recycle-bin mutation (`announce_asset_mutations`, UI-02); `null` = refetch the list |
 | `progress` | `{ "id", "percent": f64, "current_time_ms": i64, "duration_ms": i64, "determinate": bool, "current_frame": i64 (additive), "fps": f64, "bitrate": string, "speed": string, "stage": string }` (`src/processor.rs:178-188`) |
 | `completed` | `{ "id": string, "uuid": string }` (`src/processor.rs:353`) |
+| `notice` | `{ "id": number, "kind": string, "title": string, "message": string }` — something the operator is told (§6k); additive |
 | `failed` | `{ "id": string, "error": string }` (`src/processor.rs:129,143,365`; panic path `src/processor.rs:31-34`) |
 
 Observed delivery characteristics (frozen as behavior, not guarantees):

@@ -28,7 +28,7 @@ pub struct ServerState {
     pub config: Arc<Mutex<AppConfig>>,
     /// Where the config is saved, guarded so that one change at a time reads,
     /// edits and writes it. Taken before `config`, which readers need meanwhile.
-    config_file: Arc<tokio::sync::Mutex<std::path::PathBuf>>,
+    pub(crate) config_file: Arc<tokio::sync::Mutex<std::path::PathBuf>>,
     pub(crate) running: Arc<Running>,
     pub toolchain_status: Arc<ToolchainStatus>,
     pub service_handle: ServiceHandle,
@@ -292,6 +292,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/ingest", post(post_ingest))
         .route("/ingest/{uuid}", get(get_ingest).delete(delete_ingest))
         .route("/overview", get(crate::overview::get_overview))
+        .route("/notifications", get(crate::notify::api::get).put(crate::notify::api::put))
+        .route("/notifications/test", post(crate::notify::api::post_test))
         .route("/in-use", get(crate::in_use::get_in_use).put(crate::in_use::put_in_use))
         .route("/in-use/check", post(crate::in_use::post_check))
         .route("/metrics", get(get_metrics_v2))
@@ -793,7 +795,7 @@ fn is_destructive(method: &axum::http::Method, path: &str) -> bool {
                     | "/service/stop"
             )
         }
-        axum::http::Method::PUT => p == "/config" || p == "/folders/trash",
+        axum::http::Method::PUT => matches!(p, "/config" | "/notifications" | "/folders/trash"),
         _ => false,
     }
 }
@@ -860,20 +862,30 @@ const AUDIT_FIELDS: &[&str] = &[
 /// Longest value the audit log shows. The names are user text.
 const AUDIT_VALUE_CHARS: usize = 200;
 
-/// A handler's own account of what changed, for the audit line. Only `PUT
-/// /config` needs one: its body can hold anything, so it is not quoted.
+/// A handler's own account of what changed, for the audit line. For `PUT
+/// /config` and `/notifications`: their body can hold anything, so it is not
+/// quoted.
 #[derive(Clone)]
-struct AuditDetail(Arc<SavedSettings>);
+pub(crate) struct AuditDetail(Arc<SavedSettings>);
+
+impl AuditDetail {
+    pub(crate) fn new(path: &'static str, changes: String) -> Self {
+        Self(Arc::new(SavedSettings { path, changes: parking_lot::Mutex::new(changes) }))
+    }
+}
 
 /// The settings that were saved, until the audit line of the request has them.
 ///
 /// The save goes on when the client leaves or the request takes too long, and
 /// that line is written then, without them. They get one of their own.
-struct SavedSettings(parking_lot::Mutex<String>);
+struct SavedSettings {
+    path: &'static str,
+    changes: parking_lot::Mutex<String>,
+}
 
 impl SavedSettings {
     fn take(&self) -> String {
-        std::mem::take(&mut *self.0.lock())
+        std::mem::take(&mut *self.changes.lock())
     }
 }
 
@@ -884,7 +896,7 @@ impl Drop for SavedSettings {
             tracing::warn!(
                 target: "audit",
                 op = "PUT",
-                path = "/api/config",
+                path = self.path,
                 remote_addr = "unknown",
                 status = 200,
                 client = "",
@@ -2928,8 +2940,27 @@ fn save_failed() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
 }
 
-fn change_config(state: &ServerState, config_path: &std::path::Path, body: ConfigUpdate) -> Response {
+/// Nothing was changed, and why.
+pub(crate) fn save_refused(config_path: &std::path::Path, e: crate::config_file::SaveError) -> Response {
     use crate::config_file::SaveError;
+    let refused = |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
+    match e {
+        SaveError::Changed(why) => {
+            tracing::warn!("{} was changed and the settings do not go with it: {}", config_path.display(), why);
+            refused(StatusCode::CONFLICT, serde_json::json!({"error": "config_file_changed", "detail": why}))
+        }
+        SaveError::Backup(e) => {
+            tracing::error!("No backup of {}, so nothing was saved: {}", config_path.display(), e);
+            refused(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "config_backup_failed"}))
+        }
+        SaveError::Write(e) => {
+            tracing::error!("Failed to save config to {}: {}", config_path.display(), e);
+            save_failed()
+        }
+    }
+}
+
+fn change_config(state: &ServerState, config_path: &std::path::Path, body: ConfigUpdate) -> Response {
     let refused = |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
     let current = state.config.lock().clone();
     let (base, errors) = patch_checked(&current, &body, &state.running);
@@ -2952,24 +2983,10 @@ fn change_config(state: &ServerState, config_path: &std::path::Path, body: Confi
 
     let saved = match crate::config_file::save(config_path, &current, &patched) {
         Ok(c) => c,
-        Err(SaveError::Changed(why)) => {
-            tracing::warn!("{} was changed and the settings do not go with it: {}", config_path.display(), why);
-            let body = serde_json::json!({"error": "config_file_changed", "detail": why});
-            return refused(StatusCode::CONFLICT, body);
-        }
-        Err(SaveError::Backup(e)) => {
-            tracing::error!("No backup of {}, so nothing was saved: {}", config_path.display(), e);
-            let body = serde_json::json!({"error": "config_backup_failed"});
-            return refused(StatusCode::INTERNAL_SERVER_ERROR, body);
-        }
-        Err(SaveError::Write(e)) => {
-            tracing::error!("Failed to save config to {}: {}", config_path.display(), e);
-            return save_failed();
-        }
+        Err(e) => return save_refused(config_path, e),
     };
 
-    let changes = parking_lot::Mutex::new(config_changes(&current, &saved));
-    let detail = AuditDetail(Arc::new(SavedSettings(changes)));
+    let detail = AuditDetail::new("/api/config", config_changes(&current, &saved));
     state.service_handle.air_guard.configure(&saved.air_guard);
     *state.config.lock() = saved;
     // What was refused is no longer what is configured.
@@ -2979,6 +2996,11 @@ fn change_config(state: &ServerState, config_path: &std::path::Path, body: Confi
 
 async fn get_toolchain_status(State(state): State<ServerState>) -> Json<ToolchainStatus> {
     Json(state.toolchain().await)
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    only: Option<String>,
 }
 
 /// `GET /api/events` — the SSE stream (T2-10).
@@ -2996,10 +3018,15 @@ async fn get_toolchain_status(State(state): State<ServerState>) -> Json<Toolchai
 /// on displaying a stale job list forever, because nothing told it to refetch
 /// (F-20). `BroadcastStream` surfaces this as `Lagged(n)`, and the old
 /// `.ok()?` discarded it along with the information.
+///
+/// With `only=notice` there is nothing but `notice` events, neither of the two
+/// above: it is for a page nobody looks at, which should not be woken.
 async fn sse_events(
     State(state): State<ServerState>,
+    Query(query): Query<EventsQuery>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let rx = state.jobs.event_sender().subscribe();
+    let only_notices = query.only.as_deref() == Some("notice");
 
     let hello = Event::default().event("connected").data(
         serde_json::json!({
@@ -3008,10 +3035,13 @@ async fn sse_events(
         })
         .to_string(),
     );
-    let head = tokio_stream::once(Ok::<Event, std::convert::Infallible>(hello));
+    let hello = (!only_notices).then_some(Ok::<Event, std::convert::Infallible>(hello));
+    let head = tokio_stream::iter(hello);
 
     let tail = BroadcastStream::new(rx).filter_map(
-        |msg: Result<Arc<crate::jobs::SseFrame>, _>| match msg {
+        move |msg: Result<Arc<crate::jobs::SseFrame>, _>| match msg {
+            Ok(frame) if only_notices && frame.event != "notice" => None,
+            Err(_) if only_notices => None,
             // The producer already serialised both halves; nothing here parses
             // or re-serialises them (SB-05). The bytes on the wire are
             // byte-identical to what the envelope round trip produced.
