@@ -3591,6 +3591,12 @@ async fn post_retry_job(
                 .into_response();
         }
     };
+    // Before its category is gone, and kept: it can wait for a slot past a restart.
+    if let (Some(crate::processor::IN_RECYCLE_BIN), Some(clip)) = (job.error_category.as_deref(), &job.uuid) {
+        if let Err(e) = db::release_binned_source(&state.pool, clip).await {
+            tracing::error!("Could not note that {} is wanted again: {}", job.input_path, e);
+        }
+    }
     // Requeue *before* dispatching, under the queue's lock (UI-03): a second
     // click finds the job already Queued and is refused, and the dispatcher
     // can never reach Probing ahead of the Failed -> Queued transition.

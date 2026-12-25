@@ -148,6 +148,7 @@ export const en: Record<keyof typeof el, string> = {
   'queue.history': 'Last 5 days ({n})',
   'queue.historyDone': 'Ready',
   'queue.historySkipped': 'Already here',
+  'queue.historyInBin': 'In the recycle bin',
   'queue.historyFailed': 'The same file had failed',
   'queue.historyCancelled': 'Cancelled',
   'queue.duplicateOf': 'same as {id}',
@@ -218,6 +219,8 @@ export const en: Record<keyof typeof el, string> = {
   'error.cancelled.hint': 'Somebody cancelled it. Nothing entered the library.',
   'error.held_after_cancel': 'You had cancelled it',
   'error.held_after_cancel.hint': 'So it did not start with the service. Ingest it now, or leave it.',
+  'error.in_recycle_bin': 'In the recycle bin',
+  'error.in_recycle_bin.hint': 'So it was not ingested again. Restore it from there, or press “Ingest” to make a new one.',
   'error.duplicate_skipped': 'Already here',
   'error.duplicate_skipped.hint': 'An older version wrote this as a failure. It is not one.',
 

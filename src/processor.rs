@@ -982,6 +982,8 @@ fn record_ingest_failure(
 
 /// `error_category` of the record a cancelled source gets on its next offer.
 pub const HELD_AFTER_CANCEL: &str = "held_after_cancel";
+/// `error_category` of a `Skipped` job whose clip is in the recycle bin.
+pub const IN_RECYCLE_BIN: &str = "in_recycle_bin";
 
 /// How long a running encode may go without its media time advancing (PL-03).
 const ENCODE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1171,8 +1173,8 @@ fn process_file_inner(
     let close_job = |category: &str, message: &str| {
         terminate_early(jobs::JobPhase::Failed, Some(category), message, None);
     };
-    let skip_job = |asset_uuid: &str, message: &str| {
-        terminate_early(jobs::JobPhase::Skipped, None, message, Some(asset_uuid));
+    let skip_job = |category: Option<&str>, asset_uuid: &str, message: &str| {
+        terminate_early(jobs::JobPhase::Skipped, category, message, Some(asset_uuid));
     };
     // A skip for a file that is merely being re-offered -- retained in the
     // watch folder, seen again because the service started -- is not news.
@@ -1190,7 +1192,7 @@ fn process_file_inner(
             queue.forget_waiting(&p.id);
         }
     };
-    let skip_or_ignore = |hash_cached: bool, asset_uuid: &str, message: &str| {
+    let skip_or_ignore = |known: bool, category: Option<&str>, asset_uuid: &str, message: &str| {
         // Who sent these bytes is told which asset has them. That asset keeps
         // its own type, folder and mark.
         let handle = tokio::runtime::Handle::current();
@@ -1199,7 +1201,7 @@ fn process_file_inner(
                 tracing::error!("Upload {}: {}", i.upload_id, e);
             }
         }
-        if hash_cached && fresh_offer {
+        if known && fresh_offer {
             forget_waiting();
             tracing::debug!(
                 "{} re-offered, already handled as {}: {}",
@@ -1208,7 +1210,7 @@ fn process_file_inner(
                 message
             );
         } else {
-            skip_job(asset_uuid, message);
+            skip_job(category, asset_uuid, message);
         }
     };
 
@@ -1396,6 +1398,7 @@ fn process_file_inner(
         source_sha256.clone()
     };
 
+    let mut to_be_replaced = false;
     if let Ok(Some(existing)) = handle.block_on(db::find_by_fingerprint(pool, fingerprint)) {
         let usable = existing.status == "ready"
             && existing.mezzanine_ok
@@ -1425,6 +1428,7 @@ fn process_file_inner(
             // for want of anywhere else to put it).
             skip_or_ignore(
                 hash_was_cached.get(),
+                None,
                 &existing.uuid,
                 "Skipped: an identical asset is already ingested",
             );
@@ -1483,6 +1487,7 @@ fn process_file_inner(
                     );
                     skip_or_ignore(
                         hash_was_cached.get(),
+                        None,
                         &failed.uuid,
                         &format!("{ALREADY_FAILED} on {reason} under the current settings"),
                     );
@@ -1493,6 +1498,7 @@ fn process_file_inner(
             }
         }
 
+        to_be_replaced = !usable;
         if usable {
             tracing::info!(
                 "Dedup: fingerprint {} matched asset {} but the full hashes differ -- \
@@ -1529,6 +1535,29 @@ fn process_file_inner(
                 }
                 Err(e) => tracing::error!("Re-ingest cleanup failed: {}", e),
             }
+        }
+    }
+
+    // Nobody has this clip in the library: is it in the recycle bin? Only the
+    // file it was made of, in its old place, is held back. The same bytes under
+    // another name were put there by somebody.
+    let known_hash = full_hash_of_source(false).filter(|_| hash_was_cached.get());
+    if let Some(hash) = known_hash.filter(|_| !to_be_replaced) {
+        let asked = existing_job.as_ref().and_then(|j| queue.get(&j.id)).is_some_and(|j| j.look_again);
+        let put_there = initial_source_meta.as_ref().and_then(|m| m.created().ok()).map(Into::into);
+        match handle.block_on(db::check_bin_hold(pool, fingerprint, &hash, put_there, asked)) {
+            Ok(None) => {}
+            Ok(Some(hold)) => {
+                tracing::info!("{} is not ingested: its clip {} is in the recycle bin", input_path.display(), hold.uuid);
+                skip_or_ignore(
+                    queue.knows_binned_source(&input_path.to_string_lossy(), &hold),
+                    Some(IN_RECYCLE_BIN),
+                    &hold.uuid,
+                    "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
+                );
+                return Processed::Done;
+            }
+            Err(e) => tracing::error!("Recycle-bin lookup failed for {}: {} -- ingesting as usual", input_path.display(), e),
         }
     }
 
@@ -5244,6 +5273,100 @@ mod tests {
             crate::db::CancelHold::None
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every start offers all the sources in the watch folder. The one of a clip
+    /// in the recycle bin made it anew, each time under another uuid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_source_of_a_binned_clip_is_ingested_only_when_a_person_wants_it() {
+        let (queue, pool, cfg, root) = adoption_fixture("bin").await;
+        let watch = Path::new(&cfg.paths.watch_folder);
+        let src = watch.join("spot.mov");
+        std::fs::write(&src, b"not media").unwrap();
+        let none = bootstrap::ToolPaths { ffmpeg: Default::default(), ffprobe: Default::default() };
+        let offer = |file: &Path, job: Option<jobs::JobRecord>| {
+            tokio::task::block_in_place(|| {
+                process_file_sync(&queue, &none, Path::new(&cfg.paths.target_folder), file, &cfg, &pool, Default::default(), job)
+            });
+        };
+        let rows = async || -> i64 { sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap() };
+        let forget_the_new_ones = async || {
+            sqlx::query("DELETE FROM media_assets WHERE uuid != 'clip'").execute(&pool).await.unwrap();
+        };
+
+        // Ingested once (its hash is known then) and published.
+        offer(&src, None);
+        sqlx::query("UPDATE media_assets SET uuid = 'clip', status = 'ready', mezzanine_ok = 1, duration_ms = 1000, current_path = 'D:/t/spot.mp4'")
+            .execute(&pool).await.unwrap();
+        let before = queue.all().len();
+        assert!(db::trash_asset(&pool, "clip").await.unwrap());
+
+        // The next start says it once, and the ones after it nothing.
+        for start in 0..3 {
+            queue.folder_is_there(watch);
+            offer(&src, None);
+            assert_eq!((rows().await, queue.all().len()), (1, before + 1), "start {start}");
+        }
+        let told = queue.all().into_iter().find(|j| j.phase == jobs::JobPhase::Skipped).unwrap();
+        assert_eq!((told.error_category.as_deref(), told.uuid.as_deref()), (Some(IN_RECYCLE_BIN), Some("clip")));
+
+        // Once more in the same run: somebody took it away and put it back, with
+        // the date it had. That is never passed over in silence.
+        offer(&src, None);
+        assert_eq!((rows().await, queue.all().len()), (1, before + 2));
+
+        // Restored and binned again: it is said again.
+        db::restore_asset(&pool, "clip", None).await.unwrap();
+        db::trash_asset(&pool, "clip").await.unwrap();
+        queue.folder_is_there(watch);
+        offer(&src, None);
+        assert_eq!((rows().await, queue.all().len()), (1, before + 3));
+
+        // And when nothing in the queue says it any more.
+        for j in queue.all().iter().filter(|j| j.phase == jobs::JobPhase::Skipped && j.id != told.id) {
+            queue.dismiss(&j.id).unwrap();
+        }
+        queue.folder_is_there(watch);
+        offer(&src, None);
+        assert_eq!((rows().await, queue.all().len()), (1, before + 2));
+
+        // A person asks. Also when the service dies in the middle of it.
+        let again = queue.requeue_for_retry(&told.id, "retry").unwrap();
+        offer(&src, Some(again));
+        assert_eq!(rows().await, 2, "ingested, and the clip is still in the bin");
+        forget_the_new_ones().await;
+        offer(&src, None);
+        assert_eq!(rows().await, 2);
+        forget_the_new_ones().await;
+
+        // Binned once more: held, but not the same bytes under another name.
+        db::restore_asset(&pool, "clip", None).await.unwrap();
+        db::trash_asset(&pool, "clip").await.unwrap();
+        offer(&src, None);
+        assert_eq!(rows().await, 1);
+        let other = watch.join("other.mov");
+        std::fs::copy(&src, &other).unwrap();
+        offer(&other, None);
+        assert_eq!(rows().await, 2);
+        forget_the_new_ones().await;
+
+        // Put into the folder after the clip went into the bin.
+        sqlx::query("UPDATE media_assets SET deleted_at = '2001-01-01T00:00:00+00:00'").execute(&pool).await.unwrap();
+        offer(&src, None);
+        assert_eq!(rows().await, 2);
+        forget_the_new_ones().await;
+
+        // One that failed and was binned is no debris for the sweep of a start.
+        sqlx::query("UPDATE media_assets SET status = 'error', mezzanine_ok = 0, duration_ms = 0, current_path = ?1, bin_released_for = NULL, deleted_at = ?2")
+            .bind(src.to_string_lossy()).bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool).await.unwrap();
+        db::recover_failed_assets(&pool, &[watch.to_path_buf()], true, |_| "other settings".into()).await.unwrap();
+        offer(&src, None);
+        assert_eq!(rows().await, 1);
+        assert_eq!(db::check_bin_hold(&pool, 1, "another file", None, false).await.unwrap(), None);
+
+        pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

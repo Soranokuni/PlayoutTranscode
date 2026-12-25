@@ -314,6 +314,12 @@ pub async fn recover_failed_assets(
     for status in ["error", "processing"] {
         let rows = find_all_with_status(pool, status).await?;
         for a in rows {
+            // In the recycle bin it is a person's decision, not debris. Without
+            // its row the file would be ingested again.
+            if a.deleted_at.is_some() {
+                out.kept_dead += 1;
+                continue;
+            }
             // T-5 put a new kind of row into `error`: a mezzanine that encoded
             // cleanly and then failed QC. Its `current_path` is the *published*
             // file, not a source in the watch folder, and it carries the
@@ -1100,6 +1106,8 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         ("preview_tries", "INTEGER", "0"),
         ("preview_due", "INTEGER", "0"),
         ("ingest_source", "TEXT", "NULL"),
+        // See `check_bin_hold`.
+        ("bin_released_for", "TEXT", "NULL"),
     ] {
         let sql = if default == "NULL" {
             format!(
@@ -2571,7 +2579,7 @@ pub async fn purge_unusable_rows_by_fingerprint(
 ) -> Result<FingerprintPurge, sqlx::Error> {
     let rows: Vec<(String, String, i64, i64, i64, String, Option<String>)> = sqlx::query_as(
         "SELECT uuid, status, trim_in_ms, trim_out_ms, duration_ms, current_path, parent_uuid
-         FROM media_assets WHERE fingerprint = ?1",
+         FROM media_assets WHERE fingerprint = ?1 AND deleted_at IS NULL",
     )
     .bind(fingerprint)
     .fetch_all(pool)
@@ -3953,6 +3961,66 @@ pub async fn store_source_sha256(
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// A file that is not ingested because its clip is in the recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinHold {
+    pub uuid: String,
+    pub binned_at: String,
+}
+
+/// Is the clip of exactly these bytes in the recycle bin, and is it to stay
+/// there?
+///
+/// Sources stay in the watch folder and every start offers all of them, so a
+/// binned clip used to come back as a new asset at the next restart.
+///
+/// `put_there`: when the file came to its place. After the clip went into the
+/// bin, somebody put it there again and wants it. `asked`: a person asked for
+/// it. Either is remembered, so that a restart in the middle does not lose it,
+/// with the `deleted_at` it was for: a clip that is restored and binned again
+/// starts anew.
+pub async fn check_bin_hold(
+    pool: &SqlitePool,
+    fingerprint: i64,
+    source_sha256: &str,
+    put_there: Option<chrono::DateTime<chrono::Utc>>,
+    asked: bool,
+) -> Result<Option<BinHold>, sqlx::Error> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT uuid, deleted_at, bin_released_for FROM media_assets
+          WHERE fingerprint = ?1 AND source_sha256 = ?2
+            AND deleted_at IS NOT NULL AND parent_uuid IS NULL
+          ORDER BY deleted_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(fingerprint)
+    .bind(source_sha256)
+    .fetch_optional(pool)
+    .await?;
+    let Some((uuid, deleted_at, released_for)) = row else {
+        return Ok(None);
+    };
+    if released_for.as_ref() == Some(&deleted_at) {
+        return Ok(None);
+    }
+    let put_there_since = put_there
+        .zip(chrono::DateTime::parse_from_rfc3339(&deleted_at).ok())
+        .is_some_and(|(there, binned)| there > binned);
+    if asked || put_there_since {
+        release_binned_source(pool, &uuid).await?;
+        return Ok(None);
+    }
+    Ok(Some(BinHold { uuid, binned_at: deleted_at }))
+}
+
+/// A person wants the source of this clip ingested, though it is in the bin.
+pub async fn release_binned_source(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_assets SET bin_released_for = deleted_at WHERE uuid = ?1")
+        .bind(uuid)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -6396,6 +6464,21 @@ mod tests {
         assert!(v.get("qc_report").is_none() && v.get("loudness").is_none(), "{v}");
         assert_eq!(qc_backfill_targets(&pool).await.unwrap(), vec![("bare".into(), "D:/target/b.mp4".into())]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a person put into the recycle bin is no leftover of an ingest.
+    #[tokio::test]
+    async fn the_cleanup_of_a_new_ingest_leaves_the_recycle_bin_alone() {
+        let (pool, dir) = setup_test_pool().await;
+        for uuid in ["binned", "leftover"] {
+            insert_processing(&pool, uuid, 77, Some("aa"), "D:/w/a.mov", uuid).await.unwrap();
+            mark_error(&pool, uuid).await.unwrap();
+        }
+        trash_asset(&pool, "binned").await.unwrap();
+        let out = purge_unusable_rows_by_fingerprint(&pool, 77, |_| true).await.unwrap();
+        assert_eq!((out.deleted, out.protected), (1, 0));
+        assert!(find_by_uuid_raw(&pool, "binned").await.unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

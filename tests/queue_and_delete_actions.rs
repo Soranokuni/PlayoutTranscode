@@ -401,6 +401,32 @@ async fn a_cancel_is_remembered_and_a_retry_forgets_it() {
     );
 }
 
+/// Retry of a file whose clip is in the recycle bin holds from the click: the
+/// job can wait for a slot, and what it remembers ends with the process.
+#[tokio::test]
+async fn a_retry_out_of_the_recycle_bin_outlives_a_restart() {
+    use playout_transcode::db;
+    use playout_transcode::jobs::{JobPhase, JobRecord};
+    let s = spawn_test_server().await;
+    let src = s.watch_dir.join("binned.mov");
+    std::fs::write(&src, b"not media").unwrap();
+    let path = src.to_string_lossy().into_owned();
+    let clip = "55555555-5555-4555-8555-555555555555";
+    db::insert_processing(&s.pool, clip, 7, Some("aa"), &path, "Clip").await.unwrap();
+    db::trash_asset(&s.pool, clip).await.unwrap();
+    let held = || db::check_bin_hold(&s.pool, 7, "aa", None, false);
+    assert_eq!(held().await.unwrap().map(|h| h.uuid).as_deref(), Some(clip));
+
+    let mut job = JobRecord::new(&path, "pending");
+    job.transition_to(JobPhase::Skipped, None).unwrap();
+    job.error_category = Some("in_recycle_bin".into());
+    job.uuid = Some(clip.into());
+    let id = job.id.clone();
+    s.jobs.push(job);
+    let _ = s.post_json(&format!("/api/jobs/{id}/retry"), serde_json::json!({})).await;
+    assert_eq!(held().await.unwrap(), None);
+}
+
 /// A job that waits for a slot, as the dispatcher leaves it.
 async fn waiting_job(s: &common::TestServer, path: &str) -> String {
     let job = playout_transcode::jobs::JobRecord::new(path, "pending");

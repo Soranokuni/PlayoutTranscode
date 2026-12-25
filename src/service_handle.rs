@@ -892,6 +892,7 @@ pub fn start_processing_loop(
                 move |back| {
                     // What could not be known while it was away.
                     c.find_other_names();
+                    jq.folder_is_there(back);
                     crate::ingest_start::fail_jobs_without_source(&jq, &c.input_dirs(), Some(back));
                 },
             ));
