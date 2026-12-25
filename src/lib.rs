@@ -17,6 +17,7 @@ pub mod container;
 pub mod db;
 pub mod disk;
 pub mod encoder;
+pub mod film;
 pub mod fingerprint;
 pub mod identity;
 pub mod in_use;

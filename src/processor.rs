@@ -108,6 +108,25 @@ pub struct SourceCleanupResult {
     pub warning: Option<String>,
 }
 
+/// The film of the job, which reads the source, is told to stop only when the job
+/// ends, and nothing would try this deletion again.
+fn remove_when_free(path: &Path) -> std::io::Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match std::fs::remove_file(path) {
+            Err(e)
+                if cfg!(windows)
+                    && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Validates and cleans up the original input file after transcode and mark_ready succeed.
 /// Fail closed: if any check fails, the source is retained and a structured result is returned.
 pub fn validate_and_cleanup_source(
@@ -358,7 +377,7 @@ pub fn validate_and_cleanup_source(
     }
 
     // Perform removal
-    match std::fs::remove_file(source_path) {
+    match remove_when_free(source_path) {
         Ok(_) => SourceCleanupResult {
             enabled: true,
             attempted: true,
@@ -6197,6 +6216,32 @@ mod tests {
         let huge_space = 1000 * 1024 * 1024 * 1024 * 1024;
         let res_huge = check_disk_space(&cwd, huge_space);
         assert!(res_huge.is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_source_that_is_still_read_for_a_moment_is_deleted_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("pt-busy-source-{}", uuid::Uuid::new_v4()));
+        let (watch, target) = (dir.join("in"), dir.join("out"));
+        std::fs::create_dir_all(&watch).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let source = watch.join("clip.mp4");
+        std::fs::write(&source, b"content").unwrap();
+        // As FFmpeg opens it: others may read and write, not delete.
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(3).open(&source).unwrap();
+        assert_eq!(std::fs::remove_file(&source).unwrap_err().raw_os_error(), Some(32));
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(reader);
+        });
+        let out = target.join("out.mp4");
+        std::fs::write(&out, b"done").unwrap();
+        let res = validate_and_cleanup_source(&source, &watch, &target, &out, Some(7), None, None, None, true);
+        gone.join().unwrap();
+        assert_eq!((res.deleted, res.reason.as_deref()), (true, Some("deleted")), "{:?}", res.warning);
+        assert!(!source.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

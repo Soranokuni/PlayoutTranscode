@@ -260,6 +260,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/jobs", get(list_jobs))
         .route("/jobs/{id}", get(get_job_v2).delete(delete_job))
         .route("/jobs/finished", delete(delete_finished_jobs))
+        .route("/jobs/{id}/film", get(crate::film::get_job_film))
         .route("/jobs/{id}/cancel", post(post_cancel_job))
         .route("/jobs/{id}/retry", post(post_retry_job))
         .route("/jobs/{id}/priority", put(put_job_priority))
