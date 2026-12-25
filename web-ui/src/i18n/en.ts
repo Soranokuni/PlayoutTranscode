@@ -825,6 +825,7 @@ export const en: Record<keyof typeof el, string> = {
   'fix.space': 'See what can go',
   'fix.tools': 'See ffmpeg',
   'fix.look': 'See them',
+  'fix.lookOne': 'See it in the library',
   'fix.ignore': 'Ignore',
   'fix.seen': 'Got it',
   'card.queue': 'Queue',

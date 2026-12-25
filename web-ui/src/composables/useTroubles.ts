@@ -83,6 +83,10 @@ export function useTroubles() {
 
   const byUuid = computed(() => new Map(assets.value.map((a) => [a.uuid, a])))
 
+  /** Done for the queue, and still nothing that can play: made but not good, or
+   *  a copy of a file that had failed and was not looked at again. */
+  const noGood = computed(() => finished.value.filter((j) => j.uuid && byUuid.value.get(j.uuid)?.status === 'error'))
+
   function ofFailed(job: JobRecord): Trouble {
     const asset = job.uuid ? byUuid.value.get(job.uuid) : undefined
     const own = job.error_category && !['validation_failure', 'transcode_failure'].includes(job.error_category)
@@ -90,7 +94,11 @@ export function useTroubles() {
     const said = fault ? sayFinding(fault) : null
     const about = describeErrorCategory(job.error_category)
     const helps = way(fault?.code ?? '', job.input_path) ?? way(job.error_category ?? '', job.input_path)
-    const again: Fix = { label: t('queue.retry'), run: () => retry(job.id) }
+    // One that was made and is no good has no retry in the queue.
+    const again: Fix = job.phase === 'completed'
+      ? { label: t('fix.lookOne'), run: () => go('library', 'error') }
+      : { label: t('queue.retry'), run: () => retry(job.id) }
+    const same = noGood.value.filter((j) => j.id !== job.id && j.uuid === job.uuid)
     return {
       id: job.id,
       tone: 'bad',
@@ -100,7 +108,7 @@ export function useTroubles() {
       why: [said?.why || about.hint, about.quarantined ? t('queue.quarantine') : ''].filter(Boolean).join(' '),
       raw: said?.why || about.hint ? undefined : job.error?.split('\n')[0],
       thumb: asset?.analysis?.thumb,
-      fixes: [...(helps ? [helps, again] : [again]), { label: t('fix.ignore'), run: () => dismiss(job.id) }],
+      fixes: [...(helps ? [helps, again] : [again]), { label: t('fix.ignore'), run: () => [job, ...same].forEach((j) => void dismiss(j.id)) }],
     }
   }
 
@@ -144,10 +152,8 @@ export function useTroubles() {
       why: t('trouble.folder.hint'),
       fixes: [{ label: t('fix.folders'), run: () => go('settings', 'folders') }],
     }))
-    // Another copy of a file that failed: it was not looked at again.
-    const known = finished.value.filter((j) => j.phase === 'skipped' && j.uuid && byUuid.value.get(j.uuid)?.status === 'error')
     const told = new Set(failed.value.map((j) => j.uuid))
-    const copies = known.filter((j) => !told.has(j.uuid) && told.add(j.uuid))
+    const copies = noGood.value.filter((j) => !told.has(j.uuid) && told.add(j.uuid))
     const latest = [...failed.value, ...copies].sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
     out.push(...latest.map(ofFailed))
 

@@ -823,6 +823,7 @@ export const el = {
   'fix.space': 'Δες τι μπορεί να φύγει',
   'fix.tools': 'Δες το ffmpeg',
   'fix.look': 'Δες τα',
+  'fix.lookOne': 'Δες το στη βιβλιοθήκη',
   'fix.ignore': 'Αγνόησέ το',
   'fix.seen': 'Το είδα',
   'card.queue': 'Ουρά',

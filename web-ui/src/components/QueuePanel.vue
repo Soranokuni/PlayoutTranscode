@@ -198,7 +198,7 @@
       <summary>{{ t('queue.history', { n: history.length }) }}</summary>
       <ul class="rows">
         <li v-for="job in historyPage" :key="job.id" :data-row="job.id" class="row line">
-          <span :class="['chip', job.state === 'Cancelled' ? '' : failedBefore(job) ? 'tone-bad' : job.phase === 'skipped' ? 'tone-busy' : 'tone-ok']">
+          <span :class="['chip', job.state === 'Cancelled' ? '' : noGood(job) ? 'tone-bad' : job.phase === 'skipped' ? 'tone-busy' : 'tone-ok']">
             {{ outcome(job) }}
           </span>
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
@@ -327,12 +327,12 @@ function firstLine(text: string): string {
 
 function outcome(job: JobRecord): string {
   if (job.state === 'Cancelled') return t('queue.historyCancelled')
-  if (failedBefore(job)) return t('queue.historyFailed')
+  if (noGood(job)) return t(job.phase === 'skipped' ? 'queue.historyFailed' : 'error.validation_failure')
   return t(job.phase === 'skipped' ? 'queue.historySkipped' : 'queue.historyDone')
 }
-/** The same as one that is no good: nothing of it is in the library either. */
+/** Made but not good, or the same as one that is not. */
 const bad = computed(() => new Set(assets.value.filter((a) => a.status === 'error').map((a) => a.uuid)))
-const failedBefore = (job: JobRecord) => job.phase === 'skipped' && !!job.uuid && bad.value.has(job.uuid)
+const noGood = (job: JobRecord) => job.state === 'Completed' && !!job.uuid && bad.value.has(job.uuid)
 
 const { busy, run } = useBusy()
 

@@ -136,7 +136,7 @@ function create() {
   })
   /** Address and secret, and with them the channel. */
   const forgetWebhook = () => run('save', async () => {
-    if (await put({ webhook: { enabled: false, url: '' } })) toast('success', t('tell.forgotten'))
+    if (await put({ webhook: { enabled: false, url: '', secret: '' } })) toast('success', t('tell.forgotten'))
   })
   /** Tries what is saved, so what was typed is saved first. */
   const test = (channel: Channel) => run(channel, async () => {
