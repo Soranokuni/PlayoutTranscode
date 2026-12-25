@@ -1478,6 +1478,19 @@ pub async fn nobody_waits_for_previews(pool: &SqlitePool) -> Result<(), sqlx::Er
     Ok(())
 }
 
+/// Full-length files nobody looked at for black, silence and freeze, the newest
+/// first. A sub-clip gets its parent's.
+pub async fn analysis_candidates(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT uuid FROM media_assets
+         WHERE deleted_at IS NULL AND status IN ('ready', 'error') AND parent_uuid IS NULL
+           AND duration_ms > 0 AND current_path != '' AND analysis_json IS NULL
+         ORDER BY rowid DESC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// What each row has of the previews, the recycle bin included.
 #[derive(Debug, sqlx::FromRow)]
 pub struct PreviewOwner {

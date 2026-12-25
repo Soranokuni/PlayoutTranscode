@@ -853,7 +853,9 @@ pub fn start_processing_loop(
 
             let gate = handle_for_thread.clone();
 
-            if cfg.performance.makes_previews() {
+            let (previews, findings) =
+                (cfg.performance.makes_previews(), cfg.performance.finds_black_silence_freeze());
+            if previews || findings {
                 let worker = crate::previews::Worker {
                     handle: gate.clone(),
                     generation,
@@ -861,6 +863,8 @@ pub fn start_processing_loop(
                     pool: pool.clone(),
                     tools: tools.clone(),
                     light: cfg.performance.profile == config::PerformanceProfile::Light,
+                    previews,
+                    findings,
                 };
                 tokio::spawn(worker.run());
             }

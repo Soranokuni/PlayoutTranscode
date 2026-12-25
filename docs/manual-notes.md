@@ -47,7 +47,8 @@ written from this list.
   page says so next to the choice, and says when no Aether has reported since the service started. Every
   check of a file is made in all three. While Aether reports that it is on air, all three hold back the same way.
 - **Black, silence, freeze** can be switched on or off by itself in the same place. What is found is kept with
-  the clip, for Aether to show. A file is never refused for it, and old clips do not have it.
+  the clip, for Aether to show. A file is never refused for it. While it is on, old clips are looked at too,
+  the newest first, when nothing is on air and no file is being ingested; not in Light.
 - Every new clip gets a thumbnail, a filmstrip and a waveform a few seconds after it is ready, for Aether to
   show. A new trim gets a new thumbnail by itself. Clips from before the upgrade get theirs when nothing is on
   air and no file is being ingested, and the pause of the queue stops that too. They take about 0.2 MB per clip
