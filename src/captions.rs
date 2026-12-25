@@ -43,10 +43,11 @@ pub fn can_stay_whole(src: &ProbeData) -> bool {
     [src.fps(), src.frame_rate()].iter().all(|rate| (rate - 25.0).abs() < 0.001)
 }
 
-/// What of `input` is not in `output`, or no longer whole.
-pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path) -> Vec<ValidationFinding> {
+/// What of `input` is not in `output`, or no longer whole. The text subtitles
+/// are for [`crate::subtitles`].
+pub fn findings(tools: &ToolPaths, src: &ProbeData, input: &Path, output: &Path, saved: &crate::subtitles::Saved) -> Vec<ValidationFinding> {
     let mut out = Vec::new();
-    let mut lost = src.subtitles.clone();
+    let mut lost: Vec<String> = src.subtitles.iter().filter(|s| !saved.has(s)).map(|s| s.label()).collect();
     // Where nobody could look, nobody knows, and that is said too.
     let mut unread = Vec::new();
     let mut without = false;
@@ -303,7 +304,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(Command::new(&tools.ffmpeg).args(args).output().unwrap().status.success());
-            let found = findings(&tools, &src, input, &output);
+            let found = findings(&tools, &src, input, &output, &Default::default());
             println!("{input:?}: {found:?}");
             let found: Vec<_> = found.iter().map(|f| (f.code.as_str(), f.severity, f.measured.as_deref())).collect();
             assert_eq!(found, wanted, "{input:?}");
@@ -313,7 +314,7 @@ mod tests {
         let gone = dir.join("gone.mp4");
         let src = crate::probe::probe_media(&tools, &at_25).unwrap();
         for (input, output) in [(&at_25, &gone), (&gone, &at_25)] {
-            let found = findings(&tools, &src, input, output);
+            let found = findings(&tools, &src, input, output, &Default::default());
             assert_eq!(found.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["captions_unchecked"]);
         }
 

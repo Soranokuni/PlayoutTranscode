@@ -149,9 +149,9 @@ pub struct ProbeData {
     /// For a source only: what encodes its picture.
     #[serde(skip)]
     pub card: crate::card::Card,
-    /// Kind and language of each subtitle stream. None of them is encoded.
+    /// None of them is encoded.
     #[serde(skip)]
-    pub subtitles: Vec<String>,
+    pub subtitles: Vec<crate::subtitles::Stream>,
     /// Streams of ancillary data (SMPTE 436M), by their index in the file.
     #[serde(skip)]
     pub anc_streams: Vec<usize>,
@@ -419,17 +419,19 @@ fn audio_streams_from(streams: &[StreamInfo]) -> Vec<AudioStreamInfo> {
         .collect()
 }
 
-fn subtitles_from(streams: &[StreamInfo]) -> Vec<String> {
+fn subtitles_from(streams: &[StreamInfo]) -> Vec<crate::subtitles::Stream> {
     let language = |s: &StreamInfo| {
         let tag = s.tags.iter().find(|(key, _)| key.eq_ignore_ascii_case("language"));
         tag.map(|(_, value)| value.trim().to_string()).filter(|l| !l.is_empty() && l != "und")
     };
     streams
         .iter()
-        .filter(|s| s.codec_type == "subtitle")
-        .map(|s| {
-            let kind = crate::captions::kind(s.codec_name.as_deref().unwrap_or_default());
-            language(s).map_or(kind.clone(), |l| format!("{kind} ({l})"))
+        .enumerate()
+        .filter(|(_, s)| s.codec_type == "subtitle")
+        .map(|(index, s)| crate::subtitles::Stream {
+            index,
+            codec: s.codec_name.clone().unwrap_or_default(),
+            language: language(s),
         })
         .collect()
 }

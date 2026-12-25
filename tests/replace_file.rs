@@ -363,6 +363,10 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     let s = server().await;
     let old = clip(&s, "old", 60_000, PAL).await;
     let new = clip(&s, "new", 60_000, PAL).await;
+    let texts = |file: &Path| playout_transcode::subtitles::files_of(file).unwrap().len();
+    for name in ["old.ell.srt", "old.ell.2.srt", "new.ell.srt"] {
+        std::fs::write(s.target_dir.join("sidecars").join(name), name).unwrap();
+    }
     s.put_json("/api/v2/in-use", json!({ "client": "aether", "uuids": [old.uuid] })).await;
     swap(&s, &old, &new).await;
     let used = async || {
@@ -403,6 +407,7 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     assert_eq!((&v["now"]["current_path"], &v["after"]["current_path"]), (&json!(new.file), &json!(old.file)));
     assert_eq!(v["applied"], false);
     assert_eq!(post(&s, format!("{}/replace/undo", old.uuid), json!({})).await.0, 200);
+    assert_eq!((texts(&old.file), texts(&new.file)), (2, 1));
     db::trash_asset(&s.pool, &new.uuid).await.unwrap();
     assert_eq!((purge("").await.0, used().await, kept().await), (409, json!(old.uuid), vec![new.uuid.clone()]));
     db::restore_asset(&s.pool, &new.uuid, None).await.unwrap();
@@ -415,6 +420,8 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     assert_eq!((hold.uuid.as_str(), hold.replaced), (new.uuid.as_str(), false));
     assert_eq!(purge("&confirm_replaced=true").await.0, 200);
     assert!(!old.file.exists() && new.file.is_file());
+    // The subtitles went with their file, through the swaps and the undo.
+    assert_eq!((texts(&old.file), texts(&new.file)), (0, 1));
     let hold = offered().await.unwrap().unwrap();
     assert_eq!((hold.uuid.as_str(), hold.replaced), (old.uuid.as_str(), true));
     let v = s.get_json(&format!("/api/v2/assets/{}/replace", old.uuid)).await;

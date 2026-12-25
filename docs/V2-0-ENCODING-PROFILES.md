@@ -52,6 +52,7 @@ rate* is the field rate of interlaced material and the frame rate
 | `hdr_not_tonemapped` | warning: HDR source, no zscale/tonemap in this ffmpeg |
 | `hdr_tonemapped_to_sdr` | info |
 | `subtitles_dropped` | warning: subtitle streams of the source, or captions in its SMPTE 436M data, that are not in the output; `measured` has kind and language |
+| `subtitles_saved` | info: text subtitles of the source (SRT, ASS, MP4 text) are kept as UTF-8 in `<target>/sidecars/<name of the media file>.<language>.srt`, a second one of a language as `.<language>.2.srt`, on the clock of the output. They stay with the media file when it is replaced and are deleted with it. What cannot be read whole is not saved, and is in `subtitles_dropped` |
 | `captions_broken` | warning: CEA-608/708 inside the picture is missing from the output or no longer whole (every source that is not 25 frames a second) |
 | `captions_kept` | info: CEA-608/708 inside the picture is in the output, frame for frame |
 | `captions_unchecked` | warning: the captions of the source or of the output could not be read (`measured` says which kind), so nobody knows whether some were lost |
