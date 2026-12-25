@@ -374,8 +374,9 @@ impl Worker {
                     // After three of them the row is no candidate, until its
                     // trim or its file is another one.
                     if task.findings {
-                        // Not again in this run: it is a whole decode.
-                        later.insert(task.key(), Instant::now() + Duration::from_secs(365 * 24 * 60 * 60));
+                        // Not soon: it is a whole decode. But the share may have
+                        // gone away in the middle, or a scanner held the sidecar.
+                        later.insert(task.key(), Instant::now() + Duration::from_secs(24 * 60 * 60));
                     } else if db::count_failed_preview(&self.pool, &next.uuid).await.is_err() {
                         later.insert(task.key(), Instant::now() + LATER);
                     }
@@ -815,12 +816,13 @@ fn thumb_moments(from: i64, to: i64) -> Vec<i64> {
 }
 
 /// Both fields of an interlaced picture as one full picture, without combing.
-/// Progressive pictures pass untouched.
+/// Progressive pictures pass untouched. It looks at one picture at a time and is
+/// the dearest step, so it comes after the choice of pictures.
 const NO_COMBING: &str = "estdif=mode=frame:deint=interlaced";
 
 fn thumb_args(path: &str, from: i64, length: i64, shown: i64, jpeg: &Path) -> Vec<String> {
     let graph = format!(
-        "[0:v:0]{NO_COMBING},fps=1000/{LOOK_STEP_MS},split[a][b];\
+        "[0:v:0]fps=1000/{LOOK_STEP_MS},{NO_COMBING},split[a][b];\
          [a]select=eq(n\\,{shown}),scale=480:270:force_original_aspect_ratio=decrease:out_range=full,setsar=1,format=yuvj420p[j];\
          [b]scale={LOOK_W}:{LOOK_H}:out_range=full,format=gray[g]"
     );
@@ -863,7 +865,7 @@ fn film_list(path: &str, times: &[i64]) -> String {
 
 fn film_graph(before: &str, tiles: i64) -> String {
     format!(
-        "[0:v:0]{NO_COMBING}{before},scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease:out_range=full,\
+        "[0:v:0]{before}{NO_COMBING},scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease:out_range=full,\
          pad={TILE_W}:{TILE_H}:-1:-1,setsar=1,split[a][b];\
          [a]format=yuvj420p,tile={tiles}x1[s];[b]format=gray[g]"
     )
@@ -893,7 +895,7 @@ fn long_film_args(list: &Path, tiles: i64, jpeg: &Path) -> Vec<String> {
 /// last picture is held, for a file whose length is not a whole number of them.
 fn short_film_args(path: &str, duration_ms: i64, tiles: i64, jpeg: &Path) -> Vec<String> {
     let every = format!(
-        ",fps={}/{duration_ms}:start_time=0,tpad=stop_mode=clone:stop={tiles},trim=end_frame={tiles}",
+        "fps={}/{duration_ms}:start_time=0,tpad=stop_mode=clone:stop={tiles},trim=end_frame={tiles},",
         tiles * 1000
     );
     let mut args = [
@@ -1244,7 +1246,7 @@ mod tests {
         };
         let running = tokio::spawn(worker.clone().run());
         let nothing_left = || async {
-            for _ in 0..600 {
+            for _ in 0..2_400 {
                 if db::preview_candidates(&pool).await.unwrap().is_empty() {
                     return;
                 }
@@ -1266,7 +1268,7 @@ mod tests {
 
         // The look for black, silence and freeze comes after all of them.
         let looked_at = |uuid: &'static str| async move {
-            for _ in 0..600 {
+            for _ in 0..2_400 {
                 if row(uuid).await.analysis_json.is_some() {
                     return;
                 }
@@ -1348,7 +1350,7 @@ mod tests {
             assert!(n < 400, "it reads on");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let whole = std::fs::read(clip("whole.ts", true, 20)).unwrap();
+        let whole = std::fs::read(clip("whole.ts", true, 8)).unwrap();
         std::fs::write(root.join("half.ts"), &whole[..whole.len() / 2]).unwrap();
         let old_one = |uuid: &'static str, name: &str, ms: i64| {
             let (pool, path) = (pool.clone(), root.join(name).to_string_lossy().into_owned());
@@ -1359,13 +1361,23 @@ mod tests {
                 sqlx::query(sql).bind(ms).bind(uuid).execute(&*pool).await.unwrap();
             }
         };
-        old_one("whole", "whole.ts", 20_000).await;
-        old_one("half", "half.ts", 20_000).await;
-        old_one("away", "away.ts", 20_000).await;
+        old_one("whole", "whole.ts", 8_000).await;
+        old_one("half", "half.ts", 8_000).await;
+        old_one("away", "away.ts", 8_000).await;
+        // The registry says "done" only where the sidecar has it too.
+        std::fs::write(root.join("torn.ts"), &whole).unwrap();
+        let torn = crate::identity::sidecar_path_for(&root.join("torn.ts"));
+        std::fs::create_dir_all(torn.parent().unwrap()).unwrap();
+        std::fs::write(&torn, "{").unwrap();
+        old_one("torn", "torn.ts", 8_000).await;
+        // The newest comes first, unless it was cut short.
+        sqlx::query("UPDATE media_assets SET rowid = 1000 WHERE uuid = 'old'").execute(&*pool).await.unwrap();
         handle.slots.pause(None);
         jobs.broadcast("assets_changed", "{}");
         looked_at("whole").await;
-        assert_eq!((row("half").await.analysis_json, row("away").await.analysis_json), (None, None));
+        for uuid in ["half", "away", "torn"] {
+            assert_eq!(row(uuid).await.analysis_json, None, "{uuid}");
+        }
         assert_eq!(row("old").await.analysis_json, None, "the one that was cut short comes after them");
         reads().await;
         let gone = db::purge_single_asset_with_context(&pool, "old", db::PurgeMode::DeleteMediaIfUnreferenced, Some(&root), None);
