@@ -157,8 +157,8 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
 - `suggested_in_ms`, `suggested_out_ms`: the file without black and silent ends. Both or neither, inside the
   bounds of a trim, on a frame. Not on a sub-clip. A suggestion: the service never applies it.
 - `thumb`, `filmstrip`, `waveform`: addresses on this API, to be used as they are. They need the token like
-  every GET (an `<img>` alone does not send it). The number at the end changes with the content, so an answer
-  may be kept. 404 when the file is not there. They come seconds after `ready`, with an `assets_changed` event.
+  every GET (an `<img>` alone does not send it). The number at the end changes with the content, also when the
+  asset gets another file (§6l), so an answer may be kept. 404 when the file is not there. They come seconds after `ready`, with an `assets_changed` event.
 - `thumb`: a JPEG of at most 480x270 from inside the asset's own trim. A new trim that leaves it out makes a
   new one.
 - `filmstrip`: a JPEG of 160x90 tiles in one row, N = width / 160, at most 60. Tile i shows the moment

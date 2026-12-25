@@ -34,7 +34,7 @@ async fn clip(s: &TestServer, name: &str, ms: i64, fps: (i64, i64)) -> Clip {
     db::mark_ready(&s.pool, &uuid, &path, ms, true, rate, fps.0, fps.1, frames, 50, 0, &[], "[0,2000,4000]", None)
         .await
         .unwrap();
-    db::record_qc_and_loudness(&s.pool, &uuid, Some(&json!({ "of": name }).to_string()), None).await.unwrap();
+    db::record_qc_and_loudness(&s.pool, &uuid, &path, Some(&json!({ "of": name }).to_string()), None).await.unwrap();
     let sidecar = identity::sidecar_path_for(&file);
     std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
     let doc = json!({ "playoutvue_id": uuid, "id": uuid, "trim_in_ms": 0, "trim_out_ms": ms, "duration_ms": ms, "of": name });
@@ -326,22 +326,22 @@ async fn whatever_comes_at_once_leaves_one_truth() {
         let old = clip(&s, &format!("old{n}"), 60_000, PAL).await;
         let one = clip(&s, &format!("one{n}"), 30_000, PAL).await;
         let two = clip(&s, &format!("two{n}"), 20_000, PAL).await;
-        let sub = uuid::Uuid::new_v4().to_string();
         let to = |new: &Clip| post(&s, format!("{}/replace", old.uuid), json!({ "with_uuid": new.uuid, "if_trim_does_not_fit": "reset" }));
         let trim = async {
             let r = s.put_json(&format!("/api/assets/{}/trim", old.uuid), json!({ "trim_in_ms": 1_000, "trim_out_ms": 25_000 })).await;
             r.status().as_u16()
         };
-        let cut = async { db::create_subclip(&s.pool, &sub, &old.uuid, "Sub", 0, 10_000, true, "[]").await };
+        let sub = json!({ "display_name": "Sub", "trim_in_ms": 0, "trim_out_ms": 10_000 });
+        let cut = async { s.post_json(&format!("/api/assets/{}/subclip", old.uuid), sub).await.status().as_u16() };
         let empty = s.confirmed(Method::DELETE, "/api/v2/recycle-bin/purge", json!({}));
-        let (a, b, t, _, e) = tokio::join!(to(&one), to(&two), trim, cut, empty);
+        let (a, b, t, c, e) = tokio::join!(to(&one), to(&two), trim, cut, empty);
         // One after the other both can, at once only the first.
         for r in [&a, &b] {
             assert!(r.0 == 200 || r.1["error"] == "changed", "{r:?}");
         }
         assert!([a.0, b.0].contains(&200));
         assert!([200, 422].contains(&t), "a window outside the file it has now: {t}");
-        assert_eq!(e.status(), 200);
+        assert_eq!((c, e.status().as_u16()), (201, 200));
         assert!([&old, &one, &two].iter().all(|c| c.file.is_file()), "the bin was emptied, and none of them left");
         all_agree(&s).await;
         // Undo against a change by a person, at once.
@@ -383,6 +383,14 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     assert_eq!((&v["rows_deleted"], &v["warnings"]), (&json!(0), &json!([format!("recently_replaced:{}", new.uuid)])));
     assert!(old.file.is_file());
 
+    // Also when only a part of it is in the list.
+    let sub = uuid::Uuid::new_v4().to_string();
+    db::create_subclip(&s.pool, &sub, &old.uuid, "Sub", 0, 1_000, true, "[]").await.unwrap();
+    s.put_json("/api/v2/in-use", json!({ "client": "aether", "uuids": [sub] })).await;
+    assert_eq!(used().await, json!(sub));
+    db::purge_row_by_uuid(&s.pool, &sub).await.unwrap();
+    s.put_json("/api/v2/in-use", json!({ "client": "aether", "uuids": [old.uuid] })).await;
+
     // After an undo it is the other one that was on air.
     assert_eq!(post(&s, format!("{}/replace/undo", old.uuid), json!({})).await.0, 200);
     db::trash_asset(&s.pool, &new.uuid).await.unwrap();
@@ -401,12 +409,30 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     assert_eq!((hold.uuid.as_str(), hold.replaced), (old.uuid.as_str(), true));
     let v = s.get_json(&format!("/api/v2/assets/{}/replace", old.uuid)).await;
     assert_eq!(v["replacement"]["undo"], json!({ "possible": false, "reason": "old_file_missing" }));
-    db::release_binned_source(&s.pool, &old.uuid).await.unwrap();
-    assert_eq!(offered().await.unwrap(), None, "a person wants it");
 
-    // A day later nothing is special about it.
+    // Another one in its place, and that source is held as well. A person who
+    // wants one of the two gets that one.
     let next = clip(&s, "next", 60_000, PAL).await;
     swap(&s, &old, &next).await;
+    let source = s.watch_dir.join("old.mov");
+    std::fs::write(&source, "x").unwrap();
+    let source = source.to_string_lossy().into_owned();
+    db::store_source_sha256(&s.pool, &source, 1, 1, print_of("old"), "sha-old").await.unwrap();
+    let mut job = playout_transcode::jobs::JobRecord::new(&source, "pending");
+    job.transition_to(playout_transcode::jobs::JobPhase::Skipped, None).unwrap();
+    job.error_category = Some("source_replaced".into());
+    job.uuid = Some(old.uuid.clone());
+    let id = job.id.clone();
+    s.jobs.push(job);
+    let _ = s.post_json(&format!("/api/jobs/{id}/retry"), json!({})).await;
+    assert_eq!(offered().await.unwrap(), None, "a person wants it");
+    sqlx::query("DELETE FROM media_assets WHERE uuid = ?1").bind(&next.uuid).execute(&*s.pool).await.unwrap();
+    let hold = db::check_bin_hold(&s.pool, print_of("new"), "sha-new", None, false).await.unwrap();
+    assert_eq!(hold.map(|h| (h.uuid, h.replaced)), Some((old.uuid.clone(), true)));
+    insert_ready_asset(&s.pool, &next.uuid, print_of("new"), &new.file, "new").await;
+    db::trash_asset(&s.pool, &next.uuid).await.unwrap();
+
+    // A day later nothing is special about it.
     sqlx::query("UPDATE asset_replacements SET replaced_at = '2001-01-01T00:00:00+00:00', undone_at = CASE WHEN undone_at IS NOT NULL THEN '2001-01-01T00:00:00+00:00' END").execute(&*s.pool).await.unwrap();
     let r = s.confirmed(Method::DELETE, "/api/v2/recycle-bin/purge", json!({})).await;
     assert_eq!(r.json::<Value>().await.unwrap()["rows_deleted"], 1);
@@ -424,7 +450,7 @@ async fn a_late_answer_about_the_old_file_is_not_given_to_the_new_one() {
     let s = server().await;
     let old = clip(&s, "old", 60_000, PAL).await;
     let new = clip(&s, "new", 60_000, PAL).await;
-    db::save_thumb(&s.pool, &old.uuid, 500).await.unwrap();
+    db::save_thumb(&s.pool, &old.uuid, &old.file.to_string_lossy(), 500).await.unwrap();
     db::save_shared_previews(&s.pool, &old.file.to_string_lossy(), r#"{"filmstrip":true,"waveform":true}"#).await.unwrap();
     // The look for missing files saw the old one gone, and then it was replaced.
     let (path, other) = (old.file.clone(), new.clone_path());
@@ -451,8 +477,16 @@ async fn a_late_answer_about_the_old_file_is_not_given_to_the_new_one() {
     let a = row(&s, &old.uuid).await;
     assert_eq!((a.status.as_str(), a.current_path.as_str()), ("ready", other.as_str()));
     assert_eq!((a.thumb_ms, a.previews_json), (None, None), "the pictures were of the old one");
-    let held = db::still_plays(&s.pool, &old.uuid, &old.file.to_string_lossy()).await.unwrap();
-    assert!(held.is_none(), "so no thumbnail and no analysis of it is saved");
+    let (path, of_new) = (old.file.to_string_lossy(), a.qc_report_json.clone());
+    let late = [
+        db::save_thumb(&s.pool, &old.uuid, &path, 500).await.unwrap(),
+        db::fill_analysis(&s.pool, &old.uuid, &path, "{}").await.unwrap(),
+        db::record_qc_and_loudness(&s.pool, &old.uuid, &path, Some("{}"), None).await.unwrap(),
+    ];
+    let a = row(&s, &old.uuid).await;
+    assert_eq!((late, a.thumb_ms, a.analysis_json, a.qc_report_json), ([0; 3], None, None, of_new));
+    db::adopt_qc_verdict_key(&s.pool, &old.uuid, "sha-old", "key").await.unwrap();
+    assert_eq!(row(&s, &old.uuid).await.qc_verdict_key, None);
     // It was gone before, so undo goes back to that.
     assert_eq!(post(&s, format!("{}/replace/undo", old.uuid), json!({})).await.0, 200);
 }
@@ -494,6 +528,61 @@ async fn a_clip_repaired_during_a_cleanup_is_not_deleted() {
     assert_eq!((out.protected, out.deleted), (1, 0));
     let a = row(&s, &old).await;
     assert_eq!((a.status.as_str(), a.current_path), ("ready", new.file.to_string_lossy().into_owned()));
+}
+
+/// A client keeps the pictures of an address for a year.
+#[tokio::test]
+async fn the_pictures_of_the_new_file_have_other_addresses() {
+    let s = server().await;
+    let (old, new) = (clip(&s, "old", 60_000, PAL).await, clip(&s, "new", 60_000, PAL).await);
+    let addresses = async |of: &Clip| {
+        // The thumbnail of both is of the same moment.
+        let path = row(&s, &old.uuid).await.current_path;
+        assert_eq!(db::save_thumb(&s.pool, &old.uuid, &path, 500).await.unwrap(), 1);
+        db::save_shared_previews(&s.pool, &of.clone_path(), r#"{"filmstrip":true,"waveform":true}"#).await.unwrap();
+        let v = s.get_json(&format!("/api/v2/assets/{}", old.uuid)).await;
+        ["thumb", "filmstrip", "waveform"].map(|k| v["analysis"][k].as_str().unwrap().to_string())
+    };
+    let before = addresses(&old).await;
+    swap(&s, &old, &new).await;
+    let after = addresses(&new).await;
+    assert!(before.iter().zip(&after).all(|(a, b)| a != b), "{before:?} {after:?}");
+    post(&s, format!("{}/replace/undo", old.uuid), json!({})).await;
+    assert_eq!(addresses(&old).await, before);
+}
+
+/// The parent is gone for good, and its file stays for the sub-clip.
+#[tokio::test]
+async fn a_part_without_its_parent_can_be_cut_again() {
+    let s = server().await;
+    let (old, new) = (clip(&s, "old", 60_000, PAL).await, clip(&s, "new", 40_000, PAL).await);
+    let sub = uuid::Uuid::new_v4().to_string();
+    db::create_subclip(&s.pool, &sub, &old.uuid, "Sub", 45_000, 50_000, true, "[]").await.unwrap();
+    swap(&s, &old, &new).await;
+    db::purge_row_by_uuid(&s.pool, &old.uuid).await.unwrap();
+    let r = s.put_json(&format!("/api/assets/{sub}/trim"), json!({ "trim_in_ms": 2_000, "trim_out_ms": 40_000 })).await;
+    let part = row(&s, &sub).await;
+    assert_eq!((r.status().as_u16(), part.status.as_str(), part.warnings.as_str()), (200, "ready", "[]"));
+}
+
+/// What a replacement left undone is done by the next start itself.
+#[tokio::test]
+async fn a_start_writes_the_sidecars_that_are_open() {
+    let s = server().await;
+    let (old, new) = (clip(&s, "old", 60_000, PAL).await, clip(&s, "new", 60_000, PAL).await);
+    let path = identity::sidecar_path_for(&new.file);
+    let before = std::fs::read(&path).unwrap();
+    swap(&s, &old, &new).await;
+    std::fs::write(&path, before).unwrap();
+    sqlx::query("UPDATE asset_replacements SET sidecars_done = 0").execute(&*s.pool).await.unwrap();
+    playout_transcode::ingest_start::spawn_target_backfills(&s.pool, &tokio::runtime::Handle::current(), &s.target_dir);
+    for _ in 0..100 {
+        if sidecar(&new.file).0 == old.uuid {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the sidecar still names the wrong asset");
 }
 
 /// Aether learns of every asset that changed, and of nothing from a question.

@@ -268,7 +268,8 @@ mod playout_contract {
             output_lufs: Some(-22.9),
         })
         .unwrap();
-        db::record_qc_and_loudness(&s.pool, uuid, Some(&qc.to_string()), Some(&loudness))
+        let path = fetch(&s, uuid).await.current_path;
+        db::record_qc_and_loudness(&s.pool, uuid, &path, Some(&qc.to_string()), Some(&loudness))
             .await
             .unwrap();
 
@@ -317,11 +318,12 @@ mod playout_contract {
         let uuid = "b7a7b8c9-d0e1-4345-babc-456789012345";
         publish(&s, uuid, "leader.mp4", 10_000, 25, 1, true).await;
         let json = r#"{"black":[[0,1200],[9000,10000]],"silence":[[0,1500],[8000,10000]],"freeze":[]}"#;
-        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+        let path = fetch(&s, uuid).await.current_path;
+        db::fill_analysis(&s.pool, uuid, &path, json).await.unwrap();
         db::create_subclip(&s.pool, "b8a7b8c9-d0e1-4345-babc-456789012345", uuid, "Sub", 0, 4_000, true, "[]")
             .await
             .unwrap();
-        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+        db::fill_analysis(&s.pool, uuid, &path, json).await.unwrap();
 
         let a = fetch(&s, uuid).await;
         let found = a.analysis.unwrap();
@@ -350,7 +352,7 @@ mod playout_contract {
         std::fs::write(file(Kind::Thumb, parent), b"jpeg").unwrap();
         std::fs::write(file(Kind::Filmstrip, parent), b"film").unwrap();
         std::fs::write(file(Kind::Waveform, parent), b"{}").unwrap();
-        db::save_thumb(&s.pool, parent, 20_000).await.unwrap();
+        db::save_thumb(&s.pool, parent, &path, 20_000).await.unwrap();
         db::save_shared_previews(&s.pool, &path, r#"{"filmstrip":true,"waveform":true}"#).await.unwrap();
         db::create_subclip(&s.pool, sub, parent, "Sub", 30_000, 40_000, true, "[]").await.unwrap();
 

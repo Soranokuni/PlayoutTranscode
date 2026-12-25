@@ -168,7 +168,7 @@ pub struct AssetResponse {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AssetAnalysis {
     /// Addresses on this API, to be used as they are: the number at the end
-    /// changes with the picture.
+    /// changes with the picture, also when the asset gets another file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumb: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,11 +192,15 @@ pub struct AssetAnalysis {
 impl AssetAnalysis {
     fn of(a: &MediaAsset) -> Option<Self> {
         let mut all = Self::default();
-        let url = |what: &str, v: i64| format!("/api/v2/assets/{}/{what}?v={v}", a.uuid);
+        let url = |what: &str, ms: i64| {
+            use sha2::{Digest, Sha256};
+            let of = Sha256::digest(format!("{ms} {}", a.current_path));
+            format!("/api/v2/assets/{}/{what}?v={}", a.uuid, u32::from_be_bytes([of[0], of[1], of[2], of[3]]))
+        };
         all.thumb = crate::previews::valid_thumb(a).map(|ms| url("thumb", ms));
         if let Some(shared) = crate::previews::shared_of(a) {
-            all.filmstrip = shared.filmstrip.then(|| url("filmstrip", 1));
-            all.waveform = shared.waveform.then(|| url("waveform", 1));
+            all.filmstrip = shared.filmstrip.then(|| url("filmstrip", 0));
+            all.waveform = shared.waveform.then(|| url("waveform", 0));
         }
         let found: Option<crate::analysis::Analysis> =
             a.analysis_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
@@ -275,21 +279,12 @@ pub async fn file_change() -> tokio::sync::MutexGuard<'static, ()> {
     ONE.lock().await
 }
 
-/// What was found out about the file of an asset is written under its uuid, and
-/// the file may be another by then. While the answer is held it stays the same.
-pub async fn still_plays(
-    pool: &SqlitePool,
-    uuid: &str,
-    path: &str,
-) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>, sqlx::Error> {
-    let one = file_change().await;
-    let same: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_assets WHERE uuid = ?1 AND current_path = ?2)")
-            .bind(uuid)
-            .bind(path)
-            .fetch_one(pool)
-            .await?;
-    Ok(same.then_some(one))
+pub async fn still_plays(pool: &SqlitePool, uuid: &str, path: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_assets WHERE uuid = ?1 AND current_path = ?2)")
+        .bind(uuid)
+        .bind(path)
+        .fetch_one(pool)
+        .await
 }
 
 /// Delete the row of an ingest that failed, unless it got a good file since it
@@ -1692,7 +1687,7 @@ pub async fn mark_ready_with_qc(
         .await?;
     }
     if let Some(qc) = qc {
-        write_qc_and_loudness(&mut *tx, uuid, qc.report_json, qc.loudness_json).await?;
+        write_qc_and_loudness(&mut *tx, uuid, output_path, qc.report_json, qc.loudness_json).await?;
         // Its own statement: the sidecar backfill writes the other two and
         // knows nothing of this one.
         sqlx::query(
@@ -1719,18 +1714,21 @@ pub async fn mark_ready_with_qc(
 /// Record the QC report and loudness of a published mezzanine on its row and
 /// on its live sub-clips, which play the same file (C-13). Both are written
 /// every time, so a re-encode without a loudness pass clears a stale value.
+/// `path`: the file they are of. The asset may have got another meanwhile.
 pub async fn record_qc_and_loudness(
     pool: &SqlitePool,
     uuid: &str,
+    path: &str,
     qc_report_json: Option<&str>,
     loudness_json: Option<&str>,
 ) -> Result<u64, sqlx::Error> {
-    write_qc_and_loudness(pool, uuid, qc_report_json, loudness_json).await
+    write_qc_and_loudness(pool, uuid, path, qc_report_json, loudness_json).await
 }
 
 async fn write_qc_and_loudness<'e, E>(
     executor: E,
     uuid: &str,
+    path: &str,
     qc_report_json: Option<&str>,
     loudness_json: Option<&str>,
 ) -> Result<u64, sqlx::Error>
@@ -1739,26 +1737,29 @@ where
 {
     let result = sqlx::query(
         "UPDATE media_assets SET qc_report_json = ?1, loudness_json = ?2
-         WHERE uuid = ?3 OR (parent_uuid = ?3 AND deleted_at IS NULL)",
+         WHERE current_path = ?4 AND (uuid = ?3 OR (parent_uuid = ?3 AND deleted_at IS NULL))",
     )
     .bind(qc_report_json)
     .bind(loudness_json)
     .bind(uuid)
+    .bind(path)
     .execute(executor)
     .await?;
     Ok(result.rows_affected())
 }
 
 /// Give a row that has no analysis the one of its sidecar, and its live
-/// sub-clips too. What the registry already knows stays.
-pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, json: &str) -> Result<u64, sqlx::Error> {
+/// sub-clips too. What the registry already knows stays. `path`: the file it is
+/// of. The asset may have got another meanwhile.
+pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, path: &str, json: &str) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE media_assets SET analysis_json = ?1
-         WHERE analysis_json IS NULL
+         WHERE analysis_json IS NULL AND current_path = ?3
            AND (uuid = ?2 OR (parent_uuid = ?2 AND deleted_at IS NULL))",
     )
     .bind(json)
     .bind(uuid)
+    .bind(path)
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
@@ -1823,9 +1824,10 @@ pub async fn preview_owners(pool: &SqlitePool) -> Result<Vec<PreviewOwner>, sqlx
         .await
 }
 
-pub async fn save_thumb(pool: &SqlitePool, uuid: &str, ms: i64) -> Result<u64, sqlx::Error> {
-    let sql = "UPDATE media_assets SET thumb_ms = ?1, preview_tries = 0 WHERE uuid = ?2";
-    let done = sqlx::query(sql).bind(ms).bind(uuid).execute(pool).await?;
+/// `path`: the file it is of. The asset may have got another meanwhile.
+pub async fn save_thumb(pool: &SqlitePool, uuid: &str, path: &str, ms: i64) -> Result<u64, sqlx::Error> {
+    let sql = "UPDATE media_assets SET thumb_ms = ?1, preview_tries = 0 WHERE uuid = ?2 AND current_path = ?3";
+    let done = sqlx::query(sql).bind(ms).bind(uuid).bind(path).execute(pool).await?;
     Ok(done.rows_affected())
 }
 
@@ -2158,11 +2160,13 @@ pub async fn clear_qc_verdict(pool: &SqlitePool, uuid: &str) -> Result<bool, sql
 pub async fn adopt_qc_verdict_key(
     pool: &SqlitePool,
     uuid: &str,
+    source_sha256: &str,
     verdict_key: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE media_assets SET qc_verdict_key = ?1 WHERE uuid = ?2 AND qc_verdict_key IS NULL")
+    sqlx::query("UPDATE media_assets SET qc_verdict_key = ?1 WHERE uuid = ?2 AND source_sha256 = ?3 AND qc_verdict_key IS NULL")
         .bind(verdict_key)
         .bind(uuid)
+        .bind(source_sha256)
         .execute(pool)
         .await?;
     Ok(())
@@ -2406,7 +2410,13 @@ pub async fn set_trim(
     // was its only fault: it is as good as its parent.
     if let Some(sub) = row_of(&mut tx, uuid).await? {
         let parent = match sub.parent_uuid.as_deref() {
-            Some(p) if sub.warnings.contains(SUBCLIP_OUTSIDE_PARENT) => row_of(&mut tx, p).await?,
+            Some(p) if sub.warnings.contains(SUBCLIP_OUTSIDE_PARENT) => {
+                // Without the row of its parent it knows its file itself.
+                Some(row_of(&mut tx, p).await?.unwrap_or_else(|| MediaAsset {
+                    status: if sub.mezzanine_ok { "ready" } else { "error" }.into(),
+                    ..sub.clone()
+                }))
+            }
             _ => None,
         };
         if let Some(parent) = parent.filter(|p| p.current_path == sub.current_path) {
@@ -4162,7 +4172,12 @@ pub async fn check_bin_hold(
         .zip(chrono::DateTime::parse_from_rfc3339(&deleted_at).ok())
         .is_some_and(|(there, binned)| there > binned);
     if asked || put_there_since {
-        release_binned_source(pool, &uuid).await?;
+        // Also for when the clip is gone from the bin, and only its place in
+        // `asset_replacements` is left.
+        crate::replace::release_source(pool, fingerprint, source_sha256).await?;
+        if !replaced {
+            release_binned_source(pool, &uuid).await?;
+        }
         return Ok(None);
     }
     Ok(Some(BinHold { uuid, binned_at: deleted_at, replaced }))
@@ -4174,7 +4189,20 @@ pub async fn release_binned_source(pool: &SqlitePool, uuid: &str) -> Result<(), 
         .bind(uuid)
         .execute(pool)
         .await?;
-    crate::replace::release_source(pool, uuid).await
+    Ok(())
+}
+
+/// The same for the file at `path`, as it was when it was held back.
+pub async fn release_replaced_source_at(pool: &SqlitePool, path: &str) -> Result<(), sqlx::Error> {
+    let source: Option<(i64, String)> =
+        sqlx::query_as("SELECT fingerprint, sha256 FROM source_hash_cache WHERE path = ?1")
+            .bind(path)
+            .fetch_optional(pool)
+            .await?;
+    match source {
+        Some((fingerprint, sha256)) => crate::replace::release_source(pool, fingerprint, &sha256).await,
+        None => Ok(()),
+    }
 }
 
 /// What a watch-folder offer of a cancelled source should do.
@@ -6586,7 +6614,7 @@ mod tests {
         };
         let qc_json = serde_json::to_string(&qc).unwrap();
         let loudness_json = serde_json::to_string(&loudness).unwrap();
-        let rows = record_qc_and_loudness(&pool, "parent", Some(&qc_json), Some(&loudness_json))
+        let rows = record_qc_and_loudness(&pool, "parent", "D:/target/p.mp4", Some(&qc_json), Some(&loudness_json))
             .await
             .unwrap();
         assert_eq!(rows, 2, "the parent and its sub-clip");
@@ -7520,7 +7548,7 @@ mod tests {
 
         // Stamping the key converges the legacy row onto the precise test, so a
         // later settings change releases it too.
-        adopt_qc_verdict_key(&pool, "legacy", "key-now").await.unwrap();
+        adopt_qc_verdict_key(&pool, "legacy", "cccc", "key-now").await.unwrap();
         assert!(find_reproducible_qc_failure(&pool, "key-now", "cccc")
             .await
             .unwrap()

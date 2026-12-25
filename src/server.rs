@@ -3601,9 +3601,13 @@ async fn post_retry_job(
         }
     };
     // Before its category is gone, and kept: it can wait for a slot past a restart.
-    let held = [Some(crate::processor::IN_RECYCLE_BIN), Some(crate::processor::SOURCE_REPLACED)];
-    if let Some(clip) = job.uuid.as_ref().filter(|_| held.contains(&job.error_category.as_deref())) {
-        if let Err(e) = db::release_binned_source(&state.pool, clip).await {
+    let binned = job.error_category.as_deref() == Some(crate::processor::IN_RECYCLE_BIN);
+    if binned || job.error_category.as_deref() == Some(crate::processor::SOURCE_REPLACED) {
+        let mut noted = db::release_replaced_source_at(&state.pool, &job.input_path).await;
+        if let Some(clip) = job.uuid.as_ref().filter(|_| binned && noted.is_ok()) {
+            noted = db::release_binned_source(&state.pool, clip).await;
+        }
+        if let Err(e) = noted {
             tracing::error!("Could not note that {} is wanted again: {}", job.input_path, e);
         }
     }

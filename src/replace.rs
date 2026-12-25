@@ -659,7 +659,7 @@ pub async fn settle_the_rest(pool: &SqlitePool) -> usize {
 /// The sidecar of `path` was written whole, for `uuid`. If that plays another
 /// file by now, it says the wrong thing.
 pub async fn sidecar_was_written(pool: &SqlitePool, uuid: &str, path: &str) {
-    if matches!(db::still_plays(pool, uuid, path).await, Ok(Some(_))) {
+    if matches!(db::still_plays(pool, uuid, path).await, Ok(true)) {
         return;
     }
     let again = sqlx::query("UPDATE asset_replacements SET sidecars_done = 0 WHERE old_path = ?1 OR new_path = ?1")
@@ -704,22 +704,30 @@ pub async fn replaced_source(
     .await
 }
 
-pub async fn release_source(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE asset_replacements SET source_released = 1 WHERE asset_uuid = ?1 OR old_uuid = ?1")
-        .bind(uuid)
-        .execute(pool)
-        .await?;
+/// A person wants this source ingested. Not the others that the same asset had.
+pub async fn release_source(pool: &SqlitePool, fingerprint: i64, sha256: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE asset_replacements SET source_released = 1
+          WHERE old_fingerprint = ?1 AND old_source_sha256 = ?2 AND undone_at IS NULL",
+    )
+    .bind(fingerprint)
+    .bind(sha256)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
-/// For each of these old files the asset that played it until a short time ago,
-/// and may play it still: the row on air keeps its file to the end.
+/// Which of these assets played another file until a short time ago, and may
+/// play it still: the row on air keeps its file to the end. A sub-clip plays
+/// that of its parent.
 pub async fn was_file_of(pool: &SqlitePool, uuids_json: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
     let since = (chrono::Utc::now() - chrono::Duration::hours(KEPT_HOURS)).to_rfc3339();
     sqlx::query_as(
-        "SELECT CASE WHEN undone_at IS NULL THEN old_path ELSE new_path END, asset_uuid FROM asset_replacements
-          WHERE COALESCE(undone_at, replaced_at) > ?2
-            AND asset_uuid IN (SELECT value FROM json_each(?1))",
+        "SELECT CASE WHEN r.undone_at IS NULL THEN r.old_path ELSE r.new_path END, j.value
+           FROM json_each(?1) j
+           LEFT JOIN media_assets m ON m.uuid = j.value
+           JOIN asset_replacements r ON r.asset_uuid IN (j.value, m.parent_uuid)
+          WHERE COALESCE(r.undone_at, r.replaced_at) > ?2",
     )
     .bind(uuids_json)
     .bind(since)
