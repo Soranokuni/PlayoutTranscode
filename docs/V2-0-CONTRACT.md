@@ -437,7 +437,7 @@ POST /api/v2/assets/{uuid}/replace/undo   { "dry_run"? }   → { "applied", "ass
 - `old` and `new`: `duration_ms`, `fps_num`, `fps_den`, `rating`, `tp`, `status`, `current_path`, `file_present`. The
   marks of the clip stay, whatever the new one had.
 - `trim`: `fits`, `whole_file`, `in_ms`, `out_ms`, `after_in_ms`, `after_out_ms` (`null` when refused), `can_clamp`.
-  An OUT that is exactly the old end follows the new end, in the sub-clips too.
+  An OUT that is exactly the old end follows the new end, in the sub-clips too. At least one frame has to be left.
 - `subclips`: `uuid`, `display_name`, `in_ms`, `out_ms`, `fits`, `after_in_ms`, `after_out_ms`, `in_bin`. One that does
   not fit becomes `error` with `subclip_outside_reencoded_parent`, until `PUT /trim` puts it inside the file.
 - `if_trim_does_not_fit`: `refuse` (default), `clamp` (keep the IN, play to the new end) or `reset` (the whole file).

@@ -74,12 +74,14 @@ pub struct TrimPlan {
 ///
 /// An OUT at the end of the old file means "to the end", so it follows the end of
 /// the new one. Else a master two frames shorter would not fit, and a longer one
-/// would be cut.
-pub fn plan_trim(old: &MediaAsset, new_duration: i64, policy: IfTrimDoesNotFit) -> TrimPlan {
+/// would be cut. At least one whole frame of the new file has to be left.
+pub fn plan_trim(old: &MediaAsset, new: &MediaAsset, policy: IfTrimDoesNotFit) -> TrimPlan {
+    let new_duration = new.duration_ms;
     let (in_ms, out_ms) = (old.trim_in_ms, old.trim_out_ms);
     let to_the_end = out_ms <= 0 || out_ms == old.duration_ms;
     let whole_file = in_ms <= 0 && to_the_end;
-    let can_clamp = in_ms < new_duration;
+    let (num, den) = if new.fps_num > 0 && new.fps_den > 0 { (new.fps_num, new.fps_den) } else { (25, 1) };
+    let can_clamp = (new_duration - in_ms) * num >= 1000 * den;
     let fits = whole_file || if to_the_end { can_clamp } else { in_ms < out_ms && out_ms <= new_duration };
     let after = match (fits, policy) {
         (true, _) if whole_file => Some((0, new_duration)),
@@ -125,7 +127,7 @@ fn with_file_of(row: &MediaAsset, file: &MediaAsset) -> MediaAsset {
 /// A sub-clip on the new file of its parent, judged again. One that does not fit
 /// keeps its window and is `error` until somebody cuts it again.
 fn subclip_on(sub: &MediaAsset, parent: &MediaAsset) -> MediaAsset {
-    let trim = plan_trim(sub, parent.duration_ms, IfTrimDoesNotFit::Refuse);
+    let trim = plan_trim(sub, parent, IfTrimDoesNotFit::Refuse);
     let moved = MediaAsset {
         trim_in_ms: trim.after_in_ms.unwrap_or(sub.trim_in_ms),
         trim_out_ms: trim.after_out_ms.unwrap_or(sub.trim_out_ms),
@@ -254,7 +256,7 @@ impl Found {
             "new": of(&self.new, true),
             "trim": trim,
             "subclips": self.subclips.iter().map(|s| {
-                let trim = plan_trim(s, self.new.duration_ms, IfTrimDoesNotFit::Refuse);
+                let trim = plan_trim(s, &self.new, IfTrimDoesNotFit::Refuse);
                 json!({
                     "uuid": s.uuid,
                     "display_name": s.display_name,
@@ -400,7 +402,7 @@ pub async fn replace(pool: &SqlitePool, uuid: &str, req: &Request) -> Result<(se
     if !same_files || req.seen.as_ref().is_some_and(|s| *s != found.seen()) {
         return Err(conflict("changed"));
     }
-    let trim = plan_trim(&found.old, found.new.duration_ms, policy);
+    let trim = plan_trim(&found.old, &found.new, policy);
     if req.dry_run {
         return Ok((found.answer(&trim, old_there, None), Vec::new()));
     }

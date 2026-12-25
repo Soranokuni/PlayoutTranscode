@@ -208,7 +208,7 @@
             class="btn btn--sm btn--ghost"
             :disabled="busy.has(job.id)"
             :aria-label="t('queue.ingestOf', { name: fileName(job.input_path) })"
-            :title="t(`error.${heldBack(job)}.hint`)"
+            :title="t(`error.${heldBack(job) ?? 'in_recycle_bin'}.hint`)"
             @click="run(job.id, () => retry(job.id))"
           >
             {{ t('queue.ingest') }}

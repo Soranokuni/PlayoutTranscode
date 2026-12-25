@@ -185,6 +185,28 @@ async fn a_trim_that_does_not_fit_is_never_changed_without_a_word() {
     all_agree(&s).await;
 }
 
+/// An IN just before the new end would "fit", and show nothing on air.
+#[tokio::test]
+async fn a_clip_keeps_at_least_one_frame_of_the_new_file() {
+    let s = server().await;
+    for (n, (fps, left, fits)) in [(PAL, 39, false), (PAL, 40, true), ((30_000, 1001), 33, false), ((30_000, 1001), 34, true)].into_iter().enumerate() {
+        let old = clip(&s, &format!("old{n}"), 60_000, PAL).await;
+        let new = clip(&s, &format!("new{n}"), 40_000, fps).await;
+        let sub = uuid::Uuid::new_v4().to_string();
+        db::create_subclip(&s.pool, &sub, &old.uuid, "Last part", 40_000 - left, 60_000, true, "[]").await.unwrap();
+        db::set_trim(&s.pool, &old.uuid, 40_000 - left, 60_000).await.unwrap();
+        let ask = |policy: &'static str| post(&s, format!("{}/replace", old.uuid), json!({ "with_uuid": new.uuid, "if_trim_does_not_fit": policy }));
+        if !fits {
+            let (status, v) = ask("clamp").await;
+            assert_eq!((status, &v["error"], &v["trim"]["can_clamp"]), (409, &json!("clamp_not_possible"), &json!(false)), "{left} ms");
+        }
+        assert_eq!(ask(if fits { "refuse" } else { "reset" }).await.0, 200, "{left} ms");
+        let part = row(&s, &sub).await;
+        assert_eq!((part.status == "ready", part.warnings.contains(db::SUBCLIP_OUTSIDE_PARENT)), (fits, !fits), "{left} ms");
+        all_agree(&s).await;
+    }
+}
+
 #[tokio::test]
 async fn what_cannot_be_replaced_says_why() {
     let s = server().await;
