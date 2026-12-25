@@ -128,19 +128,21 @@ fn summarize_stderr(lines: &[String]) -> Option<String> {
 ///
 /// `limit` is there while Aether is on air. The operator's own number stands,
 /// unless it is the only limit left because Windows refused the CPU share.
-/// `alone` means the job has the computer for itself.
+/// `alone` means the job has the computer for itself; that counts only where a
+/// CPU share can hold it back when Aether goes on air in the middle.
 fn threads_for_now(
     config: &AppConfig,
     limit: Option<usize>,
     share_refused: bool,
     alone: bool,
+    can_be_held_back: bool,
 ) -> Option<usize> {
     let encoding = &config.encoding;
     let usual = encoding.effective_threads_per_encode(config.ingestion.max_concurrency);
     let own_number = encoding.ffmpeg_threads != 0;
     match limit {
         Some(limit) if !own_number || share_refused => Some(usual.min(limit)),
-        None if alone && !own_number => Some(usual.max(encoding.threads_for_one_encode())),
+        None if alone && can_be_held_back && !own_number => Some(usual.max(encoding.threads_for_one_encode())),
         _ => None,
     }
 }
@@ -164,7 +166,8 @@ pub fn transcode_file(
         config,
         crate::child::thread_limit(),
         crate::child::cpu_share_refused(),
-        alone && crate::child::cpu_share_works(),
+        alone,
+        crate::child::cpu_share_works(),
     );
     let adjusted = threads.map(|n| {
         tracing::info!("Encoding {} with {} threads", input_path.display(), n);
@@ -597,26 +600,27 @@ mod tests {
         c.ingestion.max_concurrency = 2;
         let all = c.encoding.threads_for_one_encode();
         assert!(all >= c.encoding.effective_threads_per_encode(2));
-        assert_eq!(threads_for_now(&c, None, false, true), Some(all));
-        assert_eq!(threads_for_now(&c, None, false, false), None, "not alone");
-        let on_air = threads_for_now(&c, Some(1), false, true);
+        assert_eq!(threads_for_now(&c, None, false, true, true), Some(all));
+        assert_eq!(threads_for_now(&c, None, false, false, true), None, "not alone");
+        let on_air = threads_for_now(&c, Some(1), false, true, true);
         assert_eq!(on_air, Some(1), "on air comes first");
+        assert_eq!(threads_for_now(&c, None, false, true, false), None, "nothing to hold it back");
         c.encoding.cpu_cores = 5;
-        assert_eq!(threads_for_now(&c, None, false, true), Some(5), "the operator's budget");
+        assert_eq!(threads_for_now(&c, None, false, true, true), Some(5), "the operator's budget");
         c.encoding.ffmpeg_threads = 2;
-        assert_eq!(threads_for_now(&c, None, false, true), None, "the operator's number");
+        assert_eq!(threads_for_now(&c, None, false, true, true), None, "the operator's number");
     }
 
     #[test]
     fn on_air_threads_leave_the_operators_number_alone() {
         let mut c = AppConfig::default();
         c.encoding.ffmpeg_threads = 0;
-        assert_eq!(threads_for_now(&c, None, false, false), None, "off air nothing changes");
-        assert_eq!(threads_for_now(&c, Some(1), false, false), Some(1));
+        assert_eq!(threads_for_now(&c, None, false, false, true), None, "off air nothing changes");
+        assert_eq!(threads_for_now(&c, Some(1), false, false, true), Some(1));
         c.encoding.ffmpeg_threads = 6;
-        assert_eq!(threads_for_now(&c, Some(3), false, false), None);
-        assert_eq!(threads_for_now(&c, Some(3), true, false), Some(3), "the only limit left");
+        assert_eq!(threads_for_now(&c, Some(3), false, false, true), None);
+        assert_eq!(threads_for_now(&c, Some(3), true, false, true), Some(3), "the only limit left");
         c.encoding.ffmpeg_threads = 2;
-        assert_eq!(threads_for_now(&c, Some(3), true, false), Some(2), "never more than asked for");
+        assert_eq!(threads_for_now(&c, Some(3), true, false, true), Some(2), "never more than asked for");
     }
 }

@@ -78,6 +78,8 @@ struct State {
     /// `None` until the first hint this registry ever got.
     heard: Option<Heard>,
     last_hint: Option<Instant>,
+    /// By this run of the service, and not only read back from the last one.
+    heard_in_this_run: bool,
     applied: Option<Limits>,
     cpu_refused: Option<String>,
 }
@@ -96,6 +98,7 @@ impl AirGuard {
                 settings: AirGuardConfig::default(),
                 heard: None,
                 last_hint: None,
+                heard_in_this_run: false,
                 applied: None,
                 cpu_refused: None,
             })),
@@ -160,6 +163,7 @@ impl AirGuard {
         let changed = st.heard != Some(heard);
         st.heard = Some(heard);
         st.last_hint = Some(now);
+        st.heard_in_this_run = true;
         if changed || st.still_limited() {
             self.enforce(&mut st);
         }
@@ -206,9 +210,14 @@ impl AirGuard {
 
     fn off_air_at(&self, now: Instant) -> bool {
         let st = self.state.lock();
-        // With the guard switched off nothing would slow the encode down again
-        // when Aether goes on air.
-        st.settings.enabled && st.heard.is_some_and(|h| !h.on_air) && !st.contact_lost(now)
+        // Without the guard, or with all of the CPU as its share, nothing would
+        // slow the encode down again when Aether goes on air.
+        let g = &st.settings;
+        let can_slow_down = g.enabled && g.cpu_percent.max(g.cpu_percent_tight) < 100;
+        can_slow_down
+            && st.heard_in_this_run
+            && st.heard.is_some_and(|h| !h.on_air)
+            && !st.contact_lost(now)
     }
 
     pub fn status(&self) -> serde_json::Value {
@@ -454,6 +463,16 @@ mod tests {
         g.hint_at(hint(false, None), true, t0);
         g.configure(&AirGuardConfig { enabled: false, ..Default::default() });
         assert!(!g.off_air_at(t0), "nothing would slow it down on air");
+        g.configure(&AirGuardConfig { cpu_percent: 100, ..Default::default() });
+        assert!(!g.off_air_at(t0), "nor here");
+
+        // A restart remembers the state, and has not heard from anybody.
+        let saved = g.saved().unwrap();
+        let (g, _, _) = guard(false);
+        g.restore(&saved);
+        assert!(!g.off_air_at(Instant::now()));
+        g.hint(hint(false, None), true);
+        assert!(g.off_air_at(Instant::now()));
     }
 
     #[tokio::test]
