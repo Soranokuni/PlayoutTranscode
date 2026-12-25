@@ -515,15 +515,17 @@ async fn nothing_outside_the_media_folder_can_be_played() {
     assert_eq!(play(id()).await.0, 404);
     let outside = s.root.join("secret.toml");
     let mut paths = vec![outside.clone(), s.target_dir.join("videos").join("..").join("..").join("secret.toml"), s.target_dir.clone(), s.target_dir.join("gone.mp4")];
+    std::fs::create_dir_all(s.target_dir.join("videos")).unwrap();
+    let link = s.target_dir.join("link");
     #[cfg(windows)]
     {
         // A junction needs no rights, unlike a symbolic link.
-        let link = s.target_dir.join("link");
         let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&s.root).output().unwrap();
         assert!(made.status.success(), "{made:?}");
-        paths.push(link.join("secret.toml"));
     }
-    std::fs::create_dir_all(s.target_dir.join("videos")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&s.root, &link).unwrap();
+    paths.push(link.join("secret.toml"));
     for path in &paths {
         let uuid = id();
         publish(&s, &uuid, path).await;
