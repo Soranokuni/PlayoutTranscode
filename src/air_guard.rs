@@ -476,6 +476,36 @@ impl Slots {
         found
     }
 
+    /// Put a waiting job right before or after another one, with the priority of
+    /// that one, which it is told. `None` when either does not wait.
+    ///
+    /// Next to a "now" it becomes the first of the high ones instead: moving a
+    /// job must never be what starts it during a pause.
+    pub fn place(&self, job_id: &str, neighbour: &str, before: bool) -> Option<Priority> {
+        let mut st = self.0.lock();
+        let find = |id: &str| st.waiting.iter().position(|w| w.job_id == id && !w.slot.is_closed());
+        let (job, next_to) = (find(job_id)?, find(neighbour)?);
+        if job == next_to {
+            return None;
+        }
+        let priority = st.waiting[next_to].priority.min(Priority::High);
+        let mut order: Vec<usize> = (0..st.waiting.len())
+            .filter(|&i| i != job && st.waiting[i].priority == priority && !st.waiting[i].slot.is_closed())
+            .collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(st.waiting[i].rank));
+        let at = order.iter().position(|&i| i == next_to).map_or(0, |at| at + usize::from(!before));
+        order.insert(at, job);
+        // The same ranks in the new order. No new ones, so they stay unique and
+        // below them is still room for who comes next.
+        let mut ranks: Vec<i64> = order.iter().map(|&i| st.waiting[i].rank).collect();
+        ranks.sort_unstable_by_key(|r| std::cmp::Reverse(*r));
+        for (i, rank) in order.into_iter().zip(ranks) {
+            st.waiting[i].rank = rank;
+        }
+        st.waiting[job].priority = priority;
+        Some(priority)
+    }
+
     /// The jobs that wait, in the order they will start.
     pub fn order(&self) -> Vec<String> {
         let st = self.0.lock();
@@ -649,6 +679,62 @@ mod tests {
         let _ = waiting.await;
         assert!(slots.quiet());
         drop(a);
+    }
+
+    /// A moved job lands where it was dropped, the others keep their order, and
+    /// who comes later comes last.
+    #[test]
+    fn a_job_is_placed_next_to_another() {
+        let slots = Slots::default();
+        let mut turns: Vec<_> = ["a", "b", "c", "d"].map(|id| slots.acquire(id, Priority::Normal)).into();
+        turns.push(slots.acquire("high", Priority::High));
+        assert_eq!(slots.order(), ["high", "a", "b", "c", "d"]);
+
+        assert_eq!(slots.place("d", "b", true), Some(Priority::Normal));
+        assert_eq!(slots.order(), ["high", "a", "d", "b", "c"]);
+        assert_eq!(slots.place("a", "c", false), Some(Priority::Normal));
+        assert_eq!(slots.order(), ["high", "d", "b", "c", "a"]);
+        turns.push(slots.acquire("new", Priority::Normal));
+        assert_eq!(slots.order(), ["high", "d", "b", "c", "a", "new"]);
+
+        // Into another class and back.
+        assert_eq!(slots.place("c", "high", false), Some(Priority::High));
+        assert_eq!(slots.order(), ["high", "c", "d", "b", "a", "new"]);
+        assert_eq!(slots.place("high", "new", true), Some(Priority::Normal));
+        assert_eq!(slots.order(), ["c", "d", "b", "a", "high", "new"]);
+        turns.push(slots.acquire("high 2", Priority::High));
+        assert_eq!(slots.order(), ["c", "high 2", "d", "b", "a", "high", "new"]);
+
+        for (job, neighbour) in [("a", "a"), ("a", "gone"), ("gone", "a")] {
+            assert_eq!(slots.place(job, neighbour, true), None);
+        }
+        // One that nobody waits for any more is no neighbour.
+        drop(turns.remove(1));
+        assert_eq!(slots.place("a", "b", true), None);
+        assert_eq!(slots.order(), ["c", "high 2", "d", "a", "high", "new"]);
+        let ranks: std::collections::HashSet<i64> = slots.0.lock().waiting.iter().map(|w| w.rank).collect();
+        assert_eq!(ranks.len(), slots.0.lock().waiting.len());
+    }
+
+    /// Next to a "now", also as one, a job waits as "high" and does not start.
+    #[tokio::test]
+    async fn placing_never_starts_a_job_during_a_pause() {
+        let slots = Slots::default();
+        slots.pause(Some("since".into()));
+        // No slot yet, or a "now" would be gone at once.
+        let _now = slots.acquire("now", Priority::Now);
+        let _other = slots.acquire("other", Priority::High);
+        let mut moved = Box::pin(slots.acquire("moved", Priority::Low));
+        for before in [true, false] {
+            assert_eq!(slots.place("moved", "now", before), Some(Priority::High));
+            assert_eq!(slots.order(), ["now", "moved", "other"]);
+        }
+        slots.forget("now");
+        slots.set_max(1);
+        slots.place("moved", "other", false);
+        slots.place("moved", "other", true);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut moved).await.is_err());
+        assert_eq!(slots.order(), ["moved", "other"]);
     }
 
     fn percents(calls: &Calls) -> Vec<Option<u32>> {

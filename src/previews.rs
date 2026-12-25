@@ -59,7 +59,12 @@ const LATER_IF_GONE: Duration = Duration::from_secs(60 * 60);
 
 /// How fast a waveform may read an old file, in times real time. About 40 MB/s
 /// at the usual bitrate, on a disk that CasparCG may be playing from.
-const BACKLOG_READ_RATE: &str = "20";
+const BACKLOG_SOUND_RATE: u32 = 20;
+const SOUND_BYTES_PER_SEC: u64 = 48_000 * 4;
+/// The same for a whole decode, which FFmpeg paces itself. From about 7 up, a
+/// wait makes it fall behind by more than the 0.3 s it allows (FFmpeg 8): it
+/// starts to count anew at every packet, and comes down to real time.
+const BACKLOG_DECODE_RATE: &str = "5";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -85,12 +90,25 @@ impl Kind {
 }
 
 /// What there is of a file, for every row that plays it. In `previews_json`,
-/// which stays empty until both were made.
+/// which stays empty until both were made, or could not be.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shared {
     pub filmstrip: bool,
     pub waveform: bool,
+    /// The file has no sound, so there is no waveform to make. Rows from before
+    /// this was noted look like a failure, and are tried once more on request.
+    pub silent: bool,
+    /// Somebody asked for what failed: one more try, which takes this away again
+    /// ([`db::forget_failed_previews`]).
+    pub again: bool,
+}
+
+impl Shared {
+    /// Nothing failed.
+    pub fn is_complete(&self) -> bool {
+        self.filmstrip && (self.waveform || self.silent)
+    }
 }
 
 /// `<data>/previews`, beside the registry. `None` for one in memory.
@@ -150,14 +168,25 @@ pub async fn forget(pool: &SqlitePool, uuid: &str, current_path: &str, last: boo
 /// that FFmpeg has open.
 static READING: parking_lot::Mutex<Vec<(String, Arc<AtomicBool>)>> = parking_lot::Mutex::new(Vec::new());
 
-/// Held while a file is read. The flag tells the reader to stop.
-struct Reading(Arc<AtomicBool>);
+/// Held while a file is read, here or by a player. The flag tells the reader to
+/// stop.
+pub(crate) struct Reading(Arc<AtomicBool>);
 
 impl Reading {
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         READING.lock().push((path.to_string(), stop.clone()));
         Self(stop)
+    }
+
+    /// Returns when the reader has to stop. For one that is no child.
+    pub(crate) fn told_to_stop(&self) -> impl std::future::Future<Output = ()> {
+        let stop = self.0.clone();
+        async move {
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -165,6 +194,11 @@ impl Drop for Reading {
     fn drop(&mut self) {
         READING.lock().retain(|(_, stop)| !Arc::ptr_eq(stop, &self.0));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_read(path: &str) -> bool {
+    READING.lock().iter().any(|(p, _)| p == path)
 }
 
 /// Stop reading a file, and wait until that is so.
@@ -240,6 +274,12 @@ pub struct Progress {
     backlog: AtomicUsize,
     /// The operator wants the old files now. Until they are done, or the run ends.
     asked: AtomicBool,
+    /// There is a worker that makes the previews of a single file when asked.
+    takes_single: AtomicBool,
+    /// The files somebody asked for by hand, and whether the worker has yet to
+    /// hear of it. In memory: on disk `preview_due` marks every new file, which
+    /// the light profile leaves alone.
+    single: parking_lot::Mutex<HashMap<String, bool>>,
     wake: tokio::sync::Notify,
 }
 
@@ -287,6 +327,18 @@ impl ServiceHandle {
         p.wake.notify_one();
         Ok(())
     }
+
+    /// Somebody wants to see the previews of this one file, in any profile.
+    /// Under the rules of a new file, and before everything else that is old.
+    pub fn make_previews_of(&self, uuid: &str) -> Result<(), &'static str> {
+        let p = &self.previews;
+        if !p.takes_single.load(Ordering::SeqCst) {
+            return Err("not_running");
+        }
+        p.single.lock().insert(uuid.to_string(), true);
+        p.wake.notify_one();
+        Ok(())
+    }
 }
 
 /// While there is a worker. Gone with it, however it ends: the next run asks again.
@@ -297,6 +349,7 @@ impl Working {
         progress.light.store(light, Ordering::SeqCst);
         // Asked for in the moment the last run ended.
         progress.asked.store(false, Ordering::SeqCst);
+        progress.single.lock().clear();
         progress.works.store(true, Ordering::SeqCst);
         Self(progress.clone())
     }
@@ -305,7 +358,7 @@ impl Working {
 impl Drop for Working {
     fn drop(&mut self) {
         let p = &self.0;
-        for flag in [&p.works, &p.active, &p.asked] {
+        for flag in [&p.works, &p.active, &p.asked, &p.takes_single] {
             flag.store(false, Ordering::SeqCst);
         }
         p.backlog.store(0, Ordering::SeqCst);
@@ -320,8 +373,10 @@ pub struct Worker {
     pub pool: Arc<SqlitePool>,
     pub tools: ToolPaths,
     pub light: bool,
-    /// Whether to make previews at all.
+    /// Whether to make previews by itself.
     pub previews: bool,
+    /// Whether to make those of a file that somebody asks for.
+    pub on_request: bool,
     /// Whether to look for black, silence and freeze in files that were
     /// published without it. A whole decode of each, so after everything else.
     pub findings: bool,
@@ -353,9 +408,17 @@ fn old_ones_are_done(todo: &[Task], later: &Later) -> bool {
 impl Worker {
     async fn todo(&self) -> Result<Vec<Task>, sqlx::Error> {
         let mut todo = Vec::new();
-        if self.previews {
-            let rows = db::preview_candidates(&self.pool).await?;
-            todo.extend(rows.into_iter().map(|row| Task { row, findings: false }));
+        let single = &self.handle.previews.single;
+        let asked: HashSet<String> = single.lock().keys().cloned().collect();
+        if self.previews || !asked.is_empty() {
+            let mut rows = db::preview_candidates(&self.pool).await?;
+            // Made, or hopeless. Not one that was asked for again just now.
+            single.lock().retain(|uuid, news| *news || !asked.contains(uuid) || rows.iter().any(|r| r.uuid == *uuid));
+            rows.retain(|r| self.previews || asked.contains(&r.uuid));
+            todo.extend(rows.into_iter().map(|mut row| {
+                row.due |= asked.contains(&row.uuid);
+                Task { row, findings: false }
+            }));
         }
         if self.findings && !self.light {
             let rows = db::analysis_candidates(&self.pool).await?;
@@ -376,6 +439,13 @@ impl Worker {
         let Some(dir) = dir_of(&self.pool) else { return };
         let progress = &self.handle.previews;
         let _working = Working::new(progress, self.light);
+        let by_itself = self.previews || self.findings;
+        progress.works.store(by_itself, Ordering::SeqCst);
+        progress.takes_single.store(self.on_request, Ordering::SeqCst);
+        // Not even a look at the folder before somebody asks.
+        while !by_itself && progress.single.lock().is_empty() {
+            progress.wake.notified().await;
+        }
         if let Err(e) = tidy(&self.pool, &dir).await {
             tracing::warn!("Previews: the folder could not be checked: {}", e);
         }
@@ -389,6 +459,10 @@ impl Worker {
         let mut announced = Instant::now();
         loop {
             let asked = progress.asked.load(Ordering::SeqCst);
+            for (uuid, news) in progress.single.lock().iter_mut().filter(|(_, news)| **news) {
+                *news = false;
+                later.remove(&(uuid.clone(), false));
+            }
             let found = self.todo().await;
             let known = found.is_ok();
             let mut todo = found.unwrap_or_else(|e| {
@@ -399,7 +473,7 @@ impl Worker {
             let done = known && old_ones_are_done(&todo, &later);
             let waiting = todo.len();
             todo.retain(|t| !later.contains_key(&t.key()));
-            todo.sort_by_key(|t| (t.findings, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
+            todo.sort_by_key(|t| (t.findings, !t.row.due, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
             let backlog = todo.iter().filter(|t| !t.row.due).count();
             progress.backlog.store(backlog, Ordering::SeqCst);
             if asked && done {
@@ -438,6 +512,7 @@ impl Worker {
                 }
                 Err(Failure::Interrupted) => {}
                 Err(Failure::NoFile) => {
+                    progress.single.lock().remove(&next.uuid);
                     later.insert(task.key(), Instant::now() + LATER_IF_GONE);
                 }
                 Err(Failure::NotNow(why)) => {
@@ -501,6 +576,11 @@ impl Worker {
                             reading.0.store(true, Ordering::SeqCst);
                         }
                     }
+                    _ = self.handle.previews.wake.notified() => {
+                        if !self.handle.previews.single.lock().is_empty() {
+                            reading.0.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
             }
         };
@@ -534,9 +614,10 @@ impl Worker {
                 Err(e) => return Err(e),
             }
         }
-        if asset.previews_json.is_none() {
+        if asset.previews_json.is_none() || shared_of(&asset).is_some_and(|s| s.again) {
             // At the last try with what there is, or it would never be shown.
-            let last = next.tries >= 2;
+            // One that was asked for after a failure is the last at once.
+            let last = next.tries >= 2 || asset.previews_json.is_some();
             let shared = self.work(dir, next.due, &reading, &asset, move |m, a| m.shared(a, last)).await?;
             let json = serde_json::to_string(&shared).unwrap_or_default();
             if db::save_shared_previews(&self.pool, &asset.current_path, &json).await.map_err(no_answer)? == 0 {
@@ -700,20 +781,26 @@ impl Maker<'_> {
         self.can_write()?;
         let film = file_of(self.dir, Kind::Filmstrip, &a.uuid, &a.current_path);
         let wave = file_of(self.dir, Kind::Waveform, &a.uuid, &a.current_path);
+        // `None`: it failed.
         let made = |r: Result<bool, Failure>| match r {
             Err(Failure::Bad(why)) if last_try => {
                 tracing::warn!(uuid = %a.uuid, "Previews: {}", why);
-                Ok(false)
+                Ok(None)
             }
-            other => other,
+            other => other.map(Some),
         };
         let filmstrip = made(if film.is_file() { Ok(true) } else { self.filmstrip(a, &film).map(|()| true) })?;
         let waveform = made(if wave.is_file() { Ok(true) } else { self.waveform(a, &wave) })?;
-        Ok(Shared { filmstrip, waveform })
+        Ok(Shared {
+            filmstrip: filmstrip.is_some(),
+            waveform: waveform == Some(true),
+            silent: waveform == Some(false),
+            again: false,
+        })
     }
 
     fn findings(&self, a: &MediaAsset) -> Result<crate::analysis::Analysis, Failure> {
-        let mut args = vec!["-readrate".to_string(), BACKLOG_READ_RATE.to_string()];
+        let mut args = vec!["-readrate".to_string(), BACKLOG_DECODE_RATE.to_string()];
         args.extend(crate::analysis::args_for_a_file(&a.current_path));
         let timeout = Duration::from_secs(600) + Duration::from_millis(a.duration_ms.max(0) as u64 * 2);
         let (_, log) = self.ffmpeg_and_log(&args, timeout, read_all)?;
@@ -833,24 +920,12 @@ impl Maker<'_> {
 
     /// `false` for a file without sound.
     fn waveform(&self, a: &MediaAsset, file: &Path) -> Result<bool, Failure> {
-        let mut args: Vec<String> = Vec::new();
-        if self.gently {
-            args.extend(["-readrate", BACKLOG_READ_RATE].map(String::from));
-        }
         // `?`: no sound is not an error of the file.
-        args.extend(["-vn", "-i", &a.current_path, "-map", "0:a:0?", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from));
+        let args = ["-vn", "-i", &a.current_path, "-map", "0:a:0?", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from);
         let duration_ms = a.duration_ms;
+        let rate = self.gently.then_some(BACKLOG_SOUND_RATE);
         let timeout = Duration::from_secs(300) + Duration::from_millis(duration_ms.max(0) as u64 / 2);
-        let read = self.ffmpeg(&args, timeout, move |mut pipe| {
-            let mut sound = Sound::new(duration_ms);
-            let mut buf = vec![0u8; 1 << 16];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => return sound,
-                    Ok(n) => sound.push(&buf[..n]),
-                }
-            }
-        });
+        let read = self.ffmpeg(&args, timeout, move |pipe| read_sound(pipe, duration_ms, rate));
         let sound = match read {
             Ok(s) => s,
             Err(Failure::Bad(e)) if e.contains("does not contain any stream") => return Ok(false),
@@ -877,6 +952,26 @@ fn read_all(mut pipe: std::process::ChildStdout) -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = pipe.read_to_end(&mut buf);
     buf
+}
+
+/// With a rate, FFmpeg gets no further ahead than the pipe holds.
+fn read_sound(mut pipe: impl Read, duration_ms: i64, rate: Option<u32>) -> Sound {
+    let mut sound = Sound::new(duration_ms);
+    let mut buf = vec![0u8; 1 << 16];
+    let (started, mut bytes) = (Instant::now(), 0u64);
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => return sound,
+            Ok(n) => {
+                sound.push(&buf[..n]);
+                bytes += n as u64;
+            }
+        }
+        if let Some(rate) = rate {
+            let due = Duration::from_micros(bytes * 1_000_000 / SOUND_BYTES_PER_SEC / u64::from(rate));
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+        }
+    }
 }
 
 fn secs(ms: i64) -> String {
@@ -1273,6 +1368,165 @@ mod tests {
         assert_eq!(handle.catch_up(true), Err("light"));
     }
 
+    /// FFmpeg's own `-readrate 20` came down to real time on long files.
+    #[test]
+    fn the_sound_of_an_old_file_is_read_at_its_rate() {
+        let ten_seconds = vec![0u8; 10 * SOUND_BYTES_PER_SEC as usize];
+        let took = |rate| {
+            let started = Instant::now();
+            read_sound(&ten_seconds[..], 10_000, rate);
+            started.elapsed()
+        };
+        let paced = took(Some(20));
+        assert!(paced >= Duration::from_millis(500) && paced < Duration::from_secs(4), "{paced:?}");
+    }
+
+    async fn published(pool: &SqlitePool, uuid: &str, path: &str, ms: i64) {
+        db::insert_processing(pool, uuid, 1, None, path, uuid).await.unwrap();
+        // As after a publish: the light profile must not take that for a wish.
+        let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = ?1, trim_out_ms = ?1,
+                   preview_due = 1 WHERE uuid = ?2";
+        sqlx::query(sql).bind(ms).bind(uuid).execute(pool).await.unwrap();
+    }
+
+    fn light_worker(handle: &ServiceHandle, pool: &Arc<SqlitePool>, tools: ToolPaths) -> Worker {
+        Worker {
+            handle: handle.clone(),
+            generation: handle.run_nothing(),
+            jobs: JobQueue::new(tokio::sync::broadcast::channel(64).0, None),
+            pool: pool.clone(),
+            tools,
+            light: true,
+            previews: false,
+            on_request: true,
+            findings: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_light_profile_makes_what_was_asked_for_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("jobs.db")).await.unwrap());
+        for uuid in ["a", "b", "c"] {
+            published(&pool, uuid, &format!("D:/t/{uuid}.mp4"), 4_000).await;
+        }
+        let handle = quiet_handle();
+        assert_eq!(handle.make_previews_of("b"), Err("not_running"));
+        let worker = light_worker(&handle, &pool, ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() });
+        let _run = Working::new(&handle.previews, true);
+        handle.previews.takes_single.store(true, Ordering::SeqCst);
+        let todo = || async { worker.todo().await.unwrap().into_iter().map(|t| (t.row.uuid, t.row.due)).collect::<Vec<_>>() };
+        assert!(todo().await.is_empty());
+
+        // Twice is once. It waits for no operator and no ingest, and for a pause.
+        handle.make_previews_of("b").unwrap();
+        handle.make_previews_of("b").unwrap();
+        assert_eq!(todo().await, [("b".to_string(), true)]);
+        assert!(may_run(true, handle.previews.situation(&handle)));
+        // The others of the normal profile stay what they are.
+        db::nobody_waits_for_previews(&pool).await.unwrap();
+        let normal = Worker { previews: true, light: false, ..worker.clone() };
+        let due: Vec<_> = normal.todo().await.unwrap().into_iter().filter(|t| t.row.due).map(|t| t.row.uuid).collect();
+        assert_eq!(due, ["b"]);
+
+        // Done, and forgotten, but not a wish that came meanwhile.
+        db::save_thumb(&pool, "b", 500).await.unwrap();
+        db::save_shared_previews(&pool, "D:/t/b.mp4", "{}").await.unwrap();
+        assert!(todo().await.is_empty() && handle.previews.single.lock().contains_key("b"));
+        handle.previews.single.lock().insert("b".into(), false);
+        assert!(todo().await.is_empty() && handle.previews.single.lock().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The FFmpeg of this one is this test program, which knows none of the
+    /// options and says so: every try fails.
+    #[tokio::test]
+    async fn what_failed_for_good_is_tried_once_more_each_time_somebody_asks() {
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("jobs.db")).await.unwrap());
+        let dir = dir_of(&pool).unwrap();
+        let file = root.join("a.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"no media").unwrap();
+        published(&pool, "a", &file, 4_000).await;
+        db::save_thumb(&pool, "a", 500).await.unwrap();
+        let me = std::env::current_exe().unwrap();
+        let handle = quiet_handle();
+        let light = light_worker(&handle, &pool, ToolPaths { ffmpeg: me.clone(), ffprobe: me });
+        // The one that catches up by itself.
+        let normal = Worker { previews: true, light: false, ..light.clone() };
+        let _run = Working::new(&handle.previews, false);
+        handle.previews.takes_single.store(true, Ordering::SeqCst);
+        let shared = || async { shared_of(&db::find_by_uuid(&pool, "a").await.unwrap().unwrap()) };
+
+        for _ in 0..3 {
+            let todo = normal.todo().await.unwrap();
+            assert_eq!((todo.len(), shared().await), (1, None));
+            if let Err(Failure::Bad(_)) = normal.make_one(&dir, &todo[0].row).await {
+                db::count_failed_preview(&pool, "a").await.unwrap();
+            }
+        }
+        assert_eq!(shared().await, Some(Shared::default()), "with what there is");
+        assert!(normal.todo().await.unwrap().is_empty(), "it does not try for ever");
+
+        // As old rows have it, a filmstrip that is there and no word on the sound.
+        std::fs::write(file_of(&dir, Kind::Filmstrip, "a", &file), b"film").unwrap();
+        db::save_shared_previews(&pool, &file, r#"{"filmstrip":true,"waveform":false}"#).await.unwrap();
+        for _ in 0..2 {
+            assert!(normal.todo().await.unwrap().is_empty(), "nobody asked");
+            db::forget_failed_previews(&pool, "a", true).await.unwrap();
+            handle.make_previews_of("a").unwrap();
+            let todo = light.todo().await.unwrap();
+            assert_eq!(todo.len(), 1);
+            assert!(shared().await.unwrap().filmstrip, "what there is stays to be seen meanwhile");
+            light.make_one(&dir, &todo[0].row).await.unwrap();
+            assert_eq!(shared().await, Some(Shared { filmstrip: true, ..Default::default() }));
+        }
+        assert!(normal.todo().await.unwrap().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
+    async fn the_light_profile_makes_one_file_while_aether_is_on_air() {
+        let bin = PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
+        let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let tools = ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("data").join("jobs.db")).await.unwrap());
+        let clip = root.join("clip.mp4").to_string_lossy().into_owned();
+        let mut cmd = Command::new(&tools.ffmpeg);
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4", "-f", "lavfi", "-i", "sine=d=4"]);
+        assert!(cmd.args(["-c:v", "libx264", "-preset", "ultrafast", &clip]).status().unwrap().success());
+        let other = root.join("other.mp4").to_string_lossy().into_owned();
+        std::fs::copy(&clip, &other).unwrap();
+        published(&pool, "mine", &clip, 4_000).await;
+        published(&pool, "other", &other, 4_000).await;
+
+        let handle = quiet_handle();
+        hint(&handle, true);
+        let running = tokio::spawn(light_worker(&handle, &pool, tools).run());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(db::preview_candidates(&pool).await.unwrap().len(), 2, "nothing by itself");
+        assert_eq!(handle.catch_up(true), Err("not_running"), "as before");
+        handle.make_previews_of("mine").unwrap();
+        for n in 0.. {
+            if db::preview_candidates(&pool).await.unwrap().len() == 1 {
+                break;
+            }
+            assert!(n < 1_200, "it is not made");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left = db::preview_candidates(&pool).await.unwrap();
+        assert!(left.len() == 1 && left[0].uuid == "other", "{left:?}");
+        running.abort();
+        let _ = running.await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn what_was_asked_for_ends_when_only_hopeless_files_are_left() {
         let task = |uuid: &str, due| Task { row: db::PreviewCandidate { uuid: uuid.into(), due, tries: 0 }, findings: false };
@@ -1408,6 +1662,7 @@ mod tests {
             tools: tools.clone(),
             light: false,
             previews: true,
+            on_request: true,
             findings: true,
         };
         let running = tokio::spawn(worker.clone().run());
@@ -1428,11 +1683,11 @@ mod tests {
         nothing_left().await;
         let has = |a: &MediaAsset, kind| file_of(&dir, kind, &a.uuid, &a.current_path).is_file();
         let sound = row("sound").await;
-        assert_eq!(shared_of(&sound), Some(Shared { filmstrip: true, waveform: true }));
+        assert_eq!(shared_of(&sound), Some(Shared { filmstrip: true, waveform: true, ..Default::default() }));
         assert!(valid_thumb(&sound).is_some());
         assert!(has(&sound, Kind::Thumb) && has(&sound, Kind::Filmstrip) && has(&sound, Kind::Waveform));
         let mute = row("mute").await;
-        assert_eq!(shared_of(&mute), Some(Shared { filmstrip: true, waveform: false }), "no sound is no error");
+        assert_eq!(shared_of(&mute), Some(Shared { filmstrip: true, silent: true, ..Default::default() }), "no sound is no error");
         assert!(valid_thumb(&mute).is_some());
         let bad = row("bad").await;
         assert_eq!((bad.status.as_str(), bad.trim_out_ms, bad.thumb_ms), ("ready", 4_000, None), "only the preview is missing");

@@ -44,6 +44,9 @@ pub struct ServerState {
     /// One change of the queue at a time, so that what is saved and shown is
     /// what holds.
     queue_save: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) overview: Arc<crate::overview::Overview>,
+    pub(crate) in_use: Arc<crate::in_use::InUse>,
+    pub(crate) players: Arc<crate::play::Players>,
 }
 
 /// Everything `build_router` and `run_server` need, so the argument list stays
@@ -165,6 +168,9 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         db_check_cache: Arc::new(Cached::new(DB_CHECK_TTL)),
         air_guard_save: Arc::default(),
         queue_save: Arc::default(),
+        overview: Arc::default(),
+        in_use: Arc::default(),
+        players: Arc::default(),
     };
 
     let api = Router::new()
@@ -177,6 +183,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/jobs/{id}/retry", post(post_retry_job))
         .route("/jobs/{id}/cancel", post(post_cancel_job))
         .route("/jobs/{id}/priority", put(put_job_priority))
+        .route("/jobs/{id}/place", put(put_job_place))
         .route("/queue", get(get_queue))
         .route("/queue/pause", post(post_pause_queue))
         .route("/queue/resume", post(post_resume_queue))
@@ -245,6 +252,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/jobs/{id}/cancel", post(post_cancel_job))
         .route("/jobs/{id}/retry", post(post_retry_job))
         .route("/jobs/{id}/priority", put(put_job_priority))
+        .route("/jobs/{id}/place", put(put_job_place))
         .route("/queue", get(get_queue))
         .route("/queue/pause", post(post_pause_queue))
         .route("/queue/resume", post(post_resume_queue))
@@ -253,6 +261,11 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/assets/{uuid}/thumb", get(get_thumb))
         .route("/assets/{uuid}/filmstrip", get(get_filmstrip))
         .route("/assets/{uuid}/waveform", get(get_waveform))
+        .route("/assets/{uuid}/previews", post(post_asset_previews))
+        .route("/assets/{uuid}/play", post(crate::play::post_play))
+        // The timeout and the limit on requests end with the head of the answer,
+        // so neither cuts a film.
+        .route("/play/{ticket}", get(crate::play::get_play))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
         .route("/assets/{uuid}/restore", post(post_restore_asset))
         .route("/assets/{uuid}/purge", delete(delete_purge_asset))
@@ -266,6 +279,9 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/recycle-bin/auto-purge", post(post_auto_purge))
         .route("/ingest", post(post_ingest))
         .route("/ingest/{uuid}", get(get_ingest).delete(delete_ingest))
+        .route("/overview", get(crate::overview::get_overview))
+        .route("/in-use", get(crate::in_use::get_in_use).put(crate::in_use::put_in_use))
+        .route("/in-use/check", post(crate::in_use::post_check))
         .route("/metrics", get(get_metrics_v2))
         .route("/media-root", get(get_media_root_v2))
         .route("/host-hint", get(get_host_hint).put(put_host_hint))
@@ -329,7 +345,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .merge(events)
         .merge(pieces)
         .merge(timed)
-        .fallback(serve_spa)
+        .fallback(serve_page)
         .layer(axum::middleware::from_fn(audit_changes))
         .layer(axum::middleware::from_fn(require_confirmation))
         .layer(axum::middleware::from_fn(move |req, next| {
@@ -376,14 +392,15 @@ async fn limit_body(mut req: axum::extract::Request, next: axum::middleware::Nex
 ///
 /// The default one records the whole URI, and the SSE streams carry the API
 /// token in their query string, so `RUST_LOG=debug` wrote it to the log files.
-/// Path only, for every route: a client may put a token in any URL. Same target
-/// and level as the default, so existing `RUST_LOG` filters keep working.
+/// Path only, for every route: a client may put a token in any URL. And without
+/// the ticket of a player, which is a part of the path. Same target and level as
+/// the default, so existing `RUST_LOG` filters keep working.
 fn request_span(req: &axum::extract::Request) -> tracing::Span {
     tracing::debug_span!(
         target: "tower_http::trace",
         "request",
         method = %req.method(),
-        path = %req.uri().path(),
+        path = %crate::play::loggable_path(req.uri().path()),
         version = ?req.version(),
     )
 }
@@ -419,6 +436,8 @@ fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Optio
             // fetch the whole library again.
             Some("batch") => None,
             None => Some(None),
+            // Only asked for, and the worker tells when they are there; or played.
+            Some(_) if matches!(parts.next(), Some("previews" | "play")) => None,
             Some(uuid) if is_canonical_uuid(uuid) => Some(Some(uuid.to_string())),
             Some(_) => None,
         },
@@ -826,6 +845,8 @@ const AUDIT_FIELDS: &[&str] = &[
     "content_type",
     "folder",
     "source",
+    "before",
+    "after",
 ];
 
 /// Longest value the audit log shows. The names are user text.
@@ -929,7 +950,7 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
     use axum::http::Method;
     let path = req.uri().path().to_string();
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch")
+        || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch" | "/api/v2/in-use/check")
         // Every 5 s; `air_guard_changed` records the ones that change something.
         || path == "/api/v2/host-hint"
         // There can be thousands to a file; `put_ingest` records the last one.
@@ -989,7 +1010,7 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
 
     let mut record = AuditRecord {
         method,
-        path,
+        path: crate::play::loggable_path(&path).into_owned(),
         remote,
         client,
         detail,
@@ -1011,6 +1032,12 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
 /// token. Both are cheap and side-effect free, so exempting them costs nothing.
 fn is_auth_exempt(path: &str) -> bool {
     matches!(path, "/api/health" | "/api/v2/health")
+}
+
+/// Opened by the ticket in its path, which `play.rs` checks.
+fn is_player(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    matches!(*method, Method::GET | Method::HEAD) && path.starts_with(crate::play::ROUTE)
 }
 
 /// The SSE streams, the only routes where a token may arrive in the URL.
@@ -1089,14 +1116,14 @@ const MAX_TRACKED_ADDRESSES: usize = 1024;
 /// over the limit still gets in with the right one. Otherwise a browser tab
 /// with an old token would lock out the Aether on the same PC.
 #[derive(Default)]
-struct FailedAttempts {
+pub(crate) struct FailedAttempts {
     seen: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
 }
 
 impl FailedAttempts {
     /// Count one wrong token. `Some(wait)` when the address is over the limit,
     /// with the time until its window ends, and whether this one crossed it.
-    fn record(
+    pub(crate) fn record(
         &self,
         ip: std::net::IpAddr,
         now: std::time::Instant,
@@ -1153,7 +1180,7 @@ async fn require_token(
         return next.run(req).await;
     }
     let path = req.uri().path();
-    if !path.starts_with("/api/") || is_auth_exempt(path) {
+    if !path.starts_with("/api/") || is_auth_exempt(path) || is_player(req.method(), path) {
         return next.run(req).await;
     }
 
@@ -1187,7 +1214,7 @@ async fn require_token(
                 .into_response();
         }
         // Never log the presented value.
-        tracing::warn!("rejected unauthenticated request to {}", path);
+        tracing::warn!("rejected unauthenticated request to {}", crate::play::loggable_path(path));
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CONTENT_TYPE, "application/json")],
@@ -1279,7 +1306,7 @@ async fn require_client_header(
     tracing::warn!(
         "rejected {} {} from a browser without the X-Aether-Client header",
         req.method(),
-        req.uri().path()
+        crate::play::loggable_path(req.uri().path())
     );
     (
         StatusCode::FORBIDDEN,
@@ -1659,6 +1686,24 @@ async fn precompressed_sibling(
     None
 }
 
+/// What the page may load. Its bundle has one script, in a file; Vue writes
+/// `style` attributes; the previews come as `blob:`.
+const PAGE_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; \
+                        style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; \
+                        base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+/// [`serve_spa`], with the headers that belong to a page on every HTML answer.
+async fn serve_page(uri: Uri, headers: header::HeaderMap, state: State<ServerState>) -> Response {
+    let mut response = serve_spa(uri, headers, state).await;
+    let h = response.headers_mut();
+    if h.get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/html")) {
+        h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(PAGE_CSP));
+        h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+        h.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    }
+    response
+}
+
 async fn serve_spa(
     uri: Uri,
     headers: header::HeaderMap,
@@ -1666,7 +1711,7 @@ async fn serve_spa(
 ) -> Response {
     let request_path = uri.path();
     let Some(file_path) = safe_join(state.web_ui_dir.as_path(), request_path) else {
-        tracing::warn!("rejected SPA path traversal attempt: {}", request_path);
+        tracing::warn!("rejected SPA path traversal attempt: {}", crate::play::loggable_path(request_path));
         return serve_index(state.web_ui_dir.as_path()).await;
     };
 
@@ -3355,6 +3400,51 @@ async fn put_job_priority(
     (status, Json(serde_json::json!({ "success": false, "error": error }))).into_response()
 }
 
+#[derive(Deserialize)]
+struct PlaceUpdate {
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+/// Move a waiting job next to another one. By the name of the neighbour and not
+/// by a number: the list the operator sees may be a second old.
+async fn put_job_place(
+    State(state): State<ServerState>,
+    AssetId(id): AssetId,
+    Json(body): Json<PlaceUpdate>,
+) -> Response {
+    let refused = |status, error: &str| (status, Json(serde_json::json!({ "success": false, "error": error }))).into_response();
+    let (neighbour, before) = match (body.before, body.after) {
+        (Some(n), None) => (n, true),
+        (None, Some(n)) => (n, false),
+        _ => return refused(StatusCode::UNPROCESSABLE_ENTITY, "one_of_before_or_after"),
+    };
+    if !is_canonical_uuid(&neighbour) {
+        return reject_bad_id("job");
+    }
+    if neighbour == id {
+        return refused(StatusCode::UNPROCESSABLE_ENTITY, "next_to_itself");
+    }
+    let _one_at_a_time = state.queue_save.lock().await;
+    let slots = &state.service_handle.slots;
+    let Some(priority) = slots.place(&id, &neighbour, before) else {
+        if state.jobs.get(&id).is_none() || state.jobs.get(&neighbour).is_none() {
+            return refused(StatusCode::NOT_FOUND, "There is no such job");
+        }
+        let answer = serde_json::json!({ "success": false, "error": "not_waiting", "order": slots.order() });
+        return (StatusCode::CONFLICT, Json(answer)).into_response();
+    };
+    state.jobs.set_priority(&id, priority);
+    // It may have started in between, and then it shows no priority.
+    if !slots.waits(&id) && !state.jobs.is_parked(&id) {
+        state.jobs.set_priority(&id, Default::default());
+    }
+    state.jobs.broadcast("queue", &queue_status(&state).to_string());
+    Json(serde_json::json!({ "success": true, "order": slots.order() })).into_response()
+}
+
 async fn post_retry_all_failed(State(state): State<ServerState>) -> impl IntoResponse {
     let failed = state.jobs.failed();
     // One `exists()` per failed job, on a possibly slow network share, would
@@ -3666,6 +3756,48 @@ async fn preview(
         bytes,
     )
         .into_response()
+}
+
+/// Make the previews of this one asset, also in the light profile. They come
+/// later, with `assets_changed`.
+async fn post_asset_previews(State(state): State<ServerState>, AssetId(uuid): AssetId) -> Response {
+    use crate::previews;
+    let conflict = |error: &str| {
+        (StatusCode::CONFLICT, Json(serde_json::json!({ "success": false, "error": error }))).into_response()
+    };
+    let accepted = || (StatusCode::ACCEPTED, Json(serde_json::json!({ "success": true }))).into_response();
+    let database_error = |e: sqlx::Error| {
+        tracing::error!("DB error on the previews of an asset: {}", e);
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"}))).into_response()
+    };
+    let asset = match db::find_by_uuid(&state.pool, &uuid).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "asset not found"}))).into_response()
+        }
+        Err(e) => return database_error(e),
+    };
+    if state.config.lock().performance.previews == crate::config::Switch::Off {
+        return conflict("previews_off");
+    }
+    // What `preview_candidates` takes.
+    let published = matches!(asset.status.as_str(), "ready" | "error");
+    if !published || asset.duration_ms <= 0 || asset.current_path.is_empty() {
+        return conflict("not_ready");
+    }
+    // A file without sound lacks nothing. What could not be made does.
+    let shared = previews::shared_of(&asset);
+    if previews::valid_thumb(&asset).is_some() && shared.is_some_and(|s| s.is_complete()) {
+        return accepted();
+    }
+    let failed = shared.is_some_and(|s| !s.is_complete());
+    if let Err(e) = db::forget_failed_previews(&state.pool, &uuid, failed).await {
+        return database_error(e);
+    }
+    match state.service_handle.make_previews_of(&uuid) {
+        Ok(()) => accepted(),
+        Err(error) => conflict(error),
+    }
 }
 
 async fn get_asset(

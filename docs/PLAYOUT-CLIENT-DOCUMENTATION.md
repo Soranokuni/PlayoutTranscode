@@ -908,6 +908,27 @@ at a time and holds all its FFmpeg processes, the running ones included, to a sh
   The service decides from the address of the connection.
 - SSE event `air_guard` at each change, with the object that `/api/v2/health` has under `air_guard`.
 
+### 9.6b Telling the service what the rundowns use
+
+```
+PUT /api/v2/in-use   { "client": "<id of this installation>", "uuids": ["…"], "truncated": false }
+-> 200 { "success": true }
+```
+
+The web UI warns before it deletes a file that is in a rundown, and only you know that. Nothing is ever refused
+because of it, and without it the page says that it does not know.
+
+- **When:** 2 s after the last change of a rundown, every 60 s, and after every reconnection. The list is in memory
+  only, so the one every 60 s is also what brings it back after a restart of the service.
+- `client`: 1 to 64 of `A-Za-z0-9._-`, the same after a restart of Aether. Each client has its own list, and each
+  `PUT` replaces the whole of it. An empty list is a list: it says that nothing is used.
+- `uuids`: the asset ids as the service gave them, sub-clips with their own, at most 5,000. If there are more, send
+  the 5,000 that air first with `truncated: true`.
+- After 3 minutes without a word the list counts as old. It stays, and the page says how old it is.
+- 422 `bad_client`, `bad_uuid` or `too_many_uuids`: nothing was taken, the previous list holds. Any other
+  answer than the JSON above, a 200 with a web page too, is a service before 4.0.0: do not send it again until the
+  next connection.
+
 ### 9.7 Disk preflight is sized from the job
 
 The preflight was a flat 500 MB for every job. A two-hour feature at 15 Mbit/s

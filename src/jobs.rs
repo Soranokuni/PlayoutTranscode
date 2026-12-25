@@ -261,6 +261,10 @@ pub struct JobRecord {
     /// [`JobQueue::push_waiting`]. Never persisted or serialised.
     #[serde(skip)]
     pub waiting_for_slot: bool,
+    /// When the job last stopped waiting. `started_at` is of its first run ever,
+    /// and a retry can come a day later. For `overview.rs`, never serialised.
+    #[serde(skip)]
+    pub work_started_at: Option<String>,
     /// Only while the job waits for its turn, and not kept over a restart.
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
@@ -301,6 +305,7 @@ impl JobRecord {
             current_time_ms: 0,
             duration_ms: 0,
             waiting_for_slot: false,
+            work_started_at: None,
             priority: Priority::default(),
         }
     }
@@ -316,6 +321,7 @@ impl JobRecord {
                 self.phase, next
             ));
         }
+        let stops_waiting = self.phase == JobPhase::Queued && next != JobPhase::Queued;
         self.phase = next;
         self.state = next.as_v1_state();
         if let Some(desc) = stage_description {
@@ -326,6 +332,9 @@ impl JobRecord {
         let now = Utc::now().to_rfc3339();
         if self.started_at.is_none() && next != JobPhase::Queued {
             self.started_at = Some(now.clone());
+        }
+        if stops_waiting {
+            self.work_started_at = Some(now.clone());
         }
         if next.is_terminal() {
             self.finished_at = Some(now);

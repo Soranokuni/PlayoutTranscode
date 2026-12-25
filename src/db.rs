@@ -993,6 +993,14 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     .execute(&pool)
     .await?;
 
+    // When the job last stopped waiting, for `overview.rs`. NULL in older rows.
+    if let Err(e) = sqlx::query("ALTER TABLE transcode_jobs ADD COLUMN work_started_at TEXT DEFAULT NULL")
+        .execute(&pool)
+        .await
+    {
+        tracing::debug!("work_started_at column may already exist: {}", e);
+    }
+
     let _ = sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_transcode_jobs_state_phase ON transcode_jobs(state, phase)",
     )
@@ -1618,7 +1626,8 @@ pub async fn preview_candidates(pool: &SqlitePool) -> Result<Vec<PreviewCandidat
          -- An unpublished row has no length, and its path is the source.
          WHERE deleted_at IS NULL AND status IN ('ready', 'error')
            AND duration_ms > 0 AND current_path != '' AND preview_tries < 3
-           AND (previews_json IS NULL OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
+           AND (previews_json IS NULL OR previews_json LIKE '%\"again\":true%'
+                OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
                 OR (trim_out_ms > 0 AND thumb_ms >= trim_out_ms))
          ORDER BY preview_due DESC, rowid DESC",
     )
@@ -1687,6 +1696,17 @@ pub async fn clear_shared_previews(pool: &SqlitePool, path: &str) -> Result<(), 
 pub async fn count_failed_preview(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
     let sql = "UPDATE media_assets SET preview_tries = preview_tries + 1 WHERE uuid = ?1";
     sqlx::query(sql).bind(uuid).execute(pool).await?;
+    Ok(())
+}
+
+/// Somebody asks for its previews: what failed before is tried again. `shared`:
+/// also what the last try left without a filmstrip or a waveform. What it has of
+/// them stays, to be shown meanwhile ([`crate::previews::Shared::again`]).
+pub async fn forget_failed_previews(pool: &SqlitePool, uuid: &str, shared: bool) -> Result<(), sqlx::Error> {
+    let sql = "UPDATE media_assets SET preview_tries = 0, previews_json = CASE WHEN ?2
+                   THEN json_set(previews_json, '$.again', json('true')) ELSE previews_json END
+               WHERE uuid = ?1";
+    sqlx::query(sql).bind(uuid).bind(shared).execute(pool).await?;
     Ok(())
 }
 
@@ -3485,6 +3505,7 @@ pub struct DurableJobRow {
     pub encode_speed: String,
     pub current_time_ms: i64,
     pub duration_ms: i64,
+    pub work_started_at: Option<String>,
 }
 
 impl DurableJobRow {
@@ -3528,6 +3549,7 @@ impl DurableJobRow {
             current_time_ms: self.current_time_ms,
             duration_ms: self.duration_ms,
             waiting_for_slot: false,
+            work_started_at: self.work_started_at,
             priority: Default::default(),
         }
     }
@@ -3536,7 +3558,7 @@ impl DurableJobRow {
 /// Upsert one job row through any executor -- the pool, or a transaction.
 ///
 /// Executor-generic so `persist_jobs` can run a whole coalesced batch inside a
-/// single transaction (T2-4) without a second copy of this 31-column statement.
+/// single transaction (T2-4) without a second copy of this 32-column statement.
 async fn upsert_job<'e, E>(executor: E, job: &crate::jobs::JobRecord) -> Result<(), sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -3551,13 +3573,13 @@ where
             duration_secs, error, error_category, stderr_log_json, attempt, max_attempts,
             created_at, started_at, finished_at, fingerprint, request_hash, worker_id,
             leased_until, heartbeat_at, cancel_requested, source_frame_count, current_frame,
-            encode_fps, encode_bitrate, encode_speed, current_time_ms, duration_ms
+            encode_fps, encode_bitrate, encode_speed, current_time_ms, duration_ms, work_started_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21,
             ?22, ?23, ?24, ?25, ?26,
-            ?27, ?28, ?29, ?30, ?31
+            ?27, ?28, ?29, ?30, ?31, ?32
         ) ON CONFLICT(id) DO UPDATE SET
             input_path = excluded.input_path,
             output_path = excluded.output_path,
@@ -3587,7 +3609,8 @@ where
             encode_bitrate = excluded.encode_bitrate,
             encode_speed = excluded.encode_speed,
             current_time_ms = excluded.current_time_ms,
-            duration_ms = excluded.duration_ms",
+            duration_ms = excluded.duration_ms,
+            work_started_at = excluded.work_started_at",
     )
     .bind(&job.id)
     .bind(&job.input_path)
@@ -3620,6 +3643,7 @@ where
     .bind(&job.encode_speed)
     .bind(job.current_time_ms)
     .bind(job.duration_ms)
+    .bind(&job.work_started_at)
     .execute(executor)
     .await?;
 
