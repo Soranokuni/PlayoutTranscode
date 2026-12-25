@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib'
 import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { mockService } from './dev/mock.ts'
 
 /**
  * Write `.br` and `.gz` siblings next to every text asset.
@@ -56,12 +57,17 @@ function precompress(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [vue(), precompress()],
+  plugins: [vue(), precompress(), mockService()],
   base: '/',
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url))
     }
+  },
+  // Without it `npm run dev` plays with the data of `dev/mock.ts`.
+  server: {
+    port: Number(process.env.PORT) || 5174,
+    proxy: process.env.TRANSCODER_URL ? { '/api': process.env.TRANSCODER_URL } : undefined,
   },
   build: {
     outDir: 'dist',

@@ -1,6 +1,7 @@
 import './assets/main.css'
 import { createApp } from 'vue'
 import App from './App.vue'
+import { startTheme } from './lib/theme'
 
-const app = createApp(App)
-app.mount('#app')
+startTheme()
+createApp(App).mount('#app')

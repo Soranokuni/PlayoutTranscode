@@ -14,7 +14,9 @@
     "dev": "vite",
     "build": "vue-tsc --build && vite build",
     "build-only": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "sync-aether": "node scripts/sync-aether.mjs"
   },
   "dependencies": {
     "vue": "^3.5.44"
@@ -24,8 +26,10 @@
     "@types/node": "^24.19.2",
     "@vitejs/plugin-vue": "^6.0.10",
     "@vue/tsconfig": "^0.9.1",
+    "happy-dom": "^21.0.4",
     "typescript": "~5.9.3",
-    "vite": "^8.3.5",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
     "vue-tsc": "^3.3.13"
   },
   "engines": {

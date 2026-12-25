@@ -1,4 +1,4 @@
-import { ref, shallowRef, computed, onMounted, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, inject, onMounted, onUnmounted, type InjectionKey } from 'vue'
 import {
   apiFetch,
   apiFetchDestructive,
@@ -117,6 +117,8 @@ export interface ServiceStatusPayload {
   restart_required: boolean
   /** Why the ingest is not running although it was asked to. */
   start_error?: string | null
+  /** Off only because a folder does not answer; it starts by itself. */
+  waiting_for_folder?: boolean
   air_guard?: AirGuardStatus
   queue?: QueueStatus
   previews?: PreviewsStatus
@@ -232,8 +234,21 @@ export interface ToolchainPayload {
   bin_dir: string
 }
 
-function shortFileName(path: string) {
-  return path?.split('\\').pop()?.split('/').pop() || path
+/** How an attempt with a token ended. A number is an unexpected HTTP status. */
+export type TokenResult = 'ok' | 'rejected' | 'unreachable' | number
+
+export type EventStream = ReturnType<typeof useEventStream>
+const STREAM: InjectionKey<EventStream> = Symbol('stream')
+export const streamKey = STREAM
+
+/**
+ * The one connection of the page. `App` opens it with `useEventStream` and
+ * provides it: a second call would open a second stream to the service.
+ */
+export function useStream(): EventStream {
+  const stream = inject(STREAM)
+  if (!stream) throw new Error('No event stream is provided')
+  return stream
 }
 
 export function useEventStream() {
@@ -245,16 +260,19 @@ export function useEventStream() {
   // the "press ✕ and nothing happens until I refresh" bug. Copying a few
   // hundred entries per 250 ms tick is cheap, and it is reactive end to end.
   const jobs = shallowRef<Map<string, JobRecord>>(new Map())
-  const assets = ref<AssetRecord[]>([])
+  // Shallow: thousands of assets, and every change below assigns a new array.
+  const assets = shallowRef<AssetRecord[]>([])
   const health = ref<HealthPayload | null>(null)
   const watchfolder = ref<WatchfolderPayload | null>(null)
   const config = ref<ConfigPayload | null>(null)
   const toolchain = ref<ToolchainPayload>({ ffmpeg_found: false, ffprobe_found: false, ffmpeg_version: null, ffprobe_version: null, bin_dir: '' })
+  /** False until the first answer: nothing is missing before we have asked. */
+  const toolchainKnown = ref(false)
   const serviceStatus = ref<ServiceStatusPayload | null>(null)
   const serviceRunning = ref(false)
   const downloading = ref(false)
   /** How the last FFmpeg download ended, for the operator. */
-  const downloadResult = ref<{ ok: boolean; text: string } | null>(null)
+  const downloadResult = ref<{ ok: boolean; why?: string } | null>(null)
   const logLines = shallowRef<LogLine[]>([])
   const uptimeMs = ref(0)
   const linkState = ref<LinkState>('reconnecting')
@@ -314,7 +332,7 @@ export function useEventStream() {
    * same empty form reappeared with no message and the operator could not tell
    * "rejected" from "nothing happened" (UX-08).
    */
-  async function applyApiToken(value: string): Promise<{ ok: boolean; error?: string }> {
+  async function applyApiToken(value: string): Promise<TokenResult> {
     const previous = getApiToken()
     setApiToken(value)
     apiToken.value = getApiToken()
@@ -326,18 +344,18 @@ export function useEventStream() {
       if (!accepted && r.status !== 401 && r.status !== 429) {
         setApiToken(previous ?? '')
         apiToken.value = getApiToken()
-        return { ok: false, error: `Service answered ${r.status}` }
+        return r.status
       }
     } catch {
       setApiToken(previous ?? '')
       apiToken.value = getApiToken()
-      return { ok: false, error: 'Could not reach the service' }
+      return 'unreachable'
     }
 
     if (!accepted) {
       setApiToken(previous ?? '')
       apiToken.value = getApiToken()
-      return { ok: false, error: 'Token rejected by the service' }
+      return 'rejected'
     }
 
     markTokenAccepted()
@@ -348,7 +366,7 @@ export function useEventStream() {
     void fetchAssets()
     void followRunningDownload()
     await fetchAll()
-    return { ok: true }
+    return 'ok'
   }
 
   /** Replace (or add) one job record. */
@@ -524,7 +542,10 @@ export function useEventStream() {
       apiGet<ToolchainPayload>('/toolchain'),
       apiGet<WatchfolderPayload>('/watchfolder'),
     ])
-    if (t) toolchain.value = t
+    if (t) {
+      toolchain.value = t
+      toolchainKnown.value = true
+    }
     if (w) watchfolder.value = w
   }
 
@@ -869,11 +890,10 @@ export function useEventStream() {
     // otherwise overwrite the fresher record with its older copy.
     assetsEpoch++
     const index = assets.value.findIndex((x) => x.uuid === a.uuid)
-    if (index >= 0) {
-      assets.value.splice(index, 1, a)
-    } else {
-      assets.value.push(a)
-    }
+    const next = assets.value.slice()
+    if (index >= 0) next[index] = a
+    else next.push(a)
+    assets.value = next
   }
 
   // Terminal events arrive in bursts -- several encodes finishing within a
@@ -1079,7 +1099,7 @@ export function useEventStream() {
       // The stream is the primary channel, so losing it is what makes the poll
       // speed up -- and it is what the top bar reports, because a dead stream
       // behind a working poll used to look identical to a live one.
-      linkState.value = 'reconnecting'
+      if (linkState.value !== 'offline') linkState.value = 'reconnecting'
       schedulePolling()
       reconnectDelay = Math.min(reconnectDelay * 2, 5000)
       window.clearTimeout(reconnectTimer)
@@ -1128,9 +1148,9 @@ export function useEventStream() {
         // The outcome used to be dropped: a failed download just stopped
         // spinning, and the reason was only in the log.
         if (ds?.status === 'ok') {
-          downloadResult.value = { ok: true, text: 'FFmpeg downloaded and verified' }
+          downloadResult.value = { ok: true }
         } else if (ds?.status?.startsWith('error:')) {
-          downloadResult.value = { ok: false, text: ds.status.slice('error:'.length).trim() }
+          downloadResult.value = { ok: false, why: ds.status.slice('error:'.length).trim() }
         }
         window.clearInterval(downloadTimer)
         downloadTimer = 0
@@ -1149,10 +1169,28 @@ export function useEventStream() {
     if (downloading.value) startDownloadPolling()
   }
 
+  /** A glance at another window must not cost a new connection and the library. */
+  const SLEEP_AFTER_MS = 10_000
+  let sleepTimer = 0
+  let asleep = false
+
+  /** A page nobody sees does nothing: the stream alone brings four updates a
+   *  second for every running file. */
   function onVisibilityChange() {
-    if (document.visibilityState === 'visible' && !isAuthRequired()) {
-      void fetchLive()
+    window.clearTimeout(sleepTimer)
+    if (document.visibilityState === 'hidden') {
+      sleepTimer = window.setTimeout(() => {
+        asleep = true
+        window.clearTimeout(reconnectTimer)
+        sseConnection?.close()
+        sseConnection = null
+      }, SLEEP_AFTER_MS)
+    } else if (!isAuthRequired()) {
+      // `connected` fetches everything again after the stream was closed.
+      if (asleep) connectSSE()
+      else void fetchLive()
       if (logPollingEnabled) void fetchLogs()
+      asleep = false
     }
     schedulePolling()
   }
@@ -1252,7 +1290,6 @@ export function useEventStream() {
 
   onMounted(() => {
     fetchAll()
-    fetchConfig()
     fetchAssets()
     connectSSE()
     schedulePolling()
@@ -1265,6 +1302,7 @@ export function useEventStream() {
     stopAuthWatch()
     stopPolling()
     window.clearInterval(downloadTimer)
+    window.clearTimeout(sleepTimer)
     window.clearTimeout(terminalTimer)
     window.clearTimeout(liveRefreshTimer)
     window.clearTimeout(assetsRefreshTimer)
@@ -1282,6 +1320,7 @@ export function useEventStream() {
     stats,
     config,
     toolchain,
+    toolchainKnown,
     serviceStatus,
     serviceRunning,
     downloading,
@@ -1317,7 +1356,6 @@ export function useEventStream() {
     trashAsset,
     purgeAsset,
     clearAssetVerdict,
-    shortFileName,
     authRequired,
     apiToken,
     applyApiToken,

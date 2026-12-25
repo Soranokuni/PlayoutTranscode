@@ -90,3 +90,8 @@ written from this list.
   is being ingested") and is skipped when the first is ready. If the first is cancelled or breaks off, the second is
   ingested; if something in the file itself is wrong, that counts for both. Before, the first could disappear from
   the library.
+- The web UI is in Greek, with English next to it at the top right, and has dark and light colours (Settings, Look).
+  Both are remembered by the browser of each computer. The pages are now **Home** (queue and library) and
+  **Settings**; what used to be the tabs Configuration, Database and Logs is under Settings.
+- Start and stop of the ingest, the version, the folders in use and the ffmpeg download moved from the top line to
+  Settings, Service. A click on the state at the top right opens it.
