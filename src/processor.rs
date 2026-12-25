@@ -438,7 +438,7 @@ pub trait TranscodeRunner {
 pub struct RealTranscodeRunner {
     /// Asked when an encode starts: does this job have the computer for itself?
     pub alone: StillRunning,
-    /// Whether Aether, and with it CasparCG, is known to be off air.
+    /// Whether CasparCG is known not to need the graphics card.
     pub card_is_free: StillRunning,
 }
 
@@ -2066,7 +2066,7 @@ fn process_file_inner(
         }
         if !probe_data.card.is_off() && !card_is_free() {
             probe_data.card = card::Card::Off;
-            by_card = Some(Err("Aether went on air".into()));
+            by_card = Some(Err("Aether went on air, or CasparCG started".into()));
         }
 
         let stage_label = if max_attempts > 1 {
@@ -2398,7 +2398,7 @@ fn process_file_inner(
         }
         if !validation_ok && !probe_data.card.is_off() {
             if card_taken.load(std::sync::atomic::Ordering::SeqCst) {
-                validation_error = "Aether went on air".into();
+                validation_error = "Aether went on air, or CasparCG started".into();
             }
             encode_after_all(&validation_error);
             probe_data.card = card::Card::Off;
