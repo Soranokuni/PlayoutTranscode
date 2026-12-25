@@ -1226,8 +1226,8 @@ mod lifecycle_tests {
     #[test]
     fn who_may_take_every_core() {
         use config::PerformanceProfile::{Full, Light, Normal};
-        let handle = ServiceHandle::new();
-        let guard = &handle.air_guard;
+        // Not the guard of a handle: that one limits the whole test process.
+        let guard = &AirGuard::new(Slots::default(), Box::new(|_| Ok(())));
         let may = || [Light, Normal, Full].map(|p| may_take_every_core(p, guard));
         assert_eq!(may(), [false, false, true], "an Aether that does not report");
         let say = |on_air| guard.hint(crate::air_guard::HostHint { on_air, headroom: None }, true);
@@ -1235,7 +1235,6 @@ mod lifecycle_tests {
         assert_eq!(may(), [false, true, true]);
         say(true);
         assert_eq!(may(), [false; 3]);
-        say(false);
     }
 
     #[test]
