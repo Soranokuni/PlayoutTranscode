@@ -206,12 +206,9 @@ pub async fn run_service(
         .map_err(|e| anyhow::anyhow!("Could not read this registry's identity: {}", e))?;
     let folders = ingest_start::look_at_folders(&app_config, &registry_id).await;
     let mut deferred = Deferred::default();
-    if folders.watch_ready {
-        reconcile_pending_jobs(&pool).await;
-    } else {
-        // Every source would look deleted. Done when the folder answers.
-        deferred.watch = true;
-    }
+    reconcile_pending_jobs(&pool, app_config.input_dirs(), &folders.away).await;
+    // In a folder that is away every source looks deleted. Done when it answers.
+    deferred.watch = !folders.away.is_empty();
     // Matches the `prune_old(500)` bound the queue keeps while running.
     if let Ok(existing_jobs) = db::load_durable_jobs_for_queue(&pool, 500).await {
         job_queue.populate(existing_jobs);
@@ -543,9 +540,12 @@ fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
 /// (F-13). Rows whose source still exists are deliberately left `Pending`: the
 /// watcher re-offers the file and the dispatcher now adopts the existing record
 /// rather than creating a second one for it.
-async fn reconcile_pending_jobs(pool: &sqlx::SqlitePool) {
+async fn reconcile_pending_jobs(pool: &sqlx::SqlitePool, inputs: Vec<std::path::PathBuf>, away: &[std::path::PathBuf]) {
     let pending = match db::load_pending_jobs(pool).await {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.retain(|j| !crate::config::is_in_any(std::path::Path::new(&j.input_path), away));
+            p
+        }
         Err(e) => {
             tracing::error!("Could not read pending jobs for reconciliation: {}", e);
             return;
@@ -562,7 +562,12 @@ async fn reconcile_pending_jobs(pool: &sqlx::SqlitePool) {
     let missing = match tokio::task::spawn_blocking(move || {
         paths
             .into_iter()
-            .filter(|(_, path)| !std::path::Path::new(path).exists())
+            .filter(|(_, path)| {
+                let file = std::path::Path::new(path);
+                matches!(file.try_exists(), Ok(false))
+                    // The folder may have gone away just now.
+                    && inputs.iter().all(|d| !crate::config::is_in_any(file, std::slice::from_ref(d)) || d.is_dir())
+            })
             .map(|(id, _)| id)
             .collect::<Vec<String>>()
     })
@@ -607,6 +612,26 @@ fn resolve_web_ui_dir(exe_dir: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_job_of_a_folder_that_is_away_is_not_failed_at_startup() {
+        let dir = std::env::temp_dir().join(format!("pt-pending-{}", uuid::Uuid::new_v4()));
+        let (here, away) = (dir.join("here"), dir.join("away"));
+        std::fs::create_dir_all(&here).unwrap();
+        let pool = db::init_pool(&dir.join("t.db")).await.unwrap();
+        let job = |folder: &std::path::Path| crate::jobs::JobRecord::new(&folder.join("a.mov").to_string_lossy(), "pending");
+        db::persist_jobs(&pool, &[job(&here), job(&away)]).await.unwrap();
+        let waiting = || async { db::load_pending_jobs(&pool).await.unwrap().into_iter().map(|j| j.input_path).collect::<Vec<_>>() };
+        assert_eq!(waiting().await.len(), 2);
+        reconcile_pending_jobs(&pool, vec![here.clone(), away.clone()], std::slice::from_ref(&away)).await;
+        assert_eq!(waiting().await, [away.join("a.mov").to_string_lossy()]);
+        reconcile_pending_jobs(&pool, vec![away.clone()], &[]).await;
+        assert_eq!(waiting().await.len(), 1, "it went away just now");
+        reconcile_pending_jobs(&pool, vec![], &[]).await;
+        assert!(waiting().await.is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn wait_returns_immediately_when_already_triggered() {

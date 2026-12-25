@@ -197,10 +197,30 @@
             <div class="form-row">
               <label for="f-watch-folder-2">Watch Folder</label>
               <input id="f-watch-folder-2" v-model="editWatchFolder" class="input" style="flex:1" />
+              <span v-if="missingFolders.includes(editWatchFolder.trim())" class="field-note" style="color:var(--accent-amber)">Cannot be reached</span>
             </div>
             <div class="form-row">
               <label for="f-target-folder-2">Target Folder</label>
               <input id="f-target-folder-2" v-model="editTargetFolder" class="input" style="flex:1" />
+            </div>
+            <p class="hint" style="margin-top:12px">More input folders, or rules for a folder inside one. What is left empty stays as for any other file.</p>
+            <div v-for="(f, i) in editInputFolders" :key="i" class="form-row">
+              <input v-model="f.path" class="input" style="flex:2" placeholder="e.g. D:\media\spots" :aria-label="`Input folder ${i + 1}`" />
+              <select v-model="f.content_type" :aria-label="`Content type of input folder ${i + 1}`">
+                <option value="">Any content</option>
+                <option v-for="c in CONTENT_TYPES" :key="c" :value="c">{{ c }}</option>
+              </select>
+              <input v-model="f.folder" class="input" style="flex:1" placeholder="Library folder, e.g. /Spots" :aria-label="`Library folder of input folder ${i + 1}`" />
+              <select v-model="f.priority" :aria-label="`Priority of input folder ${i + 1}`">
+                <option value="high">High priority</option>
+                <option value="normal">Normal priority</option>
+                <option value="low">Low priority</option>
+              </select>
+              <button class="btn" type="button" :aria-label="`Remove input folder ${i + 1}`" @click="editInputFolders.splice(i, 1)">Remove</button>
+              <span v-if="missingFolders.includes(f.path.trim())" class="field-note" style="color:var(--accent-amber)">Cannot be reached</span>
+            </div>
+            <div class="form-row">
+              <button class="btn" type="button" @click="editInputFolders.push({ path: '', content_type: '', folder: '', priority: 'normal' })">Add a folder</button>
             </div>
           </div>
 
@@ -504,6 +524,9 @@ const saveMsg = ref('')
 const saveOk = ref(false)
 
 const editWatchFolder = ref('')
+/** `contentTypes.ts` of Aether. */
+const CONTENT_TYPES = ['movie', 'show', 'documentary', 'news', 'kids', 'spot', 'promo', 'jingle', 'telemarketing']
+const editInputFolders = ref<{ path: string; content_type: string; folder: string; priority: 'low' | 'normal' | 'high' }[]>([])
 const editTargetFolder = ref('')
 const editPreset = ref('medium')
 const editTune = ref('film')
@@ -614,6 +637,7 @@ const failedCount = computed(
   () => Array.from(jobs.value.values()).filter((j) => j.state === 'Failed').length,
 )
 
+const missingFolders = computed(() => watchfolder.value?.missing_folders ?? [])
 const airGuard = computed(() => serviceStatus.value?.air_guard)
 const airGuardText = computed(() => {
   const g = airGuard.value
@@ -851,6 +875,9 @@ function logLevel(line: string): string {
 function populateFromConfig(cfg: ConfigPayload) {
   editWatchFolder.value = cfg.paths.watch_folder
   editTargetFolder.value = cfg.paths.target_folder
+  editInputFolders.value = (cfg.paths.input_folders ?? []).map(f => ({
+    path: f.path, content_type: f.content_type ?? '', folder: f.folder ?? '', priority: f.priority ?? 'normal',
+  }))
   editPreset.value = cfg.encoding.preset
   editTune.value = cfg.encoding.tune || 'film'
   editAudioCodec.value = cfg.encoding.audio_codec
@@ -899,7 +926,7 @@ const loadedSnapshot = ref('')
 /** Everything the Configuration tab can change, in a stable order. */
 function editSnapshot(): string {
   return JSON.stringify([
-    editWatchFolder.value, editTargetFolder.value, editPreset.value, editTune.value,
+    editWatchFolder.value, editTargetFolder.value, editInputFolders.value, editPreset.value, editTune.value,
     editAudioCodec.value, editAudioBitrate.value,
     editCrfA.value, editCrfB.value, editCrfC.value,
     editMaxrateAB.value, editBufsizeAB.value, editMaxrateC.value, editBufsizeC.value,
@@ -952,7 +979,16 @@ async function saveConfig() {
     || editBufsizeAB.value !== loaded.profiles.a.bufsize
   try {
     await putConfig({
-      paths: { watch_folder: editWatchFolder.value, target_folder: editTargetFolder.value },
+      paths: {
+        watch_folder: editWatchFolder.value,
+        target_folder: editTargetFolder.value,
+        input_folders: editInputFolders.value.filter(f => f.path.trim()).map(f => ({
+          path: f.path.trim(),
+          content_type: f.content_type || null,
+          folder: f.folder.trim() || null,
+          priority: f.priority === 'normal' ? null : f.priority,
+        })),
+      },
       encoding: {
         preset: editPreset.value,
         ffmpeg_threads: editThreads.value,

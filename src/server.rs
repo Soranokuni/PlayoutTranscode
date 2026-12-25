@@ -548,7 +548,7 @@ pub fn is_valid_display_name(name: &str) -> bool {
 /// rejected outright: `exists()` on `\\host\share` makes the service open an
 /// outbound SMB connection and leak an NTLM handshake to an attacker-chosen
 /// host (F-08).
-pub fn validate_retry_input_path(raw: &str, watch_folder: &str) -> Result<std::path::PathBuf, &'static str> {
+pub fn validate_retry_input_path(raw: &str, watch_folders: &[std::path::PathBuf]) -> Result<std::path::PathBuf, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("input_path must not be empty");
@@ -560,11 +560,11 @@ pub fn validate_retry_input_path(raw: &str, watch_folder: &str) -> Result<std::p
     if !p.is_absolute() {
         return Err("input_path must be absolute");
     }
-    let watch = std::path::Path::new(watch_folder.trim());
-    let (Ok(canon), Ok(canon_watch)) = (p.canonicalize(), watch.canonicalize()) else {
+    let Ok(canon) = p.canonicalize() else {
         return Err("input_path could not be resolved");
     };
-    if !canon.starts_with(&canon_watch) {
+    let inside = |w: &std::path::PathBuf| w.canonicalize().is_ok_and(|w| canon.starts_with(w));
+    if !watch_folders.iter().any(inside) {
         return Err("input_path must be inside the watch folder");
     }
     // Containment is checked on the canonical form, but the path handed back is
@@ -2106,6 +2106,7 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
         "paths": {
             "watch_folder": config.paths.watch_folder,
             "target_folder": config.paths.target_folder,
+            "input_folders": config.input_folders,
         },
         "server": {
             "web_port": config.server.web_port,
@@ -2242,6 +2243,9 @@ struct AirGuardConfigUpdate {
 struct PathsConfigUpdate {
     #[serde(default)]
     watch_folder: Option<String>,
+    /// The whole list, or nothing to leave it as it is.
+    #[serde(default)]
+    input_folders: Option<Vec<crate::config::InputFolder>>,
     #[serde(default)]
     target_folder: Option<String>,
 }
@@ -2315,6 +2319,9 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
     if let Some(p) = body.paths {
         if let Some(w) = p.watch_folder {
             config.paths.watch_folder = w;
+        }
+        if let Some(f) = p.input_folders {
+            config.input_folders = f;
         }
         if let Some(t) = p.target_folder {
             config.paths.target_folder = t;
@@ -2632,6 +2639,10 @@ async fn get_stats(State(state): State<ServerState>) -> Json<crate::jobs::JobSta
 struct WatchfolderInfo {
     watch_folder: String,
     target_folder: String,
+    /// The folders beside `watch_folder`, with their rules, and those of all
+    /// that cannot be reached.
+    input_folders: Vec<crate::config::InputFolder>,
+    missing_folders: Vec<String>,
     settle_secs: u64,
     poll_secs: u64,
     stable_polls_min: u32,
@@ -2652,6 +2663,8 @@ async fn get_watchfolder(State(state): State<ServerState>) -> Json<WatchfolderIn
     Json(WatchfolderInfo {
         watch_folder: config.paths.watch_folder.clone(),
         target_folder: config.paths.target_folder.clone(),
+        input_folders: config.input_folders.clone(),
+        missing_folders: state.service_handle.missing_folders.lock().iter().cloned().collect(),
         settle_secs: config.ingestion.settle_secs,
         poll_secs: config.ingestion.poll_secs,
         stable_polls_min: config.ingestion.stable_polls_min,
@@ -3104,9 +3117,9 @@ async fn post_retry_job(
     // an outbound SMB connection that leaks an NTLM handshake to whatever host
     // the caller named (F-08). Validate off the async runtime, and only accept
     // a path that really resolves inside the watch folder.
-    let watch_folder = state.config.lock().paths.watch_folder.clone();
+    let watch_folders = state.config.lock().input_dirs();
     let validated = match tokio::task::spawn_blocking(move || {
-        validate_retry_input_path(&path_str, &watch_folder)
+        validate_retry_input_path(&path_str, &watch_folders)
     })
     .await
     {
@@ -5228,7 +5241,8 @@ mod tests {
         let outside = dir.join("elsewhere.mp4");
         std::fs::write(&outside, b"x").unwrap();
 
-        let watch_str = watch.to_string_lossy().to_string();
+        let more = dir.join("away");
+        let watch_str = [more, watch.clone()];
 
         assert!(validate_retry_input_path(&inside.to_string_lossy(), &watch_str).is_ok());
 

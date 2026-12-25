@@ -238,6 +238,14 @@ target_folder = "D:/Media/Mezzanine"
 # NOTE: there is no database_path. The registry, the logs and the downloaded
 # toolchain all live in the data directory (see above), not here.
 
+# More folders files arrive in, or rules for a folder inside one. Everything but
+# the path can be left out. Goes at the end of the file.
+# [[input_folders]]
+# path = "D:/media/spots"
+# content_type = "spot"        # movie, show, documentary, news, kids, spot, promo, jingle, telemarketing
+# folder = "/Spots"            # library folder
+# priority = "high"            # low, normal, high
+
 [server]
 web_port = 4353
 bind_address = "127.0.0.1"

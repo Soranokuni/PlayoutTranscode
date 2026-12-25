@@ -221,6 +221,15 @@ under `/api/v2`. No route takes a path.
 - What arrived is in `<watch>/.playout-upload/`, which the watcher does not look into. An upload that nobody
   touches for 24 hours is removed. Largest file: `[ingestion] upload_max_gb`, 200 GB unless changed.
 
+## 6c. Input folders (4.0.0, additive)
+
+`GET /api/config` has `paths.input_folders`: `[{ "path", "content_type"?, "folder"?, "priority"? }]`, folders
+beside `watch_folder` or rules for a folder inside one. `PUT` takes the whole list, and leaves it alone when the
+key is absent. `content_type` and `folder` as in §6b, `priority` is `low`, `normal` or `high`. The closest folder
+around a file decides, and what an upload says about its file goes before the rule. A change needs a restart of
+the ingest, like `watch_folder`. `GET /api/watchfolder` has `input_folders` and `missing_folders`, the names of
+those that could not be reached at the last look (every 30 s).
+
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 
 Wire format is a JSON envelope string broadcast on a tokio broadcast channel (`src/jobs.rs:167-170`), re-emitted as an SSE `event`/`data` pair:

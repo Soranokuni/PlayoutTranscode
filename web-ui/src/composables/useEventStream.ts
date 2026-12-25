@@ -94,6 +94,9 @@ export interface WatchfolderPayload {
   stable_polls_min: number
   retry_policy: string
   max_concurrency: number
+  input_folders?: InputFolder[]
+  /** Input folders that do not answer now. */
+  missing_folders?: string[]
 }
 
 export interface StatsPayload {
@@ -162,8 +165,16 @@ export interface AudioPolicyPayload {
   preserve_original: boolean
 }
 
+/** One more folder files arrive in, or a rule for one inside another. */
+export interface InputFolder {
+  path: string
+  content_type?: string | null
+  folder?: string | null
+  priority?: 'low' | 'normal' | 'high' | null
+}
+
 export interface ConfigPayload {
-  paths: { watch_folder: string; target_folder: string }
+  paths: { watch_folder: string; target_folder: string; input_folders?: InputFolder[] }
   encoding: {
     preset: string
     ffmpeg_threads: number
