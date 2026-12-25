@@ -24,8 +24,8 @@ pub struct Analysis {
     pub freeze: Vec<Span>,
 }
 
-/// Put the detectors into the arguments of an encode.
-pub fn add_detectors(args: &mut [String]) {
+/// Put the detectors into the arguments of an encode. The answer reads its log.
+pub fn add_detectors(args: &mut [String]) -> Reader {
     let mut add = |flag: &str, put: &dyn Fn(&str) -> Option<String>| {
         if let Some(at) = args.iter().position(|a| a == flag) {
             if let Some(new) = args.get(at + 1).and_then(|v| put(v)) {
@@ -37,10 +37,17 @@ pub fn add_detectors(args: &mut [String]) {
     add("-filter_complex", &|v| {
         v.strip_suffix("[aout]").map(|v| format!("{v}{AUDIO}[aout]"))
     });
+    // Without audio in the source the output gets a silent track, and there is
+    // no chain to look at.
+    let has_audio = args.iter().any(|a| a == "-filter_complex");
+    Reader {
+        silence_from: (!has_audio).then_some(0.0),
+        ..Default::default()
+    }
 }
 
 /// Reads what the detectors say from FFmpeg's log.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Reader {
     found: Analysis,
     silence_from: Option<f64>,
@@ -156,7 +163,8 @@ mod tests {
 
         // A source without audio has no audio chain.
         let mut args = vec!["-vf".to_string(), "fps=25/1".to_string(), "out".to_string()];
-        add_detectors(&mut args);
+        let r = add_detectors(&mut args);
         assert_eq!(args.len(), 3);
+        assert_eq!(r.finish(4_000).silence, [[0, 4_000]], "silent from start to end");
     }
 }

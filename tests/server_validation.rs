@@ -361,8 +361,7 @@ async fn regenerating_a_subclips_sidecar_is_refused_and_writes_nothing() {
     );
 }
 
-/// The profile and the analysis switch: saved, given back, and asking for a
-/// restart of the ingest like the other settings it works with.
+/// The profile and the analysis switch: saved and given back.
 #[tokio::test]
 async fn the_performance_profile_is_saved_and_a_wrong_one_refused() {
     let s = common::spawn_test_server().await;

@@ -919,6 +919,19 @@ fn spawn_reaper(
     });
 }
 
+/// Whether a job that is alone may take every core. If Aether goes on air
+/// meanwhile, the CPU share holds for the running encode too.
+fn may_take_every_core(
+    profile: config::PerformanceProfile,
+    guard: &crate::air_guard::AirGuard,
+) -> bool {
+    match profile {
+        config::PerformanceProfile::Light => false,
+        config::PerformanceProfile::Normal => guard.aether_is_off_air(),
+        config::PerformanceProfile::Full => guard.aether_is_not_known_on_air(),
+    }
+}
+
 /// Dispatches one input file through the concurrency semaphore into the processor.
 /// The semaphore permit is acquired asynchronously and held inside the blocking task
 /// until processing completes, strictly enforcing max_concurrency.
@@ -992,21 +1005,13 @@ fn dispatch_one(
         let run_gate = gate.clone();
         let still_running: crate::processor::StillRunning =
             Arc::new(move || run_gate.is_current_run(generation));
-        // More threads than the settings give, only where it costs nobody
-        // anything: no other job, and Aether there and off air. If it goes on
-        // air meanwhile, the CPU share holds for the running encode too. The
-        // full profile does not ask for an Aether that says so.
+        // More threads than the settings give, only where no other job needs
+        // them.
         let alone_gate = gate.clone();
         let profile = c.performance.profile;
         let runner = crate::processor::RealTranscodeRunner {
             alone: Arc::new(move || {
-                let guard = &alone_gate.air_guard;
-                alone_gate.slots.quiet()
-                    && match profile {
-                        config::PerformanceProfile::Light => false,
-                        config::PerformanceProfile::Normal => guard.aether_is_off_air(),
-                        config::PerformanceProfile::Full => guard.aether_is_not_known_on_air(),
-                    }
+                alone_gate.slots.quiet() && may_take_every_core(profile, &alone_gate.air_guard)
             }),
         };
         let _ = tokio::task::spawn_blocking(move || {
@@ -1217,6 +1222,21 @@ mod pid_tests {
 mod lifecycle_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn who_may_take_every_core() {
+        use config::PerformanceProfile::{Full, Light, Normal};
+        let handle = ServiceHandle::new();
+        let guard = &handle.air_guard;
+        let may = || [Light, Normal, Full].map(|p| may_take_every_core(p, guard));
+        assert_eq!(may(), [false, false, true], "an Aether that does not report");
+        let say = |on_air| guard.hint(crate::air_guard::HostHint { on_air, headroom: None }, true);
+        say(false);
+        assert_eq!(may(), [false, true, true]);
+        say(true);
+        assert_eq!(may(), [false; 3]);
+        say(false);
+    }
 
     #[test]
     fn only_what_fixes_a_start_error_takes_it_away() {

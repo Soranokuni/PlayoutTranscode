@@ -137,7 +137,7 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
 | `parent_uuid` | `string`, only on a sub-clip: the full-length asset it was cut from. Absent on a full-length asset. A sub-clip shares its parent's `current_path`. Additive. |
 | `qc_report` | `{ passed, blocking_errors, warnings_count, findings: [{ severity, code, message, measured?, expected? }] }`, the QC verdict behind `mezzanine_ok`. A sub-clip carries its parent's. Written in the same transaction as the publish, so a newly `ready` asset always has it; absent on older rows until they are filled from their sidecars at startup. Additive. |
 | `loudness` | `{ integrated_lufs, true_peak_dbtp, lra_lu, mode }`. Absent when no loudness pass ran. Additive. |
-| `analysis` | `{ black, silence, freeze }`, each a list of `[in_ms, out_ms]` from the start of the file (black from 0.5 s, silence below -60 dB from 1 s, freeze from 2 s; at most 500 of each). Absent when the file was not looked at, which is not the same as nothing found. A sub-clip carries its parent's, for the whole file. More keys may follow. Additive. |
+| `analysis` | `{ black, silence, freeze }`, each a list of `[in_ms, out_ms]` from the start of the file (black from 0.5 s, silence below -60 dB from 1 s, freeze from 2 s; at most 500 of each). Absent when the file was not looked at, which is not the same as nothing found. A source without audio is silent from start to end. A sub-clip carries its parent's, for the whole file. More keys may follow. Additive. |
 | `status` | `processing` → `ready` \| `error` \| `missing` (see §9) |
 
 ## 6. ToolchainStatus (`src/bootstrap.rs:18-26`)
