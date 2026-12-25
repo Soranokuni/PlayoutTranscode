@@ -71,6 +71,14 @@ pub struct MediaAsset {
     /// when they were not looked for.
     #[sqlx(default)]
     pub analysis_json: Option<String>,
+    /// The moment the thumbnail is from. It can be outside the trim, when that
+    /// was changed since: [`crate::previews::valid_thumb`].
+    #[sqlx(default)]
+    pub thumb_ms: Option<i64>,
+    /// [`crate::previews::Shared`], once the filmstrip and the waveform of the
+    /// file were made.
+    #[sqlx(default)]
+    pub previews_json: Option<String>,
 }
 
 /// The loudness measurement on the asset payload (C-13), in the field names
@@ -137,10 +145,61 @@ pub struct AssetResponse {
     /// C-13. Absent when no loudness pass ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness: Option<AssetLoudness>,
-    /// Spans of black, silence and freeze in milliseconds of the file. Absent
-    /// when they were not looked for, which is not the same as none found.
+    /// Previews, spans of black, silence and freeze, and a suggested trim.
+    /// Absent when there is none of them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub analysis: Option<crate::analysis::Analysis>,
+    pub analysis: Option<AssetAnalysis>,
+}
+
+/// The `analysis` of the asset payload. What is absent was not made or not
+/// looked for, which is not the same as none found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AssetAnalysis {
+    /// Addresses on this API, to be used as they are: the number at the end
+    /// changes with the picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filmstrip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<String>,
+    /// In milliseconds of the file, like the trims.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub black: Option<Vec<crate::analysis::Span>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence: Option<Vec<crate::analysis::Span>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<Vec<crate::analysis::Span>>,
+    /// Both or neither. Never applied by the service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_in_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_out_ms: Option<i64>,
+}
+
+impl AssetAnalysis {
+    fn of(a: &MediaAsset) -> Option<Self> {
+        let mut all = Self::default();
+        let url = |what: &str, v: i64| format!("/api/v2/assets/{}/{what}?v={v}", a.uuid);
+        all.thumb = crate::previews::valid_thumb(a).map(|ms| url("thumb", ms));
+        if let Some(shared) = crate::previews::shared_of(a) {
+            all.filmstrip = shared.filmstrip.then(|| url("filmstrip", 1));
+            all.waveform = shared.waveform.then(|| url("waveform", 1));
+        }
+        let found: Option<crate::analysis::Analysis> =
+            a.analysis_json.as_deref().and_then(|j| serde_json::from_str(j).ok());
+        if let Some(found) = found {
+            // A sub-clip was cut by a person already.
+            if a.parent_uuid.is_none() {
+                let trim = found.suggested_trim(a.duration_ms, a.fps_num, a.fps_den);
+                (all.suggested_in_ms, all.suggested_out_ms) = trim.unzip();
+            }
+            all.black = Some(found.black);
+            all.silence = Some(found.silence);
+            all.freeze = Some(found.freeze);
+        }
+        (all != Self::default()).then_some(all)
+    }
 }
 
 impl From<MediaAsset> for AssetResponse {
@@ -148,6 +207,7 @@ impl From<MediaAsset> for AssetResponse {
         let warnings: Vec<String> = serde_json::from_str(&a.warnings).unwrap_or_default();
         let keyframe_offsets: Vec<i64> =
             serde_json::from_str(&a.keyframe_offsets_json).unwrap_or_default();
+        let analysis = AssetAnalysis::of(&a);
         Self {
             uuid: a.uuid.clone(),
             playoutvue_id: a.uuid,
@@ -181,10 +241,7 @@ impl From<MediaAsset> for AssetResponse {
                 .loudness_json
                 .as_deref()
                 .and_then(|j| serde_json::from_str(j).ok()),
-            analysis: a
-                .analysis_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str(j).ok()),
+            analysis,
         }
     }
 }
@@ -194,7 +251,7 @@ impl From<MediaAsset> for AssetResponse {
 /// `SUBCLIP_PREDICATE`, fixed table and column names, WHERE clauses picked from
 /// a fixed set) and runs of `?`. Whatever comes from a caller is bound. Keep it
 /// so: a value that is formatted into a statement needs a `bind` instead.
-const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json";
+const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json, thumb_ms, previews_json";
 
 /// Find all assets with a given status. Used for startup recovery scans.
 pub async fn find_all_with_status(
@@ -955,6 +1012,12 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         ("qc_report_json", "TEXT", "NULL"),
         ("loudness_json", "TEXT", "NULL"),
         ("analysis_json", "TEXT", "NULL"),
+        // What there is of `previews.rs` for this row. `preview_due`: a person
+        // is waiting to see it, so it does not count as catching up.
+        ("thumb_ms", "INTEGER", "NULL"),
+        ("previews_json", "TEXT", "NULL"),
+        ("preview_tries", "INTEGER", "0"),
+        ("preview_due", "INTEGER", "0"),
     ] {
         let sql = if default == "NULL" {
             format!(
@@ -1325,6 +1388,14 @@ pub async fn mark_ready_with_qc(
         .execute(&mut *tx)
         .await?;
     }
+    // Another file than before, if there was one.
+    sqlx::query(
+        "UPDATE media_assets SET thumb_ms = NULL, previews_json = NULL, preview_tries = 0, preview_due = 1
+         WHERE uuid = ?1 OR (parent_uuid = ?1 AND deleted_at IS NULL)",
+    )
+    .bind(uuid)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1375,6 +1446,82 @@ pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, json: &str) -> Result<
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// A published row that lacks a preview.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PreviewCandidate {
+    pub uuid: String,
+    /// Published or changed in this run: somebody waits to see it.
+    pub due: bool,
+    /// How often it failed.
+    pub tries: i64,
+}
+
+/// Those somebody waits for first, and then the newest.
+pub async fn preview_candidates(pool: &SqlitePool) -> Result<Vec<PreviewCandidate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT uuid, preview_due != 0 AS due, preview_tries AS tries FROM media_assets
+         -- An unpublished row has no length, and its path is the source.
+         WHERE deleted_at IS NULL AND status IN ('ready', 'error')
+           AND duration_ms > 0 AND current_path != '' AND preview_tries < 3
+           AND (previews_json IS NULL OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
+                OR (trim_out_ms > 0 AND thumb_ms >= trim_out_ms))
+         ORDER BY preview_due DESC, rowid DESC",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn nobody_waits_for_previews(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE media_assets SET preview_due = 0 WHERE preview_due != 0").execute(pool).await?;
+    Ok(())
+}
+
+/// What each row has of the previews, the recycle bin included.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PreviewOwner {
+    pub uuid: String,
+    pub current_path: String,
+    pub thumb_ms: Option<i64>,
+    pub previews_json: Option<String>,
+}
+
+pub async fn preview_owners(pool: &SqlitePool) -> Result<Vec<PreviewOwner>, sqlx::Error> {
+    sqlx::query_as("SELECT uuid, current_path, thumb_ms, previews_json FROM media_assets")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn save_thumb(pool: &SqlitePool, uuid: &str, ms: i64) -> Result<u64, sqlx::Error> {
+    let sql = "UPDATE media_assets SET thumb_ms = ?1, preview_tries = 0 WHERE uuid = ?2";
+    let done = sqlx::query(sql).bind(ms).bind(uuid).execute(pool).await?;
+    Ok(done.rows_affected())
+}
+
+pub async fn clear_thumb(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
+    let sql = "UPDATE media_assets SET thumb_ms = NULL WHERE uuid = ?1";
+    sqlx::query(sql).bind(uuid).execute(pool).await?;
+    Ok(())
+}
+
+/// For every row that plays the file.
+pub async fn save_shared_previews(pool: &SqlitePool, path: &str, json: &str) -> Result<u64, sqlx::Error> {
+    let sql = "UPDATE media_assets SET previews_json = ?1, preview_tries = 0 WHERE current_path = ?2";
+    let done = sqlx::query(sql).bind(json).bind(path).execute(pool).await?;
+    Ok(done.rows_affected())
+}
+
+pub async fn clear_shared_previews(pool: &SqlitePool, path: &str) -> Result<(), sqlx::Error> {
+    let sql = "UPDATE media_assets SET previews_json = NULL WHERE current_path = ?1";
+    sqlx::query(sql).bind(path).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn count_failed_preview(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
+    let sql = "UPDATE media_assets SET preview_tries = preview_tries + 1 WHERE uuid = ?1";
+    sqlx::query(sql).bind(uuid).execute(pool).await?;
+    Ok(())
 }
 
 /// Published full-length rows with no QC report recorded yet: the sidecar
@@ -1906,7 +2053,7 @@ pub async fn set_trim(
     trim_out_ms: i64,
 ) -> Result<bool, sqlx::Error> {
     let result =
-        sqlx::query("UPDATE media_assets SET trim_in_ms = ?1, trim_out_ms = ?2 WHERE uuid = ?3 AND deleted_at IS NULL")
+        sqlx::query("UPDATE media_assets SET trim_in_ms = ?1, trim_out_ms = ?2, preview_tries = 0, preview_due = 1 WHERE uuid = ?3 AND deleted_at IS NULL")
             .bind(trim_in_ms)
             .bind(trim_out_ms)
             .bind(uuid)
@@ -1946,8 +2093,8 @@ pub async fn create_subclip(
     let parent = find_by_uuid(pool, parent_uuid).await?;
     if let Some(p) = parent {
         sqlx::query(
-            "INSERT INTO media_assets (uuid, fingerprint, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, parent_uuid, qc_report_json, loudness_json, analysis_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
+            "INSERT INTO media_assets (uuid, fingerprint, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, parent_uuid, qc_report_json, loudness_json, analysis_json, previews_json, preview_due)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 1)"
         )
         .bind(new_uuid)
         .bind(p.fingerprint)
@@ -1978,6 +2125,8 @@ pub async fn create_subclip(
         .bind(&p.qc_report_json)
         .bind(&p.loudness_json)
         .bind(&p.analysis_json)
+        // The filmstrip and the waveform too. Its thumbnail is its own.
+        .bind(&p.previews_json)
         .execute(pool)
         .await?;
 
@@ -2537,6 +2686,7 @@ pub async fn purge_single_asset_with_context(
     purge_row_by_uuid(pool, uuid).await?;
 
     let remaining_refs = count_rows_by_path(pool, &path).await?;
+    crate::previews::forget(pool, uuid, &path, remaining_refs == 0).await;
     let mut media_removed = false;
     let mut sidecar_removed = false;
     let mut skipped_referenced_files = Vec::new();
@@ -5892,7 +6042,7 @@ mod tests {
             assert_eq!(a.qc_report_json.as_deref(), qc.report_json, "{uuid}");
             assert_eq!(a.loudness_json.as_deref(), qc.loudness_json, "{uuid}");
             assert_eq!(a.analysis_json.as_deref(), qc.analysis_json, "{uuid}");
-            assert_eq!(AssetResponse::from(a).analysis.unwrap().black, [[0, 1000]]);
+            assert_eq!(AssetResponse::from(a).analysis.unwrap().black.unwrap(), [[0, 1000]]);
         }
 
         mark_ready(&pool, "parent", "D:/target/p3.mp4", 60_000, true, 25.0, 25, 1, 1500, 50, 0, &[], "[]", None)

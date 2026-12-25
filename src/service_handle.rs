@@ -188,6 +188,7 @@ pub struct ServiceHandle {
     pub active_pids: ActivePids,
     pub slots: Slots,
     pub air_guard: AirGuard,
+    pub previews: Arc<crate::previews::Progress>,
 }
 
 impl ServiceHandle {
@@ -209,6 +210,7 @@ impl ServiceHandle {
                 LOG_RING_CAPACITY,
             ))),
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
+            previews: Arc::default(),
         }
     }
 
@@ -439,9 +441,18 @@ impl ServiceHandle {
         self.run_state.lock().generation
     }
 
+    /// A run without a processing loop.
+    #[cfg(test)]
+    pub(crate) fn run_nothing(&self) -> u64 {
+        let mut rs = self.run_state.lock();
+        rs.generation += 1;
+        rs.state = ServiceState::Running;
+        rs.generation
+    }
+
     /// True when the service is still serving the run `generation` belongs to.
     /// Used by [`dispatch_one`] to drop work queued under a previous run.
-    fn is_current_run(&self, generation: u64) -> bool {
+    pub(crate) fn is_current_run(&self, generation: u64) -> bool {
         let rs = self.run_state.lock();
         rs.generation == generation && rs.state == ServiceState::Running
     }
@@ -841,6 +852,18 @@ pub fn start_processing_loop(
             });
 
             let gate = handle_for_thread.clone();
+
+            if cfg.performance.makes_previews() {
+                let worker = crate::previews::Worker {
+                    handle: gate.clone(),
+                    generation,
+                    jobs: jobs.clone(),
+                    pool: pool.clone(),
+                    tools: tools.clone(),
+                    light: cfg.performance.profile == config::PerformanceProfile::Light,
+                };
+                tokio::spawn(worker.run());
+            }
 
             let mut cmd_rx = cmd_rx;
             loop {

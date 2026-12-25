@@ -208,6 +208,12 @@ impl AirGuard {
         self.off_air_at(Instant::now())
     }
 
+    /// On air, and Aether says that playout itself is short of time.
+    pub fn playout_is_tight(&self) -> bool {
+        let st = self.state.lock();
+        st.mode() == Mode::Guarded && st.heard.is_some_and(|h| h.headroom == Headroom::Tight)
+    }
+
     /// The weaker question, for the full profile: nothing says that Aether is
     /// on air.
     pub fn aether_is_not_known_on_air(&self) -> bool {
@@ -478,6 +484,12 @@ impl Slots {
         st.running <= 1 && st.next().is_none()
     }
 
+    /// Whether no job runs and none is about to start.
+    pub fn idle(&self) -> bool {
+        let st = self.0.lock();
+        st.running == 0 && st.next().is_none()
+    }
+
     pub fn try_acquire(&self) -> Option<Slot> {
         let mut st = self.0.lock();
         let free = st.has_room() && st.paused_since.is_none() && st.next().is_none();
@@ -605,8 +617,10 @@ mod tests {
         let (g, _, _) = guard(false);
         g.restore(&saved);
         assert!(!g.off_air_at(Instant::now()));
-        g.hint(hint(false, None), true);
+        let (_, news) = g.hint(hint(false, None), true);
+        assert!(news, "the same as was saved, and still told: `heard` changes");
         assert!(g.off_air_at(Instant::now()));
+        assert!(!g.hint(hint(false, None), true).1, "only the first");
     }
 
     #[tokio::test]

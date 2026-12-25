@@ -342,6 +342,11 @@ profile = "normal"
 # Look for black, silence and freeze during the encode: "auto" (only in the full
 # profile), "on" or "off". They are shown, never a reason to refuse a file.
 analysis = "auto"
+# Thumbnail, filmstrip and waveform of every published file: "auto" (not in the
+# light profile), "on" or "off". Made after the file is ready, and for older files
+# only while nothing is ingested and Aether is not on air (never in the light
+# profile). About 0.2 MB per file, in <data_dir>/previews.
+previews = "auto"
 
 # ---------------------------------------------------------------------------
 # Optional policy sections. Absent from a fresh config.toml; add them only to

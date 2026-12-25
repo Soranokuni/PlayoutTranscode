@@ -966,9 +966,19 @@ pub struct PerformanceConfig {
     pub profile: PerformanceProfile,
     /// Look for black, silence and freeze during the encode (`analysis.rs`).
     pub analysis: Switch,
+    /// Thumbnail, filmstrip and waveform of each published file (`previews.rs`).
+    pub previews: Switch,
 }
 
 impl PerformanceConfig {
+    pub fn makes_previews(&self) -> bool {
+        match self.previews {
+            Switch::On => true,
+            Switch::Off => false,
+            Switch::Auto => self.profile != PerformanceProfile::Light,
+        }
+    }
+
     pub fn finds_black_silence_freeze(&self) -> bool {
         match self.analysis {
             Switch::On => true,
@@ -1205,7 +1215,7 @@ impl AppConfig {
             ),
             ("logging", &["level", "log_file", "retain_days"]),
             ("air_guard", &["enabled", "cpu_percent", "cpu_percent_tight"]),
-            ("performance", &["profile", "analysis"]),
+            ("performance", &["profile", "analysis", "previews"]),
             (
                 "audio_policy",
                 &[
@@ -1799,7 +1809,7 @@ mod tests {
 
     #[test]
     fn the_light_profile_runs_one_job_and_the_switch_beats_the_profile() {
-        let mut p = PerformanceConfig { profile: PerformanceProfile::Light, analysis: Switch::Auto };
+        let mut p = PerformanceConfig { profile: PerformanceProfile::Light, ..Default::default() };
         assert_eq!((p.jobs_at_once(3), p.jobs_at_once(1)), (1, 1));
         assert!(!p.finds_black_silence_freeze());
         p.analysis = Switch::On;

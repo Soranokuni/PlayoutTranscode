@@ -1264,10 +1264,16 @@ Nothing renamed, removed or added to the payload; no new status.
 
 ### 15.0 `analysis` (4.0.0)
 
-An asset can carry `analysis: { black, silence, freeze }`, each a list of `[in_ms, out_ms]` from the
-start of the file, the same milliseconds as the trims. It is absent on assets ingested before 4.0.0
-and whenever the service does not look for them (`[performance] analysis`). An empty list means
-looked for and not found. Nothing in it says the file is bad.
+An asset can carry `analysis`, with any of these keys; the shapes are in `V2-0-CONTRACT.md` §5a.
+
+- `black`, `silence`, `freeze`: lists of `[in_ms, out_ms]` from the start of the file, the same milliseconds
+  as the trims. Absent when the service did not look for them (`[performance] analysis`). An empty list means
+  looked for and not found. Nothing in it says the file is bad.
+- `suggested_in_ms`, `suggested_out_ms`: valid as a trim, both or neither. Offer it, do not apply it.
+- `thumb`, `filmstrip`, `waveform`: addresses relative to the service. Fetch them with the token, as you do
+  the asset. They come after `ready`; `assets_changed` tells. Keep what you fetched under its whole address.
+
+An asset without `analysis`, or with only some of it, is as good as any other.
 
 ### 15.1 `qc_report` arrives with `ready`
 

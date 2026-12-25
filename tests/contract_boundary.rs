@@ -66,6 +66,11 @@ mod playout_contract {
     /// The `analysis` object of the master plan, 4.3.
     #[derive(Debug, Deserialize)]
     struct PlayoutAnalysis {
+        thumb: Option<String>,
+        filmstrip: Option<String>,
+        waveform: Option<String>,
+        suggested_in_ms: Option<i64>,
+        suggested_out_ms: Option<i64>,
         #[serde(default)]
         black: Vec<[i64; 2]>,
         #[serde(default)]
@@ -302,6 +307,94 @@ mod playout_contract {
         for [from, to] in found.black.into_iter().chain(found.silence) {
             assert!(0 <= from && from < to && to <= a.duration_ms);
         }
+    }
+
+    /// The suggestion is a valid trim, and never becomes the trim by itself.
+    #[tokio::test]
+    async fn a_suggested_trim_is_a_valid_one_and_changes_nothing() {
+        let s = common::spawn_test_server().await;
+        let uuid = "b7a7b8c9-d0e1-4345-babc-456789012345";
+        publish(&s, uuid, "leader.mp4", 10_000, 25, 1, true).await;
+        let json = r#"{"black":[[0,1200],[9000,10000]],"silence":[[0,1500],[8000,10000]],"freeze":[]}"#;
+        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+        db::create_subclip(&s.pool, "b8a7b8c9-d0e1-4345-babc-456789012345", uuid, "Sub", 0, 4_000, true, "[]")
+            .await
+            .unwrap();
+        db::fill_analysis(&s.pool, uuid, json).await.unwrap();
+
+        let a = fetch(&s, uuid).await;
+        let found = a.analysis.unwrap();
+        assert_eq!((found.suggested_in_ms, found.suggested_out_ms), (Some(1_200), Some(9_000)));
+        assert_eq!((a.trim_in_ms, a.trim_out_ms), (0, 10_000));
+        let sub = fetch(&s, "b8a7b8c9-d0e1-4345-babc-456789012345").await.analysis.unwrap();
+        assert_eq!(sub.black.len(), 2, "the file is the parent's");
+        assert_eq!((sub.suggested_in_ms, sub.suggested_out_ms), (None, None));
+    }
+
+    /// The previews follow the asset: the thumbnail its trim, the rest its file,
+    /// and all of them its deletion.
+    #[tokio::test]
+    async fn the_previews_are_served_and_go_with_the_asset() {
+        use playout_transcode::previews::{dir_of, file_of, Kind};
+        let s = common::spawn_test_server().await;
+        let parent = "c7a7b8c9-d0e1-4345-babc-456789012345";
+        let sub = "c8a7b8c9-d0e1-4345-babc-456789012345";
+        let path = publish(&s, parent, "film.mp4", 60_000, 25, 1, true).await;
+        assert_eq!(s.get(&format!("/api/v2/assets/{parent}/thumb")).await.status(), 404);
+
+        let dir = dir_of(&s.pool).unwrap();
+        assert!(!dir.starts_with(&s.target_dir) && !dir.starts_with(&s.watch_dir), "{}", dir.display());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |kind, uuid: &str| file_of(&dir, kind, uuid, &path);
+        std::fs::write(file(Kind::Thumb, parent), b"jpeg").unwrap();
+        std::fs::write(file(Kind::Filmstrip, parent), b"film").unwrap();
+        std::fs::write(file(Kind::Waveform, parent), b"{}").unwrap();
+        db::save_thumb(&s.pool, parent, 20_000).await.unwrap();
+        db::save_shared_previews(&s.pool, &path, r#"{"filmstrip":true,"waveform":true}"#).await.unwrap();
+        db::create_subclip(&s.pool, sub, parent, "Sub", 30_000, 40_000, true, "[]").await.unwrap();
+
+        let found = fetch(&s, parent).await.analysis.expect("without any analysis of the picture");
+        assert!(found.black.is_empty());
+        for (url, kind, body) in [
+            (found.thumb.unwrap(), "image/jpeg", "jpeg"),
+            (found.filmstrip.clone().unwrap(), "image/jpeg", "film"),
+            (found.waveform.unwrap(), "application/json", "{}"),
+        ] {
+            let r = s.get(&url).await;
+            assert_eq!(r.status(), 200, "{url}");
+            assert_eq!(r.headers()["content-type"], kind);
+            assert!(r.headers()["cache-control"].to_str().unwrap().contains("immutable"));
+            assert_eq!(r.text().await.unwrap(), body);
+        }
+        // Not made yet, and never the parent's.
+        let of_sub = fetch(&s, sub).await.analysis.unwrap();
+        assert!(of_sub.thumb.is_none());
+        assert_eq!(s.get(&of_sub.filmstrip.unwrap()).await.text().await.unwrap(), "film");
+        let waiting = || async { db::preview_candidates(&s.pool).await.unwrap() };
+        assert_eq!(waiting().await, [db::PreviewCandidate { uuid: sub.to_string(), due: true, tries: 0 }]);
+
+        // A trim that leaves the moment of the thumbnail out, and one that does not.
+        let url = format!("/api/assets/{parent}/trim");
+        let trim = |a: i64, b: i64| s.put_json(&url, serde_json::json!({ "trim_in_ms": a, "trim_out_ms": b }));
+        assert!(trim(10_000, 50_000).await.status().is_success());
+        assert!(fetch(&s, parent).await.analysis.unwrap().thumb.is_some());
+        assert!(trim(25_000, 50_000).await.status().is_success());
+        assert!(fetch(&s, parent).await.analysis.unwrap().thumb.is_none());
+        assert_eq!(s.get(&format!("/api/v2/assets/{parent}/thumb")).await.status(), 404);
+        assert_eq!(waiting().await.len(), 2);
+
+        // In the recycle bin they are still to be seen, and nothing is made.
+        db::trash_asset(&s.pool, parent).await.unwrap();
+        assert_eq!(s.get(&format!("/api/v2/assets/{parent}/filmstrip")).await.status(), 200);
+        assert_eq!(waiting().await.len(), 1);
+
+        std::fs::write(file(Kind::Thumb, sub), b"jpeg").unwrap();
+        let purge = |uuid: &'static str| db::purge_single_asset_with_context(&s.pool, uuid, db::PurgeMode::DeleteMediaIfUnreferenced, Some(&s.target_dir), Some(&s.watch_dir));
+        purge(parent).await.unwrap();
+        assert!(!file(Kind::Thumb, parent).exists());
+        assert!(file(Kind::Filmstrip, sub).exists() && file(Kind::Thumb, sub).exists(), "the sub-clip still plays it");
+        purge(sub).await.unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     /// C-14. PlayOut's v2 path reads `trim_out_ms = 0` as invalid bounds and

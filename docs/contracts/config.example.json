@@ -41,7 +41,9 @@
   "performance": {
     "profile": "normal",
     "analysis": "auto",
-    "analysis_active": false
+    "analysis_active": false,
+    "previews": "auto",
+    "previews_active": true
   },
   "system": {
     "available_logical_cores": 8

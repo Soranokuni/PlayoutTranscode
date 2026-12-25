@@ -4743,7 +4743,7 @@ mod tests {
         assert!(response.qc_report.expect("qc report").passed);
         let loudness = response.loudness.expect("loudness");
         assert_eq!((loudness.integrated_lufs, loudness.lra_lu, loudness.mode.as_str()), (-23.0, 5.0, "ebu_r128"));
-        assert_eq!(response.analysis.expect("analysis").black, [[0, 400]]);
+        assert_eq!(response.analysis.expect("analysis").black.unwrap(), [[0, 400]]);
 
         // One that somebody edited costs itself and not the rest.
         v["analysis"] = serde_json::json!({ "black": [[0, 400, 7]] });
