@@ -188,6 +188,8 @@ try {
 
         $calls = @(Read-Shared $shimLog | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.start_ms -ge $dropMs -and $_.args -notcontains "-version" } | Sort-Object start_ms)
         $readyMs = Get-LogTimeMs "Watch: stable file ready" $source
+        # Since 4.0.0 a file that is seen to be whole does not wait for the polls.
+        if (-not $readyMs) { $readyMs = Get-LogTimeMs "Watch: complete file ready" $source }
         $doneMs = Get-LogTimeMs "Completed and verified" $source
         $stages = [Collections.Generic.List[object]]::new()
         $add = { param($n, $wall, $cpu, $count) $stages.Add([pscustomobject]@{ stage = $n; wall_s = [math]::Round($wall / 1000, 2); cpu_s = [math]::Round($cpu / 1000, 2); processes = $count }) }
