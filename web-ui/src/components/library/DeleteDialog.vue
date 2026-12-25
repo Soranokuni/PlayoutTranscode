@@ -189,8 +189,8 @@ async function purge(c: Doomed, withFile: boolean) {
 /** One by one, by name: whatever went into the bin meanwhile stays there. */
 async function empty(clips: Doomed[]) {
   let why = ''
-  let kept = 0
-  let keptWhy = ''
+  /** The last one that uses a file takes it along. */
+  const kept = new Map<string, string>()
   let spared = 0
   for (const c of clips) {
     if (stopped) break
@@ -199,14 +199,13 @@ async function empty(clips: Doomed[]) {
     else if (!r.success) why = r.error ?? t('common.noAnswer')
     else {
       done.value++
-      if (r.mediaRemoved || !r.warnings.length) continue
-      kept++
-      keptWhy ||= r.warnings[0]!
+      if (r.mediaRemoved) kept.delete(c.path)
+      else if (r.warnings.length) kept.set(c.path, r.warnings[0]!)
     }
   }
   if (spared) toast('warning', t('bin.spared'), t('bin.sparedCount', { n: spared }))
   // Never a plain "deleted" for files that are still there.
-  if (kept) toast('warning', t('bin.kept', { n: kept }), keptWhy)
+  if (kept.size) toast('warning', t('bin.kept', { n: kept.size }), [...kept.values()][0])
   if (done.value) toast(why ? 'warning' : 'success', t('bin.emptied', { n: done.value }), why || undefined)
   else if (why) toast('error', t('common.failed'), why)
 }

@@ -181,7 +181,8 @@ const movedElsewhere = computed(
 function setTrim(a: number, b: number) {
   const c = props.clip
   if (binned.value || !(a >= 0 && a < b && b <= c.duration_ms)) return
-  if (a === c.trim_in_ms && b === c.trim_out_ms) drafts.delete(c.uuid)
+  // While a save is on its way, back to the old value is a change too.
+  if (a === c.trim_in_ms && b === c.trim_out_ms && !saving.value) drafts.delete(c.uuid)
   else drafts.set(c.uuid, { from: a, to: b, was: draft.value?.was ?? [c.trim_in_ms, c.trim_out_ms] })
 }
 const forget = () => drafts.delete(props.clip.uuid)
@@ -200,11 +201,13 @@ function saved(d: NonNullable<typeof draft.value>) {
 async function save() {
   const d = draft.value
   if (!d) return
+  const { uuid, trim_in_ms, trim_out_ms } = props.clip
   await run(async () => {
-    // Aether may have cut it while this page was not told of it.
-    const seen = movedElsewhere.value
-    await refreshAsset(props.clip.uuid)
-    if (movedElsewhere.value && !seen) return
+    // Aether may have cut it while this page was not told of it. Asked of the
+    // library, because this panel may be gone when the answer comes.
+    await refreshAsset(uuid)
+    const now = assets.value.find((a) => a.uuid === uuid)
+    if (now?.trim_in_ms !== trim_in_ms || now.trim_out_ms !== trim_out_ms || !drafts.has(uuid)) return
     if (await clips.saveTrim(props.clip, d.from, d.to)) saved(d)
   })
 }

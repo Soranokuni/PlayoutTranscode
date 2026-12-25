@@ -322,6 +322,53 @@ it('goes on with a file of an earlier page once it is picked again', async () =>
   await clear()
 })
 
+it.each(['stays', 'opens another'])('saves no trim over one of Aether when somebody %s meanwhile', async (what) => {
+  await mountApp({
+    'GET /api/assets': [long(1), long(2)],
+    'GET /api/assets/uuid-1': async () => {
+      await new Promise((r) => setTimeout(r, 40))
+      return { body: long(1, { trim_in_ms: 5000 }) }
+    },
+    'PUT /api/assets/uuid-1/trim': {},
+  })
+  await open('/library')
+  await press(panel().querySelector('[role=slider]')!, 'ArrowRight')
+  button('Σώσε', panel()).click()
+  await nextTick()
+  if (what === 'opens another') {
+    cards()[1]!.click()
+    await new Promise((r) => setTimeout(r, 80))
+    cards()[0]!.click()
+  }
+  await vi.waitFor(() => expect(panel().textContent).toContain('αλλού'))
+  expect(sent('PUT')).toEqual([])
+  button('Άκυρο', panel()).click()
+  await settle()
+})
+
+it('counts the files that stayed, not the clips that shared one', async () => {
+  // Of the test before one may still be on screen.
+  const kept = () => document.querySelector('.toasts')?.textContent?.match(/στον δίσκο/g)?.length ?? 0
+  const file = 'D:\\out\\same.mp4'
+  let left = 2
+  const purge = () => (--left ? { body: { media_removed: false, warnings: ['1 other reference'] } } : { body: { media_removed: true } })
+  await mountApp({
+    'GET /api/recycle-bin': [1, 2].map((n) => asset(n, { deleted_at: '2026-01-01T00:00:00Z', current_path: file })),
+    'DELETE /api/assets/uuid-1/purge': purge,
+    'DELETE /api/assets/uuid-2/purge': purge,
+  })
+  await open('/library/bin')
+  await vi.waitFor(() => expect(cards().length).toBe(2), 3000)
+  button('Άδειασε τον κάδο…').click()
+  await settle()
+  const before = kept()
+  button('Σβήσ’ τα οριστικά').click()
+  await settle()
+  expect(sent('DELETE').length).toBe(2)
+  expect(document.querySelector('.toasts')!.textContent).toContain('Σβήστηκαν 2 κλιπ')
+  expect(kept()).toBe(before)
+})
+
 it('keeps what arrived when the disk fills up, and frees it when the row goes', async () => {
   let full = true
   await mountApp({

@@ -84,7 +84,9 @@ async function open(): Promise<boolean> {
   }
   src.value = url
   video.value.src = url
-  video.value.currentTime = at.value / 1000
+  // Never exactly 0: that is no seek, and nothing would tell that it is done.
+  video.value.currentTime = at.value / 1000 + 0.001
+  next = null
   return true
 }
 
