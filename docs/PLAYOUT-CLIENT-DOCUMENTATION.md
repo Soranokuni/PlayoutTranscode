@@ -1270,6 +1270,10 @@ are filled from their sidecars on the next start; until then the fields are
 absent, as before. Since T-5 a QC failure is already `status = "error"`, so
 the gate agrees with the status rather than adding a second verdict.
 
+These loudness figures are of the **source**, before it was corrected. Since
+4.0.0 `loudness` may also carry `output_lufs`, the finished file as the check
+measured it. Optional: absent on older clips and where it was not measured.
+
 ### 14.5 C-19 — the boundary test now tests the boundary
 
 `tests/contract_boundary.rs` used to carry its own copies of `AssetResponse`,
