@@ -17,3 +17,46 @@ export function keepFocusInside(e: KeyboardEvent, panel: HTMLElement) {
     first.focus()
   }
 }
+
+/** Where the focus goes when the control that had it is off the page. */
+export interface Place {
+  /** `false` while there is nothing yet that could take it. */
+  restore: () => boolean
+}
+
+const usable = (el: HTMLElement) => el.isConnected && !(el as HTMLButtonElement).disabled
+
+/**
+ * The control, or the same one of its row, or of the row that took its place.
+ * A row says who it is in `data-row`. Without any the panel itself takes the
+ * focus, so that the next Tab goes on from there and not from the top.
+ */
+export function placeOf(el: Element | null): Place | null {
+  if (!(el instanceof HTMLElement) || el === document.body) return null
+  const scope = el.closest<HTMLElement>('.card, main')
+  const row = el.closest<HTMLElement>('[data-row]')
+  const rows = () => [...(scope?.querySelectorAll<HTMLElement>('[data-row]') ?? [])]
+  const controls = (of: HTMLElement) => [...of.querySelectorAll<HTMLElement>(FOCUSABLE)]
+  const id = row?.dataset.row
+  const at = row ? rows().indexOf(row) : -1
+  const nth = row ? Math.max(0, controls(row).indexOf(el)) : 0
+  return {
+    restore() {
+      if (usable(el)) {
+        el.focus()
+        return true
+      }
+      const now = rows()
+      const same = now.find((r) => r.dataset.row === id)
+      // Still there and busy: it is about to be free again.
+      if (el.isConnected && same) return false
+      const next = id === undefined ? undefined : (same ?? now[Math.min(at, now.length - 1)])
+      const all = next ? controls(next) : []
+      const target = all[Math.min(nth, all.length - 1)] ?? scope
+      if (!target?.isConnected) return true
+      if (target === scope) scope.tabIndex = -1
+      target.focus({ preventScroll: true })
+      return true
+    },
+  }
+}

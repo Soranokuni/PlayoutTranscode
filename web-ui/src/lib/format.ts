@@ -81,6 +81,11 @@ export function stage(text?: string | null): string {
   return known ? t(known[1]) : text
 }
 
+/** For a search that does not ask for accents or capitals. */
+export function plain(s?: string | null): string {
+  return (s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/ς/g, 'σ')
+}
+
 /** The version in the first line of a tool. Its last word is "developers". */
 export function toolVersion(line?: string | null): string {
   return /version (\S+)/.exec(line ?? '')?.[1] ?? line ?? ''

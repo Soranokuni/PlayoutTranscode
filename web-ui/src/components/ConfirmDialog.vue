@@ -35,7 +35,7 @@
 <script setup lang="ts">
 import { nextTick, onUnmounted, ref, useId, watch } from 'vue'
 import { t } from '../i18n'
-import { keepFocusInside } from '../lib/focus'
+import { keepFocusInside, placeOf, type Place } from '../lib/focus'
 
 const props = defineProps<{
   open: boolean
@@ -56,7 +56,7 @@ const titleId = useId()
 const bodyId = useId()
 const cancelRef = ref<HTMLButtonElement | null>(null)
 const panelRef = ref<HTMLElement | null>(null)
-let opener: HTMLElement | null = null
+let opener: Place | null = null
 
 /**
  * Esc and Tab are handled at the document, not on the panel: the panel-level
@@ -76,19 +76,21 @@ function onKeydown(e: KeyboardEvent) {
 
 // Focus lands on Cancel, never on the destructive button: a stray Return must
 // not be the thing that stops a bulk ingest. On close it goes back to the
-// control that opened the dialog.
+// control that opened the dialog, or to the row after the one that is gone.
 watch(
   () => props.open,
   async (open) => {
     if (open) {
-      opener = document.activeElement as HTMLElement | null
+      opener = placeOf(document.activeElement)
       document.addEventListener('keydown', onKeydown)
       await nextTick()
       cancelRef.value?.focus()
     } else {
       document.removeEventListener('keydown', onKeydown)
-      opener?.focus?.()
+      const back = opener
       opener = null
+      await nextTick()
+      back?.restore()
     }
   },
   { immediate: true },

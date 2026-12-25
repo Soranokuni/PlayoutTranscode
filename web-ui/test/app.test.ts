@@ -219,6 +219,33 @@ it('shows a pause of another tab, and an unknown failure code as it is', async (
   expect(button('Συνέχισε')).toBeTruthy()
 })
 
+it('keeps the focus in the list when a row goes away', async () => {
+  await mountApp({
+    'GET /api/jobs': [job(1, 'Pending'), job(2, 'Pending'), job(3, 'Pending')],
+    'GET /api/queue': { order: ['job-1', 'job-2', 'job-3'] },
+    'POST /api/jobs/job-2/cancel': { success: true },
+    'GET /api/assets': [asset(1), asset(2)],
+    'POST /api/assets/uuid-2/trash': { success: true },
+    'GET /api/assets/uuid-2': () => ({ status: 404 }),
+  })
+  const cancel = button('Βγάλε το «2.mov» από την ουρά')
+  cancel.focus()
+  cancel.click()
+  FakeEvents.last.say('job_removed', { ids: ['job-2'] })
+  await settle()
+  expect(document.activeElement).toBe(button('Βγάλε το «3.mov» από την ουρά'))
+
+  const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 2'))!
+  const bin = button('Στον κάδο', row)
+  bin.focus()
+  bin.click()
+  await settle()
+  button('Στον κάδο', document.querySelector('.dialog')!).click()
+  await settle()
+  expect(document.querySelector('tbody')?.textContent).not.toContain('clip 2')
+  expect(document.activeElement).toBe(button('Στον κάδο', document.querySelector('tbody tr')!))
+})
+
 it('changes language at once, without asking the service for anything', async () => {
   await mountApp()
   calls.length = 0

@@ -1,5 +1,5 @@
 <template>
-  <section class="card" :aria-label="t('queue.title')">
+  <section ref="root" class="card" :aria-label="t('queue.title')">
     <div class="card-head">
       <h2>{{ t('queue.title') }}<span class="count">{{ active }}</span></h2>
       <span class="push" />
@@ -20,7 +20,7 @@
     <p v-if="!active" class="empty">{{ t('queue.empty') }}</p>
 
     <ul class="rows">
-      <li v-for="job in processing" :key="job.id" class="row">
+      <li v-for="job in processing" :key="job.id" :data-row="job.id" class="row">
         <div class="line">
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
           <span v-if="attempt(job)" class="chip tone-warn">{{ attempt(job) }}</span>
@@ -52,7 +52,7 @@
         <p class="muted small num">{{ facts(job) }}</p>
       </li>
 
-      <li v-for="job in queued" :key="job.id" class="row line">
+      <li v-for="job in queued" :key="job.id" :data-row="job.id" class="row line">
         <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
         <span v-if="attempt(job)" class="chip tone-warn">{{ attempt(job) }}</span>
         <span :class="['chip', { 'tone-busy': job.priority === 'now' }]">{{ waits(job) }}</span>
@@ -92,7 +92,7 @@
         </button>
       </li>
 
-      <li v-for="{ job, why } in failed" :key="job.id" class="row bad">
+      <li v-for="{ job, why } in failed" :key="job.id" :data-row="job.id" class="row bad">
         <div class="line">
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
           <span class="chip tone-bad" :title="job.error_category">{{ why.label }}</span>
@@ -133,7 +133,7 @@
       <h3>{{ t('queue.heldTitle') }}</h3>
       <p class="muted small">{{ t('queue.heldBody') }}</p>
       <ul class="rows">
-        <li v-for="job in held" :key="job.id" class="row line">
+        <li v-for="job in held" :key="job.id" :data-row="job.id" class="row line">
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
           <span class="muted small">{{ when(job.finished_at) }}</span>
           <span class="push" />
@@ -161,7 +161,7 @@
     <details v-if="history.length" class="history">
       <summary>{{ t('queue.history', { n: history.length }) }}</summary>
       <ul class="rows">
-        <li v-for="job in historyPage" :key="job.id" class="row line">
+        <li v-for="job in historyPage" :key="job.id" :data-row="job.id" class="row line">
           <span :class="['chip', job.state === 'Cancelled' ? '' : job.phase === 'skipped' ? 'tone-busy' : 'tone-ok']">
             {{ outcome(job) }}
           </span>
@@ -205,10 +205,14 @@ import { isKey, t } from '../i18n'
 import { clock, fileName, number, stage, when } from '../lib/format'
 import { describeErrorCategory } from '../lib/errorCategories'
 import { useActions } from '../composables/useActions'
+import { useKeptFocus } from '../composables/useKeptFocus'
 import { useStream, type JobPriority, type JobRecord } from '../composables/useEventStream'
 
 const { jobs, fetchQueueOrder } = useStream()
 const { paused, retryingAll, setPriority, retry, cancel, dismiss, clearFailed, askRetryAll } = useActions()
+
+const root = ref<HTMLElement | null>(null)
+useKeptFocus(root)
 
 const RANK: Record<JobPriority, number> = { now: 0, high: 1, normal: 2, low: 3 }
 const rank = (job: JobRecord) => RANK[job.priority ?? 'normal']

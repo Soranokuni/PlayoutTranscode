@@ -1,5 +1,5 @@
 <template>
-  <section class="card" :aria-label="t('lib.title')">
+  <section ref="root" class="card" :aria-label="t('lib.title')">
     <div class="card-head">
       <h2>{{ t('lib.title') }}</h2>
       <SegControl v-model="filter" :label="t('lib.status')" :options="filters" />
@@ -23,11 +23,11 @@
             <th>{{ t('lib.rating') }}</th>
             <th>{{ t('lib.folder') }}</th>
             <th>{{ t('lib.path') }}</th>
-            <th><span class="sr">{{ t('lib.actions') }}</span></th>
+            <th class="acts"><span class="sr">{{ t('lib.actions') }}</span></th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="a in visible" :key="a.uuid">
+          <tr v-for="a in visible" :key="a.uuid" :data-row="a.uuid">
             <td class="cut name" :title="label(a)">{{ label(a) }}</td>
             <td class="states">
               <span :class="['chip', TONE[a.status]]">{{ status(a.status) }}</span>
@@ -96,11 +96,15 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import SegControl from './ui/SegControl.vue'
 import { isKey, t } from '../i18n'
-import { clock, fileName } from '../lib/format'
+import { clock, fileName, plain } from '../lib/format'
 import { toast } from '../lib/toast'
+import { useKeptFocus } from '../composables/useKeptFocus'
 import { useStream, type AssetRecord } from '../composables/useEventStream'
 
 const { assets, trashAsset, purgeAsset, clearAssetVerdict, refreshAsset } = useStream()
+
+const root = ref<HTMLElement | null>(null)
+useKeptFocus(root)
 
 const TONE: Record<string, string> = {
   ready: 'tone-ok',
@@ -128,7 +132,7 @@ const search = ref('')
 let searchTimer = 0
 watch(typed, (value) => {
   window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => (search.value = value.trim().toLowerCase()), 250)
+  searchTimer = window.setTimeout(() => (search.value = plain(value.trim())), 250)
 })
 onUnmounted(() => window.clearTimeout(searchTimer))
 
@@ -145,12 +149,13 @@ const filters = computed(() => [
   { value: 'processing' as Filter, label: t('lib.processing'), count: counts.value.processing },
 ])
 
+/** Made once for a list, and only when somebody searches. */
+const searchable = computed(() => new Map(assets.value.map((a) => [a.uuid, plain(`${a.display_name}\n${a.current_path}`)])))
 const found = computed(() => {
   const q = search.value
   return assets.value.filter(
     (a) =>
-      (filter.value === 'all' || a.status === filter.value) &&
-      (!q || a.display_name?.toLowerCase().includes(q) || a.current_path?.toLowerCase().includes(q)),
+      (filter.value === 'all' || a.status === filter.value) && (!q || searchable.value.get(a.uuid)?.includes(q)),
   )
 })
 
@@ -241,6 +246,17 @@ async function runPending() {
 .path {
   max-width: 220px;
 }
+@media (max-width: 1280px) {
+  .name {
+    max-width: 215px;
+  }
+  .folder {
+    max-width: 120px;
+  }
+  .path {
+    max-width: 105px;
+  }
+}
 .states .chip {
   margin: 1px var(--space-1) 1px 0;
 }
@@ -271,6 +287,8 @@ async function runPending() {
 }
 .sr {
   position: absolute;
+  width: 1px;
+  overflow: hidden;
   clip-path: inset(50%);
 }
 </style>

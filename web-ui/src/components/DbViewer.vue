@@ -38,7 +38,7 @@
               <th>{{ t('db.colMezz') }}</th>
               <th>{{ t('db.colKeys') }}</th>
               <th>{{ t('db.colSidecar') }}</th>
-              <th />
+              <th class="acts" />
             </tr>
           </thead>
           <tbody>
@@ -48,7 +48,7 @@
             <tr v-for="a in clips.rows.value" :key="a.uuid">
               <td>
                 <b class="cut wide" :title="a.display_name">{{ a.display_name || t('db.untitled') }}</b>
-                <span class="mono small muted">{{ a.uuid }}</span>
+                <span class="mono small muted cut wide" :title="a.uuid">{{ a.uuid }}</span>
               </td>
               <td class="cut" :title="a.virtual_folder">{{ a.virtual_folder }}</td>
               <td>{{ t(a.is_subclip ? 'db.subclip' : 'db.master') }}</td>
@@ -131,7 +131,7 @@
               <th>{{ t('db.colWhen') }}</th>
               <th>{{ t('db.colSpeed') }}</th>
               <th>{{ t('db.colError') }}</th>
-              <th />
+              <th class="acts" />
             </tr>
           </thead>
           <tbody>
@@ -528,6 +528,14 @@ const openJob = (id: string) =>
 }
 td.cut {
   max-width: 160px;
+}
+@media (max-width: 1280px) {
+  .wide {
+    max-width: 150px;
+  }
+  td.cut {
+    max-width: 90px;
+  }
 }
 .nowrap {
   white-space: nowrap;

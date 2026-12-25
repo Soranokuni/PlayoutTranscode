@@ -15,7 +15,7 @@
         </button>
       </template>
     </nav>
-    <div ref="body" class="body">
+    <div ref="body" class="body" tabindex="-1">
       <div :class="['stack', { wide: !isForm }]">
         <component :is="PARTS[section]" />
       </div>
@@ -26,8 +26,8 @@
         {{ t(dirty ? 'settings.dirty' : 'settings.clean') }}
       </span>
       <span class="push" />
-      <button v-if="dirty" class="btn btn--ghost" :disabled="saving" @click="discard">{{ t('settings.discard') }}</button>
-      <button class="btn btn--primary" :disabled="saving || !dirty" :title="t('settings.saveKey')" @click="save">
+      <button v-if="dirty" class="btn btn--ghost" :disabled="saving" @click="stay(discard)">{{ t('settings.discard') }}</button>
+      <button class="btn btn--primary" :disabled="saving || !dirty" :title="t('settings.saveKey')" @click="stay(save)">
         <AppIcon name="save" />{{ t(saving ? 'settings.saving' : 'settings.save') }}
       </button>
     </footer>
@@ -35,7 +35,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import AppIcon from '../components/ui/AppIcon.vue'
 import FoldersSection from '../components/settings/FoldersSection.vue'
 import LogSection from '../components/settings/LogSection.vue'
@@ -70,6 +70,13 @@ const isForm = computed(() => props.section === 'folders' || props.section === '
 
 const body = ref<HTMLElement | null>(null)
 watch(() => props.section, () => body.value?.scrollTo(0, 0))
+
+/** Both buttons go away when they have done their work, and the focus with them. */
+async function stay(work: () => unknown) {
+  await work()
+  await nextTick()
+  if (!document.activeElement || document.activeElement === document.body) body.value?.focus({ preventScroll: true })
+}
 
 function onKey(e: KeyboardEvent) {
   if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyS') return
@@ -123,6 +130,9 @@ nav button.is-active {
   min-width: 0;
   overflow: auto;
   padding: var(--space-4);
+}
+.body:focus {
+  outline: none;
 }
 .stack {
   display: flex;

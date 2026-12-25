@@ -112,10 +112,7 @@ input[type='range'] {
   line-height: var(--lh-body);
 }
 .warn-text {
-  color: var(--status-warning);
-}
-.light-theme .warn-text {
-  color: var(--accent-orange);
+  color: color-mix(in srgb, var(--status-warning) 85%, var(--text-primary));
 }
 .empty {
   padding: var(--space-6) 0;
@@ -172,6 +169,9 @@ input[type='range'] {
   font-style: normal;
   font-weight: var(--fw-medium);
   opacity: 0.8;
+}
+.seg .is-active em {
+  opacity: 1;
 }
 
 .chip {
@@ -265,8 +265,15 @@ input[type='range'] {
   position: sticky;
   right: 0;
   background: var(--surface-panel);
+  /* A border of a collapsed table stays behind when the cell is pinned. */
+  box-shadow: -1px 0 0 var(--border-subtle);
   text-align: right;
   white-space: nowrap;
+}
+[data-row]:focus,
+.card:focus,
+main:focus {
+  outline: none;
 }
 
 .spin {

@@ -41,7 +41,8 @@ function act(x: Toast) {
 .toasts {
   position: fixed;
   right: var(--space-4);
-  bottom: var(--space-4);
+  /* Above the bar that saves the settings. */
+  bottom: 64px;
   z-index: var(--z-toast);
   display: flex;
   flex-direction: column;

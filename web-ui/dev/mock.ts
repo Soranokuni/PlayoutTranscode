@@ -280,7 +280,7 @@ export function mockService(): Plugin {
     if (a === 'db') {
       if (b === 'overview') {
         const n = (list: Json[], key: string, value: string) => list.filter((x) => x[key] === value).length
-        return [200, { total_assets: w.assets.length, master_clips: w.assets.length - 1, subclips: 1, trashed_assets: w.bin.length, ready_assets: n(w.assets, 'status', 'ready'), total_jobs: w.jobs.length, completed_jobs: n(w.jobs, 'state', 'Completed'), failed_jobs: n(w.jobs, 'state', 'Failed'), db_size_bytes: 7_340_032, wal_mode: true }]
+        return [200, { total_assets: w.assets.length, master_clips: Math.max(0, w.assets.length - 1), subclips: Math.min(1, w.assets.length), trashed_assets: w.bin.length, ready_assets: n(w.assets, 'status', 'ready'), total_jobs: w.jobs.length, completed_jobs: n(w.jobs, 'state', 'Completed'), failed_jobs: n(w.jobs, 'state', 'Failed'), db_size_bytes: 7_340_032, wal_mode: true }]
       }
       if (b === 'folders') return [200, ['/', '/Spots', '/Ταινίες'].map((f, i) => ({ virtual_folder: f, color: i ? '#3b82f6' : null, asset_count: 20, ready_count: 18, trashed_count: i }))]
       if (b === 'schema') return [200, [{ table_name: 'media_assets', row_count: w.assets.length, columns: [{ cid: 0, name: 'uuid', col_type: 'TEXT', not_null: true, is_pk: true }, { cid: 1, name: 'status', col_type: 'TEXT', not_null: false, is_pk: false }] }]]
