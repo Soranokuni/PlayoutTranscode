@@ -51,6 +51,10 @@ written from this list.
 - Web UI, ingest queue: **Pause queue** lets what runs finish and starts no other file. It stays paused after
   a restart, and an amber line on every tab says since when, with **Resume** next to it. A waiting file can be
   given a high or low priority, and **Now** makes it the next one, also while the queue is paused.
+- A file that was cut without re-encoding can hold a few more frames than its container says. Such a file
+  used to end as `error` with `duration_delta_exceeded`, although nothing was wrong with it. Now the service
+  looks where the picture really ends. For one that failed before the upgrade, press **Try again** in the
+  library. An output shorter than the container says still fails.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

@@ -681,6 +681,45 @@ pub fn ffmpeg_caps(tools: &ToolPaths) -> FfmpegCaps {
     caps
 }
 
+/// Where the picture of a source really ends, in seconds from its start.
+///
+/// The duration in the container is what the file says about itself. A cut made
+/// without re-encoding can leave the last frames out of it although they are in
+/// the file and ffmpeg decodes them. Reads the packets of the last seconds only.
+pub fn video_end_secs(tools: &ToolPaths, input_path: &Path, container_secs: f64) -> Option<f64> {
+    let ask = |args: &[&str]| -> Option<String> {
+        let mut command = Command::new(&tools.ffprobe);
+        command.args(["-v", "quiet", "-of", "csv=p=0"]).args(args).arg(input_path);
+        #[cfg(target_os = "windows")]
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        let out = crate::child::output_with_timeout(&mut command, PROBE_TIMEOUT).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    // A transport stream can start hours into its own clock.
+    let start = ask(&["-show_entries", "format=start_time"])?
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0);
+    let from = format!("{:.3}%", start + (container_secs - 10.0).max(0.0));
+    let packets = ask(&[
+        "-select_streams", "v:0", "-read_intervals", &from,
+        "-show_entries", "packet=pts_time,duration_time",
+    ])?;
+    last_packet_end(&packets).map(|end| end - start)
+}
+
+/// The latest end in `pts,duration` lines. They come in decoding order, so the
+/// last line is not the last frame.
+fn last_packet_end(packets: &str) -> Option<f64> {
+    packets
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(|f| f.trim().parse::<f64>().ok());
+            Some(fields.next()?? + fields.next().flatten().unwrap_or(0.0))
+        })
+        .reduce(f64::max)
+}
+
 fn resolve_duration(parsed: &FfprobeOutput) -> f64 {
     let vstream = parsed.streams.iter().find(|s| s.codec_type == "video");
 
@@ -1095,6 +1134,15 @@ impl ProbeData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Packets come in decoding order: the last line is not the last picture.
+    #[test]
+    fn the_picture_ends_where_its_latest_packet_does() {
+        let b_frames = "300.000000,0.040000\n300.160000,0.040000\r\n300.080000,0.040000,\n300.120000,N/A\n";
+        assert!((last_packet_end(b_frames).unwrap() - 300.2).abs() < 1e-6);
+        assert_eq!(last_packet_end("N/A,0.04\n\n"), None);
+        assert_eq!(last_packet_end("12.5\n"), Some(12.5));
+    }
 
     /// The manifest is what a person checks a build against by hand, and it had
     /// drifted from the rules above.

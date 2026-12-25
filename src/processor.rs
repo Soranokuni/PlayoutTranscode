@@ -2234,15 +2234,26 @@ fn process_file_inner(
             let closed_gop_ok = verify_closed_gop(&keyframe_offsets, gop_frames, fps);
             let faststart_ok = verify_faststart(&result.output_path);
 
+            let validation_policy = config.effective_validation_policy();
+            let judged_source = source_with_its_real_end(
+                &probe_data,
+                duration_ms,
+                validation_policy.max_duration_delta_ms,
+                || probe::video_end_secs(tools, input_path, probe_data.duration_secs),
+            );
+            // Again: that look may have been cut short too.
+            if stop_now() {
+                return;
+            }
             let qc_report = run_qc_evaluation(
                 &output_probe,
-                &probe_data,
+                &judged_source,
                 closed_gop_ok,
                 faststart_ok,
                 keyframe_scan_failed,
                 measured_loudness.as_ref(),
                 &audio_policy,
-                &config.effective_validation_policy(),
+                &validation_policy,
             );
 
             let mezzanine_ok = qc_report.passed;
@@ -2894,6 +2905,34 @@ fn probe_with_retry(
     } else {
         Err(last_err)
     }
+}
+
+/// The source as the length check judges it. An output that is longer than the
+/// source's container says is not wrong when the source really has that picture,
+/// so then, and only then, the end is looked for in the file. It never makes the
+/// source shorter: an output that lost its end still fails.
+fn source_with_its_real_end<'a>(
+    source: &'a probe::ProbeData,
+    output_ms: i64,
+    tolerance_ms: i64,
+    look: impl FnOnce() -> Option<f64>,
+) -> std::borrow::Cow<'a, probe::ProbeData> {
+    let said_ms = (source.duration_secs * 1000.0).round() as i64;
+    if said_ms > 0 && output_ms - said_ms > tolerance_ms {
+        if let Some(end) = look().filter(|end| *end > source.duration_secs) {
+            tracing::info!(
+                "{}: the container says {:.3} s, its picture ends at {:.3} s",
+                source.input_path,
+                source.duration_secs,
+                end
+            );
+            return std::borrow::Cow::Owned(probe::ProbeData {
+                duration_secs: end,
+                ..source.clone()
+            });
+        }
+    }
+    std::borrow::Cow::Borrowed(source)
 }
 
 /// Evaluate the encoded mezzanine against the operator's validation policy
@@ -4988,6 +5027,31 @@ mod tests {
         };
         assert!(qc(true, true, 44100, false, &p).passed);
         assert!(!qc(false, true, 44100, false, &p).passed);
+    }
+
+    /// A cut made without re-encoding can hold more picture than its container
+    /// says. The output has all of it, and used to fail for that.
+    #[test]
+    fn an_output_longer_than_the_container_says_is_compared_with_the_picture() {
+        let policy = config::ValidationPolicy::default(); // 80 ms
+        let src = probe_at(300.08, 48000);
+        let judge = |out: f64, look: &dyn Fn() -> Option<f64>| {
+            let out_ms = (out * 1000.0).round() as i64;
+            let judged = source_with_its_real_end(&src, out_ms, policy.max_duration_delta_ms, look);
+            run_qc_evaluation(
+                &probe_at(out, 48000), &judged, true, true, false, None,
+                &config::AudioPolicy::default(), &policy,
+            )
+            .passed
+        };
+        assert!(judge(300.2, &|| Some(300.2)), "the source has that picture");
+        assert!(!judge(300.2, &|| None), "nobody could tell");
+        assert!(!judge(300.2, &|| Some(300.08)), "it does not");
+        assert!(!judge(301.0, &|| Some(300.2)), "it has less than that");
+        // A short output is never excused, and the file is not even read.
+        let unread = || -> Option<f64> { panic!("not to be asked") };
+        assert!(!judge(299.0, &unread));
+        assert!(judge(300.12, &unread), "within the tolerance");
     }
 
     #[test]
