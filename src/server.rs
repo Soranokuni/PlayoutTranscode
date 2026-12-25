@@ -305,6 +305,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/host-hint/release", post(post_release_host_hint))
         .route("/previews/start", post(post_start_previews))
         .route("/previews/stop", post(post_stop_previews))
+        .route("/hardware-test", get(get_hardware_test).post(post_hardware_test))
         .route("/diagnostics", get(get_diagnostics))
         .route("/db/overview", get(get_db_overview_handler))
         .route("/db/assets", get(get_db_assets_handler))
@@ -2238,6 +2239,8 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "probesize": config.encoding.probesize,
             "analyzeduration": config.encoding.analyzeduration,
             "copy_conforming_video": config.encoding.copy_conforming_video,
+            "hardware_encoder": config.encoding.hardware_encoder,
+            "hardware_without_aether": config.encoding.hardware_without_aether,
             // Read-only derived values for the config UI:
             "effective_threads_per_encode": per_encode_threads,
             "effective_total_threads": total_threads,
@@ -3348,6 +3351,63 @@ fn catch_up(state: &ServerState, on: bool) -> Response {
             (StatusCode::CONFLICT, Json(serde_json::json!({ "success": false, "error": error }))).into_response()
         }
     }
+}
+
+/// `GET /api/v2/hardware-test`: which card may encode what, and what its test
+/// found.
+async fn get_hardware_test(State(state): State<ServerState>) -> Response {
+    let config = state.config.lock().clone();
+    let free = state.service_handle.card_is_free(config.encoding.hardware_without_aether)();
+    let read = move || {
+        let tools = crate::bootstrap::ensure_toolchain().ok();
+        crate::card::status(&crate::card::kept(), tools.as_ref(), &config, free)
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "internal_error" }))).into_response(),
+    }
+}
+
+/// `POST /api/v2/hardware-test`: tests the card of the settings against libx264,
+/// with the newest films of this service. Answers at once; the GET says when it
+/// is over.
+async fn post_hardware_test(State(state): State<ServerState>) -> Response {
+    let refuse = |error: &str| (StatusCode::CONFLICT, Json(serde_json::json!({ "success": false, "error": error }))).into_response();
+    let config = state.config.lock().clone();
+    if config.encoding.hardware_encoder.is_off() {
+        return refuse("hardware_off");
+    }
+    let free = state.service_handle.card_is_free(config.encoding.hardware_without_aether);
+    if !free() {
+        return refuse("maybe_on_air");
+    }
+    let films = match db::newest_films(&state.pool, 30).await {
+        Ok(films) => films,
+        Err(e) => {
+            tracing::error!("Could not read the films for the hardware test: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "internal_error" }))).into_response();
+        }
+    };
+    let Some(turn) = crate::card::turn() else { return refuse("already_running") };
+    let handle = state.service_handle.clone();
+    // Not on the runtime: its end would wait for minutes of encoding. FFmpeg
+    // ends with the service.
+    std::thread::spawn(move || {
+        let _turn = turn;
+        let card = config.encoding.hardware_encoder.name();
+        let said = crate::bootstrap::ensure_toolchain()
+            .and_then(|tools| crate::card::test(&crate::card::kept(), &tools, &config, &films, free));
+        match said {
+            Ok(all) => {
+                for v in all {
+                    let result = v.why.map_or_else(|| "passed".to_string(), |why| format!("failed: {why}"));
+                    handle.add_log("info", &format!("{card} test, profile {}: {result}", v.profile));
+                }
+            }
+            Err(why) => handle.add_log("warn", &format!("{card} test: {why}")),
+        }
+    });
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "success": true }))).into_response()
 }
 
 /// The operator's "Full speed" button, for when Aether went away without saying

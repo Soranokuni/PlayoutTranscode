@@ -1069,22 +1069,33 @@ impl EncodingProfile {
         args.extend_from_slice(&[
             "-f".to_string(),
             "mp4".to_string(),
-            "-c:v".to_string(),
-            "libx264".to_string(),
-            "-preset".to_string(),
-            config.encoding.preset.clone(),
-            "-crf".to_string(),
-            profile_cfg.crf.to_string(),
-            "-maxrate".to_string(),
-            profile_cfg.maxrate.clone(),
-            "-bufsize".to_string(),
-            profile_cfg.bufsize.clone(),
+        ]);
+        let on_card = !source.card.is_off();
+        if on_card {
+            args.extend(source.card.args(&profile_cfg));
+        } else {
+            args.extend_from_slice(&[
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                config.encoding.preset.clone(),
+                "-crf".to_string(),
+                profile_cfg.crf.to_string(),
+                "-maxrate".to_string(),
+                profile_cfg.maxrate.clone(),
+                "-bufsize".to_string(),
+                profile_cfg.bufsize.clone(),
+            ]);
+        }
+        args.extend_from_slice(&[
             "-profile:v".to_string(),
             self.profile_h264.to_string(),
             "-level".to_string(),
-            self.level_h264.to_string(),
+            // QSV reads the number of the standard, the others both.
+            if on_card { self.level_h264.replace('.', "") } else { self.level_h264.to_string() },
             "-pix_fmt".to_string(),
-            "yuv420p".to_string(),
+            // The one layout that all of them take.
+            if on_card { "nv12".to_string() } else { "yuv420p".to_string() },
             "-r".to_string(),
             format!("{}/{}", fps_num, fps_den),
         ]);
@@ -1100,9 +1111,16 @@ impl EncodingProfile {
             "tv".to_string(),
         ]);
 
+        args.extend_from_slice(&["-g".to_string(), gop_frames.to_string()]);
+        if on_card {
+            args.extend(["-movflags", "+faststart", "-threads"].map(String::from));
+            args.push(per_encode_threads.to_string());
+            args.extend(audio_args(config, source, audio_policy, measured_loudness));
+            args.extend(["-max_muxing_queue_size", "4096", output_path].map(String::from));
+            return Ok(args);
+        }
+
         args.extend_from_slice(&[
-            "-g".to_string(),
-            gop_frames.to_string(),
             "-keyint_min".to_string(),
             gop_frames.to_string(),
             "-sc_threshold".to_string(),

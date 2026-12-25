@@ -490,6 +490,8 @@ impl Default for EncodingConfig {
             probesize: default_probesize(),
             analyzeduration: default_analyzeduration(),
             copy_conforming_video: false,
+            hardware_encoder: Default::default(),
+            hardware_without_aether: false,
         }
     }
 }
@@ -521,6 +523,14 @@ pub struct EncodingConfig {
     /// these, and a new key would encode every failed file once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copy_conforming_video: bool,
+    /// The graphics card that may encode, where it passed the test of
+    /// `card.rs` on this computer. Left out while off, like the one above.
+    #[serde(default, skip_serializing_if = "crate::card::Card::is_off")]
+    pub hardware_encoder: crate::card::Card,
+    /// Use it as well where no Aether ever reported to this service. Only for a
+    /// computer without CasparCG: nobody would say that it is on air.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hardware_without_aether: bool,
 }
 
 /// `medium`, chosen in slice 6a over `slow`. Measured on five station clips
@@ -1173,6 +1183,8 @@ impl Default for AppConfig {
                 probesize: "500M".into(),
                 analyzeduration: "500M".into(),
                 copy_conforming_video: false,
+                hardware_encoder: Default::default(),
+                hardware_without_aether: false,
             },
             profile_a: ProfileConfig::profile_a_default(),
             profile_b: ProfileConfig::profile_b_default(),
@@ -1323,6 +1335,8 @@ impl AppConfig {
                     "probesize",
                     "analyzeduration",
                     "copy_conforming_video",
+                    "hardware_encoder",
+                    "hardware_without_aether",
                 ],
             ),
             ("profile_a", &["enabled", "crf", "maxrate", "bufsize"]),

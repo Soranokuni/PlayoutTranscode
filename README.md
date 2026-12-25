@@ -313,6 +313,14 @@ analyzeduration = "500M"
 # or 1080i50 H.264 with closed 2 s GOPs, compared frame by frame afterwards. In
 # any doubt it is encoded. The sound is always made again.
 copy_conforming_video = false
+# A graphics card for the encode: "off", "nvenc", "qsv" or "amf". It is used for
+# 25p only, only after POST /api/v2/hardware-test passed on this computer, and
+# never while Aether is on air or cannot say. Otherwise, and whenever the card
+# fails, libx264 does the work.
+hardware_encoder = "off"
+# Also where no Aether ever reported to this service. Only for a computer that
+# has no CasparCG.
+hardware_without_aether = false
 
 # One section per broadcast profile. The profile is chosen automatically from
 # the source probe; these set its rate control.
