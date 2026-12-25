@@ -3192,6 +3192,14 @@ async fn purge_asset(
                         }
                     }
 
+                    let media = media_path.clone();
+                    let texts = tokio::task::spawn_blocking(move || crate::subtitles::remove(&media)).await;
+                    if let Err(e) = texts.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+                        let msg = format!("Failed to delete the subtitles of '{}': {}", path, e);
+                        tracing::warn!("{}", msg);
+                        cleanup_failures.push(msg);
+                    }
+
                     // Also cleanup legacy adjacent sidecar if distinct from sidecar_path
                     let legacy_sidecar = media_path.with_extension("uuid.json");
                     if legacy_sidecar != sidecar_path

@@ -40,6 +40,7 @@ pub mod profiles;
 pub mod replace;
 pub mod server;
 pub mod service_handle;
+pub mod subtitles;
 pub mod upload;
 pub mod watcher;
 

@@ -982,6 +982,8 @@ export const en: Record<keyof typeof el, string> = {
   'qc.output_audio_channels_mismatch.hint': 'Try again. If it happens again, see the Events in the settings.',
   'qc.subtitles_dropped': 'It had subtitles that did not come along.',
   'qc.subtitles_dropped.hint': 'It plays as usual, without them. If they are needed, export it with the subtitles in the picture.',
+  'qc.subtitles_saved': 'The subtitles were kept in an .srt file.',
+  'qc.subtitles_saved.hint': 'They are not shown on air. They are in the sidecars folder, under the name of the file.',
   'qc.captions_broken': 'The captions inside the signal are not whole any more.',
   'qc.captions_broken.hint': 'It plays as usual. If they are needed, export it with the subtitles in the picture.',
   'qc.captions_kept': 'The captions inside the signal are still in the file.',

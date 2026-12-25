@@ -856,7 +856,8 @@ pub fn start_processing_loop(
                 }
             }
 
-            let orphan_cleaned = crate::processor::cleanup_orphan_staging_files(&target.join("videos"), 1800);
+            let orphan_cleaned = crate::processor::cleanup_orphan_staging_files(&target.join("videos"), 1800)
+                + crate::subtitles::sweep(&target.join("sidecars"), 1800);
             if orphan_cleaned > 0 {
                 handle_for_thread.add_log(
                     "info",

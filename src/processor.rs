@@ -1,4 +1,4 @@
-use crate::{bootstrap, captions, card, config, conform, db, encoder, fingerprint, identity, jobs, probe, profiles};
+use crate::{bootstrap, captions, card, config, conform, db, encoder, fingerprint, identity, jobs, probe, profiles, subtitles};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -2039,6 +2039,8 @@ fn process_file_inner(
     // at 1 here meant a job that kept taking the service down was re-queued
     // for ever and never reached "attempts exhausted".
     let mut attempt = (job.attempt as usize).clamp(1, max_attempts);
+    // Its files are deleted on every way out but the good one.
+    let mut texts: Option<subtitles::Saved> = None;
     let mut last_error;
 
     // A picture that was kept and should not have been costs time and no
@@ -2499,7 +2501,13 @@ fn process_file_inner(
                 by_card = Some(Err(why));
                 continue;
             }
-            let all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path);
+            let texts = texts.get_or_insert_with(|| {
+                subtitles::save(tools, config, &probe_data, input_path, &final_output_path, &metadata_uuid)
+            });
+            if stop_now() {
+                return Processed::Done;
+            }
+            let mut all_lost = captions::findings(tools, &probe_data, input_path, &staged_output_path, texts);
             // As above: what a stop cut short is not a finding.
             if stop_now() {
                 return Processed::Done;
@@ -2530,6 +2538,15 @@ fn process_file_inner(
                     ..identity::ValidationFinding::info("not_encoded_on_card", "The picture was encoded with libx264 and not on the graphics card")
                 },
             }));
+            // As late as can be: nothing would remove them after a crash.
+            captions::add_dropped(&mut all_lost, texts.place(&final_output_path));
+            let kept_texts = texts.labels();
+            if !kept_texts.is_empty() {
+                qc_report.findings.push(identity::ValidationFinding {
+                    measured: Some(kept_texts.join(", ")),
+                    ..identity::ValidationFinding::info("subtitles_saved", "The text subtitles of the source are in .srt files among the sidecars")
+                });
+            }
             for lost in all_lost {
                 qc_report.warnings_count += usize::from(lost.severity == identity::Severity::Warning);
                 qc_report.findings.push(lost);
@@ -2845,6 +2862,8 @@ fn process_file_inner(
                 );
                 return Processed::Done;
             }
+
+            std::mem::take(texts).keep();
 
             let _ = queue.transition(
                 &job.id,
@@ -3685,6 +3704,13 @@ pub fn check_disk_space(target_dir: &Path, min_bytes_required: u64) -> Result<()
 }
 
 pub fn cleanup_orphan_staging_files(target_dir: &Path, max_age_secs: u64) -> usize {
+    remove_old_files(target_dir, max_age_secs, |path, filename| {
+        crate::watcher::is_temp_file_name(path) || filename.starts_with(".tmp_") || filename.ends_with(".tmp_json")
+    })
+}
+
+/// Only what `is_debris` says of a path and its name.
+pub fn remove_old_files(target_dir: &Path, max_age_secs: u64, is_debris: impl Fn(&Path, &str) -> bool) -> usize {
     let mut removed = 0;
     let Ok(entries) = std::fs::read_dir(target_dir) else {
         return 0;
@@ -3695,10 +3721,7 @@ pub fn cleanup_orphan_staging_files(target_dir: &Path, max_age_secs: u64) -> usi
         let path = entry.path();
         if path.is_file() {
             let filename = path.file_name().unwrap_or_default().to_string_lossy();
-            if crate::watcher::is_temp_file_name(&path)
-                || filename.starts_with(".tmp_")
-                || filename.ends_with(".tmp_json")
-            {
+            if is_debris(&path, &filename) {
                 if let Ok(metadata) = entry.metadata() {
                     if let Ok(modified) = metadata.modified() {
                         if let Ok(age) = now.duration_since(modified) {
@@ -5114,6 +5137,7 @@ mod tests {
                {"codec_type":"subtitle","codec_name":"dvb_teletext","tags":{"language":"ell"}},
                {"codec_type":"subtitle","codec_name":"dvb_teletext","tags":{"language":"ell"}},
                {"codec_type":"subtitle","codec_name":"dvb_subtitle","tags":{"LANGUAGE":"und"}},
+               {"codec_type":"subtitle","codec_name":"subrip"},
                {"codec_type":"subtitle"}]"#,
         );
         std::fs::write(&probe, with).unwrap();
@@ -5123,11 +5147,61 @@ mod tests {
         let report: identity::QcReport = serde_json::from_str(&report).unwrap();
         let lost = report.findings.iter().find(|f| f.code == "subtitles_dropped").expect("it is said");
         assert_eq!((status.as_str(), report.passed, lost.severity), ("ready", true, identity::Severity::Warning));
-        assert_eq!(lost.measured.as_deref(), Some("?, DVB, Teletext (ell)"));
+        assert_eq!(lost.measured.as_deref(), Some("?, DVB, SRT, Teletext (ell)"), "nor could the text be saved");
         assert_eq!(report.warnings_count, report.findings.iter().filter(|f| f.severity == identity::Severity::Warning).count());
         assert!(warnings.contains("subtitles_dropped"), "{warnings}");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Beside the sidecar if the film is published, and nowhere if not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
+    async fn text_subtitles_are_saved_with_the_film_or_not_at_all() {
+        let bin = std::path::PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
+        let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let tools = bootstrap::ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
+        for published in [true, false] {
+            let (queue, pool, mut cfg, root) = adoption_fixture("texts").await;
+            cfg.encoding.preset = "ultrafast".into();
+            cfg.audio_policy = Some(config::AudioPolicy { mode: config::AudioMode::AnalyzeOnly, ..cfg.effective_audio_policy() });
+            let text = root.join("in.srt");
+            std::fs::write(&text, "1\n00:00:00,500 --> 00:00:01,500\nΚαλημέρα\n").unwrap();
+            let src = Path::new(&cfg.paths.watch_folder).join("clip.mkv");
+            let made = std::process::Command::new(&tools.ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4", "-i"])
+                .arg(&text)
+                .args(["-map", "0", "-map", "1", "-c:v", "libx264", "-preset", "ultrafast", "-c:s", "srt", "-metadata:s:s:0", "language=ell"])
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            if !published {
+                sqlx::raw_sql("CREATE TRIGGER no_more BEFORE UPDATE OF duration_ms ON media_assets BEGIN SELECT RAISE(ABORT, 'full'); END")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let runner = RealTranscodeRunner { alone: std::sync::Arc::new(|| true), card_is_free: std::sync::Arc::new(|| false) };
+            one_job(&queue, &pool, &cfg, tools.clone(), &src, runner, Measurer(Box::new(|| Ok(None)))).await;
+            let sidecars: Vec<_> = walk(&Path::new(&cfg.paths.target_folder).join("sidecars"));
+            let texts: Vec<_> = sidecars.iter().filter(|f| f.extension().is_some_and(|e| e == "srt")).collect();
+            let phase = queue.all().remove(0).phase;
+            if published {
+                assert_eq!((phase, sidecars.len(), texts.len()), (jobs::JobPhase::Completed, 2, 1), "{sidecars:?}");
+                let (path, report): (String, String) =
+                    sqlx::query_as("SELECT current_path, qc_report_json FROM media_assets").fetch_one(&pool).await.unwrap();
+                assert_eq!(subtitles::files_of(Path::new(&path)).unwrap(), [texts[0].clone()]);
+                assert!(texts[0].to_string_lossy().ends_with(".ell.srt"));
+                let report: identity::QcReport = serde_json::from_str(&report).unwrap();
+                let said: Vec<_> = report.findings.iter().filter(|f| f.code.starts_with("subtitles_")).collect();
+                assert_eq!(said.iter().map(|f| (f.code.as_str(), f.measured.as_deref())).collect::<Vec<_>>(), [("subtitles_saved", Some("SRT (ell)"))]);
+            } else {
+                assert_eq!((phase, sidecars), (jobs::JobPhase::Failed, vec![]));
+            }
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5252,20 +5326,7 @@ mod tests {
         let tools = bootstrap::ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
         let made = std::env::temp_dir().join(format!("pt-copy-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&made).unwrap();
-        let film = |name: &str, flip: &str| {
-            let to = made.join(name);
-            let filter = format!("setsar=1,format=yuv420p,{flip}setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709");
-            let ok = std::process::Command::new(&tools.ffmpeg)
-                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=12", "-f", "lavfi", "-i", "sine=d=12:r=48000"])
-                .args(["-vf", &filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "50", "-keyint_min", "50"])
-                .args(["-sc_threshold", "0", "-x264-params", "open-gop=0", "-level", "4.2", "-profile:v", "high", "-bf", "2"])
-                .args(["-video_track_timescale", "1000", "-c:a", "aac", "-movflags", "+faststart"])
-                .arg(&to)
-                .status()
-                .unwrap();
-            assert!(ok.success());
-            to
-        };
+        let film = |name: &str, flip: &str| a_film_of_ours(&tools, made.join(name), flip);
         let (good, other) = (film("good.mp4", ""), film("other.mp4", "hflip,"));
 
         for what in [Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison] {
@@ -5312,6 +5373,21 @@ mod tests {
         std::fs::remove_dir_all(&made).unwrap();
     }
 
+    /// What the service itself would have made, so that its picture can be kept.
+    fn a_film_of_ours(tools: &bootstrap::ToolPaths, to: std::path::PathBuf, flip: &str) -> std::path::PathBuf {
+        let filter = format!("setsar=1,format=yuv420p,{flip}setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709");
+        let ok = std::process::Command::new(&tools.ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=25:d=12", "-f", "lavfi", "-i", "sine=d=12:r=48000"])
+            .args(["-vf", &filter, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-g", "50", "-keyint_min", "50"])
+            .args(["-sc_threshold", "0", "-x264-params", "open-gop=0", "-level", "4.2", "-profile:v", "high", "-bf", "2"])
+            .args(["-video_track_timescale", "1000", "-c:a", "aac", "-movflags", "+faststart"])
+            .arg(&to)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        to
+    }
+
     /// A graphics card that is not there: what its encodes come to is given.
     struct OnCard {
         what: OnTheCard,
@@ -5332,6 +5408,8 @@ mod tests {
         SlowStart,
         /// As good, without the captions in the picture.
         LosesCaptions,
+        /// As good, after a copy of the source that came to nothing.
+        AfterACopy,
         Fails,
         /// It says that all is well, and the file is not one of ours.
         WrongFile,
@@ -5367,7 +5445,7 @@ mod tests {
                 )
             };
             let spoil: Option<&[&str]> = match self.what {
-                OnTheCard::Good => Some(&[]),
+                OnTheCard::Good | OnTheCard::AfterACopy => Some(&[]),
                 OnTheCard::SlowStart => Some(&["-video_track_timescale", "1000"]),
                 OnTheCard::LosesCaptions => Some(&["-video_track_timescale", "1000", "-movflags", "+faststart", "-bsf:v", "filter_units=remove_types=6"]),
                 _ => None,
@@ -5376,6 +5454,9 @@ mod tests {
                 let real = RealTranscodeRunner { alone: std::sync::Arc::new(|| true), card_is_free: std::sync::Arc::new(|| true) };
                 let done = plain(card::Card::Off, &real);
                 assert!(done.success, "{:?}", done.stderr_tail);
+                if source_probe.keep_video {
+                    std::fs::remove_file(output_path).unwrap();
+                }
                 if !how.is_empty() && !source_probe.card.is_off() {
                     let spoilt = output_path.with_extension("spoilt.mp4");
                     let mut cmd = std::process::Command::new(&tools.ffmpeg);
@@ -5425,6 +5506,7 @@ mod tests {
     ) -> (jobs::JobPhase, u32, Vec<card::Card>, Option<(String, Option<String>)>) {
         let (queue, pool, mut cfg, root) = adoption_fixture("card").await;
         cfg.encoding.hardware_encoder = card::Card::Nvenc;
+        cfg.encoding.copy_conforming_video = what == OnTheCard::AfterACopy;
         cfg.encoding.preset = "superfast".into();
         cfg.audio_policy = Some(config::AudioPolicy { mode: config::AudioMode::AnalyzeOnly, ..cfg.effective_audio_policy() });
         let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
@@ -5521,6 +5603,11 @@ mod tests {
             assert_eq!(runs.len(), if what == OnTheCard::Good { 1 } else { 2 }, "{what:?}");
         }
         std::fs::remove_file(&film).unwrap();
+        let ours = a_film_of_ours(&tools, film.with_extension("mp4"), "");
+        let (phase, attempt, runs, said) = on_card(OnTheCard::AfterACopy, Some(tools), Some(&ours)).await;
+        std::fs::remove_file(&ours).unwrap();
+        assert_eq!((phase, attempt, runs), (jobs::JobPhase::Completed, 1, vec![card::Card::Off, card::Card::Nvenc]));
+        assert_eq!(said, Some(("encoded_on_card".into(), Some("NVENC".into()))));
     }
 
     fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
