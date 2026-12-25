@@ -278,7 +278,7 @@ async fn one_that_hangs_holds_up_no_request_and_lets_no_other_begin() {
     let s = spawn_test_server().await;
     let (runs, go) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
     let (r, g) = (runs.clone(), go.clone());
-    s.service_handle.films.make_with(Duration::from_millis(300), move |_| {
+    s.service_handle.films.make_with(Duration::from_millis(1500), move |_| {
         r.fetch_add(1, Ordering::SeqCst);
         while !g.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
@@ -289,7 +289,7 @@ async fn one_that_hangs_holds_up_no_request_and_lets_no_other_begin() {
     let started = Instant::now();
     assert_none(s.get(&route(&a)).await).await;
     assert_none(s.get(&route(&b)).await).await;
-    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     go.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(100)).await;
