@@ -54,6 +54,7 @@ rate* is the field rate of interlaced material and the frame rate
 | `subtitles_dropped` | warning: subtitle streams of the source, or captions in its SMPTE 436M data, that are not in the output; `measured` has kind and language |
 | `captions_broken` | warning: CEA-608/708 inside the picture is missing from the output or no longer whole (every source that is not 25 frames a second) |
 | `captions_kept` | info: CEA-608/708 inside the picture is in the output, frame for frame |
+| `captions_unchecked` | warning: the captions of the source or of the output could not be read (`measured` says which kind), so nobody knows whether some were lost |
 | `ancillary_dropped` | info: SMPTE 436M data was not carried over; no captions in the first 20 s nor in 20 s from the middle |
 | `encoded_on_card`, `not_encoded_on_card` | info, only with `hardware_encoder`: `measured` has the card, or why libx264 did it |
 | `video_copied`, `video_not_copied` | info, only with `copy_conforming_video`: the picture was kept, or `measured` says why it was encoded |
