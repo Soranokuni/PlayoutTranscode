@@ -132,7 +132,7 @@ fn has_partition_index(file: &mut File, len: u64) -> std::io::Result<bool> {
         return Ok(false);
     };
     // Each is the number of the stream (4 bytes) and the offset (8 bytes).
-    for entry in entries.chunks_exact(12) {
+    for entry in entries.as_chunks::<12>().0 {
         let at = entry[4..].iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
         if at > len - size || read_at::<13>(file, at)? != MXF_PARTITION {
             return Ok(false);
