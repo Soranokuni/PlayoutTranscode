@@ -47,6 +47,15 @@ export const job = (n: number, state: string, over = {}) => ({
   encode_speed: '', current_time_ms: 0, duration_ms: 0, ...over,
 })
 
+export const overview = (over = {}) => ({
+  target: { free_bytes: 1.4e12, total_bytes: 8e12 },
+  watch: { free_bytes: 1.4e12, total_bytes: 8e12, same_volume: true },
+  fill: { bytes: 1, days: 5, per_day: 1, days_left: 23 },
+  bin: { assets: 0, bytes: 0 },
+  hours: [{ start: '2026-01-01T10:00:00Z', media_ms: 0, work_ms: 0, speed: null }],
+  ...over,
+})
+
 export const routes: Routes = {}
 /** How long the service takes for each answer, in milliseconds. */
 export const net = { delay: 0 }
@@ -63,6 +72,7 @@ export async function mountApp(over: Routes = {}) {
     'GET /api/assets': [],
     'GET /api/queue': { order: [] },
     'GET /api/stats': {},
+    'GET /api/v2/overview': overview(),
     'GET /api/download/status': { status: 'idle' },
     ...over,
   })
@@ -86,6 +96,12 @@ export async function mountApp(over: Routes = {}) {
   return root
 }
 
+export async function open(hash: string) {
+  location.hash = hash
+  window.dispatchEvent(new Event('hashchange'))
+  await settle()
+}
+
 export async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0))
   await nextTick()
@@ -107,6 +123,8 @@ afterEach(() => {
   FakeEvents.all.length = 0
   for (const k of Object.keys(routes)) delete routes[k]
   location.hash = ''
+  window.dispatchEvent(new Event('hashchange'))
+  localStorage.clear()
   sessionStorage.clear()
   vi.unstubAllGlobals()
 })

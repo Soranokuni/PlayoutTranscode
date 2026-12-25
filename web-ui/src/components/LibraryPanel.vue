@@ -96,11 +96,14 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import SegControl from './ui/SegControl.vue'
 import { isKey, t } from '../i18n'
+import { sayFinding } from '../lib/findings'
 import { clock, fileName, plain } from '../lib/format'
 import { toast } from '../lib/toast'
+import { useBusy } from '../composables/useBusy'
 import { useKeptFocus } from '../composables/useKeptFocus'
 import { useStream, type AssetRecord } from '../composables/useEventStream'
 
+const props = defineProps<{ show?: string }>()
 const { assets, trashAsset, purgeAsset, clearAssetVerdict, refreshAsset } = useStream()
 
 const root = ref<HTMLElement | null>(null)
@@ -122,11 +125,14 @@ const label = (a: AssetRecord) => a.display_name || a.uuid.slice(0, 8)
 
 /** What the service recorded, without what says nothing about the file itself. */
 function verdict(a: AssetRecord): string {
-  return (a.warnings ?? []).filter((w) => w !== 'keyframe_scan_failed').join(', ') || t('lib.heldBefore')
+  const codes = (a.warnings ?? []).filter((w) => w !== 'keyframe_scan_failed')
+  return codes.map((code) => sayFinding({ code }).what).join(' ') || t('lib.heldBefore')
 }
 
 type Filter = 'all' | 'ready' | 'error' | 'missing' | 'processing'
+const FILTERS: Filter[] = ['all', 'ready', 'error', 'missing', 'processing']
 const filter = ref<Filter>('all')
+watch(() => props.show, (to) => (filter.value = FILTERS.find((f) => f === to) ?? 'all'), { immediate: true })
 const typed = ref('')
 const search = ref('')
 let searchTimer = 0
@@ -188,18 +194,7 @@ function ask(a: AssetRecord, purge: boolean) {
 const askTrash = (a: AssetRecord) => ask(a, false)
 const askPurge = (a: AssetRecord) => ask(a, true)
 
-const busy = ref(new Set<string>())
-async function run(uuid: string, action: () => Promise<void>) {
-  if (busy.value.has(uuid)) return
-  busy.value = new Set(busy.value).add(uuid)
-  try {
-    await action()
-  } finally {
-    const next = new Set(busy.value)
-    next.delete(uuid)
-    busy.value = next
-  }
-}
+const { busy, run } = useBusy()
 
 const tryAgain = (a: AssetRecord) =>
   run(a.uuid, async () => {

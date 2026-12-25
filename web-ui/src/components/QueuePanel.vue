@@ -25,7 +25,7 @@
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
           <span v-if="attempt(job)" class="chip tone-warn">{{ attempt(job) }}</span>
           <span :class="['chip', cancelling(job) ? 'tone-warn' : 'tone-busy']">
-            {{ cancelling(job) ? t('queue.cancelling') : phase(job.phase) }}
+            {{ phaseOf(job) }}
           </span>
           <span class="push" />
           <!-- Publishing is one rename and one write. It cannot be stopped, and
@@ -57,7 +57,7 @@
         <span v-if="attempt(job)" class="chip tone-warn">{{ attempt(job) }}</span>
         <span :class="['chip', { 'tone-busy': job.priority === 'now' }]">{{ waits(job) }}</span>
         <span class="muted small cut stage">
-          {{ paused && job.priority !== 'now' ? t('queue.waitsResume') : stage(job.current_stage) }}
+          {{ job.priority === 'now' ? stage(job.current_stage) : waitsFor(job, paused) }}
         </span>
         <span class="push" />
         <select
@@ -198,79 +198,27 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import AppIcon from './ui/AppIcon.vue'
 import ProgressBar from './ProgressBar.vue'
-import { isKey, t } from '../i18n'
+import { t } from '../i18n'
 import { clock, fileName, number, stage, when } from '../lib/format'
 import { describeErrorCategory } from '../lib/errorCategories'
+import { cancelling, phaseOf, waitsFor } from '../lib/jobs'
 import { useActions } from '../composables/useActions'
+import { useBusy } from '../composables/useBusy'
+import { useJobLists } from '../composables/useJobLists'
 import { useKeptFocus } from '../composables/useKeptFocus'
 import { useStream, type JobPriority, type JobRecord } from '../composables/useEventStream'
 
-const { jobs, fetchQueueOrder } = useStream()
+const { jobs } = useStream()
 const { paused, retryingAll, setPriority, retry, cancel, dismiss, clearFailed, askRetryAll } = useActions()
 
 const root = ref<HTMLElement | null>(null)
 useKeptFocus(root)
 
-const RANK: Record<JobPriority, number> = { now: 0, high: 1, normal: 2, low: 3 }
-const rank = (job: JobRecord) => RANK[job.priority ?? 'normal']
-
-// Only the service knows the order in which the waiting files will start.
-const order = ref<string[]>([])
-const waitingKey = computed(() =>
-  [...jobs.value.values()]
-    .filter((j) => j.state === 'Pending')
-    .map((j) => j.id + (j.priority ?? ''))
-    .join(),
-)
-let orderTimer = 0
-watch(
-  waitingKey,
-  (key) => {
-    window.clearTimeout(orderTimer)
-    if (!key) return
-    orderTimer = window.setTimeout(async () => {
-      order.value = (await fetchQueueOrder()) ?? order.value
-    }, 300)
-  },
-  { immediate: true },
-)
-onUnmounted(() => window.clearTimeout(orderTimer))
-
-const buckets = computed(() => {
-  const processing: JobRecord[] = []
-  const queued: JobRecord[] = []
-  const failed: JobRecord[] = []
-  const held: JobRecord[] = []
-  const finished: JobRecord[] = []
-  for (const job of jobs.value.values()) {
-    if (job.state === 'Processing') processing.push(job)
-    else if (job.state === 'Pending') queued.push(job)
-    else if (job.state === 'Failed') failed.push(job)
-    else if (job.phase === 'skipped' && job.error_category === 'held_after_cancel') held.push(job)
-    else finished.push(job)
-  }
-  // By the order of the service. A file it did not list yet, by the same rules.
-  const place = new Map(order.value.map((id, i) => [id, i]))
-  queued.sort(
-    (a, b) =>
-      rank(a) - rank(b) ||
-      (place.get(a.id) ?? Infinity) - (place.get(b.id) ?? Infinity) ||
-      a.created_at.localeCompare(b.created_at),
-  )
-  held.sort((a, b) => (a.input_path || '').localeCompare(b.input_path || ''))
-  finished.sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
-  return { processing, queued, failed, held, finished }
-})
-const processing = computed(() => buckets.value.processing)
-const queued = computed(() => buckets.value.queued)
-const failed = computed(() =>
-  buckets.value.failed.map((job) => ({ job, why: describeErrorCategory(job.error_category) })),
-)
-const held = computed(() => buckets.value.held)
-const history = computed(() => buckets.value.finished)
+const { processing, queued, held, failed: failedJobs, finished: history } = useJobLists()
+const failed = computed(() => failedJobs.value.map((job) => ({ job, why: describeErrorCategory(job.error_category) })))
 const active = computed(
   () => processing.value.length + queued.value.length + failed.value.length + held.value.length,
 )
@@ -282,13 +230,6 @@ const pageCount = computed(() => Math.max(1, Math.ceil(history.value.length / PA
 // reader of page 3 back to page 1.
 const currentPage = computed(() => Math.min(page.value, pageCount.value - 1))
 const historyPage = computed(() => history.value.slice(currentPage.value * PAGE, (currentPage.value + 1) * PAGE))
-
-const cancelling = (job: JobRecord) => job.phase === 'cancel_requested' || !!job.cancel_requested
-
-function phase(code?: string): string {
-  const key = `phase.${code}`
-  return isKey(key) ? t(key) : (code ?? '')
-}
 
 function waits(job: JobRecord): string {
   if (job.priority === 'now') return t('queue.next')
@@ -325,19 +266,7 @@ function outcome(job: JobRecord): string {
   return t(job.phase === 'skipped' ? 'queue.historySkipped' : 'queue.historyDone')
 }
 
-/** Rows with a request on its way: each its own, so they do not fight. */
-const busy = ref(new Set<string>())
-async function run(id: string, action: () => Promise<unknown>) {
-  if (busy.value.has(id)) return
-  busy.value = new Set(busy.value).add(id)
-  try {
-    await action()
-  } finally {
-    const next = new Set(busy.value)
-    next.delete(id)
-    busy.value = next
-  }
-}
+const { busy, run } = useBusy()
 
 function onPriority(id: string, e: Event) {
   const select = e.target as HTMLSelectElement

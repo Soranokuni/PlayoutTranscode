@@ -76,6 +76,9 @@ export function createActions(stream: EventStream) {
       said(!!r && !r.error, null, 'service.stopFailed', r?.error)
     })
 
+  /** Nothing runs then, so there is nothing to ask about first. */
+  const stopWaiting = stop
+
   const lost = () =>
     runningCount.value ? t('confirm.stop.busy', { n: runningCount.value }) : t('confirm.stop.idle')
 
@@ -185,7 +188,7 @@ export function createActions(stream: EventStream) {
   return {
     question, serviceBusy, queueBusy, retryingAll,
     runningCount, waitingCount, failedCount, paused,
-    start, askStop, askRestart, fullSpeed, catchUp, pauseQueue,
+    start, stopWaiting, askStop, askRestart, fullSpeed, catchUp, pauseQueue,
     setPriority, retry, cancel, dismiss, clearFailed, askRetryAll, downloadFfmpeg,
   }
 }

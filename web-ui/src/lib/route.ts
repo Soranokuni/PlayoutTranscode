@@ -1,7 +1,7 @@
 /** Which page is open, kept in the address so that a reload stays there. */
 import { computed, ref } from 'vue'
 
-export const PAGES = ['home', 'settings'] as const
+export const PAGES = ['home', 'library', 'queue', 'settings'] as const
 export type PageId = (typeof PAGES)[number]
 const SECTIONS = ['folders', 'quality', 'service', 'look', 'database', 'log'] as const
 export type SettingsSection = (typeof SECTIONS)[number]
@@ -19,6 +19,9 @@ export const page = computed<PageId>(() => PAGES.find((p) => p === parts.value[0
 export const section = computed<SettingsSection>(
   () => (page.value === 'settings' && SECTIONS.find((s) => s === parts.value[1])) || 'folders',
 )
+
+/** What follows the page in the address, such as what the library shows. */
+export const part = computed(() => parts.value[1] ?? '')
 
 export function go(to: PageId, part?: string) {
   location.hash = part ? `/${to}/${part}` : `/${to}`

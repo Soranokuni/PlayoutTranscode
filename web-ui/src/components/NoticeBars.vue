@@ -28,7 +28,7 @@ interface Notice {
 }
 
 const { serviceStatus, linkState, toolchain, toolchainKnown, downloading } = useStream()
-const { serviceBusy, queueBusy, waitingCount, start, askRestart, fullSpeed, pauseQueue, downloadFfmpeg } = useActions()
+const { serviceBusy, queueBusy, waitingCount, start, askRestart, fullSpeed, pauseQueue, stopWaiting, downloadFfmpeg } = useActions()
 
 const notices = computed<Notice[]>(() => {
   const out: Notice[] = []
@@ -45,7 +45,14 @@ const notices = computed<Notice[]>(() => {
   }
   if (!s) return out
 
-  if (s.start_error) out.push({ id: 'start', tone: 'bad', text: s.start_error })
+  if (s.waiting_for_folder) {
+    out.push({
+      id: 'start',
+      tone: 'bad',
+      text: [t('notice.waitsFolder'), s.start_error].filter(Boolean).join(' '),
+      action: { label: t('notice.stopWaiting'), run: stopWaiting, off: serviceBusy.value },
+    })
+  } else if (s.start_error) out.push({ id: 'start', tone: 'bad', text: s.start_error })
   if (s.state === 'stopped' && !s.waiting_for_folder) {
     out.push({
       id: 'stopped',

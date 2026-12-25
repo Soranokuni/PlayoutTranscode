@@ -1,0 +1,196 @@
+import { expect, it, vi } from 'vitest'
+import { asset, button, calls, FakeEvents, job, mountApp, open, overview, routes, settle, status } from './helpers'
+import { setApiToken } from '../src/api/auth'
+import { CARDS, showCard } from '../src/lib/homeCards'
+import { en } from '../src/i18n/en'
+import { el } from '../src/i18n/el'
+
+const card = (name: string) => document.querySelector<HTMLElement>(`section[aria-label="${name}"]`)
+const trouble = () => [...card('Θέλουν εσένα')!.querySelectorAll('article')]
+const said = (text: string) => trouble().find((a) => a.textContent?.includes(text))!
+
+it('says what failed, why, and gives the button that helps', async () => {
+  window.innerHeight = 1080
+  const copied: string[] = []
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: async (s: string) => void copied.push(s) } })
+  await mountApp({
+    'GET /api/jobs': [
+      job(1, 'Failed', { error_category: 'probe_failure', error: 'moov atom not found' }),
+      job(2, 'Failed', { error_category: 'validation_failure', error: 'QC', uuid: 'uuid-2' }),
+      job(3, 'Failed', { error_category: 'from_the_future', error: 'Something new\nmore' }),
+      job(4, 'Failed', { error_category: 'io_disk_full', error: 'no space' }),
+      job(5, 'Completed', { phase: 'skipped', error_category: 'held_after_cancel' }),
+    ],
+    'GET /api/assets': [
+      asset(2, {
+        status: 'error',
+        warnings: ['output_loudness_off_target'],
+        qc_report: { passed: false, findings: [{ code: 'output_loudness_off_target', severity: 'error', message: 'x', measured: '-31.0 LUFS' }] },
+      }),
+    ],
+    'POST /api/jobs/job-3/retry': { success: true },
+  })
+  expect(trouble().length).toBe(5)
+
+  button('Αντίγραψε τη διαδρομή: 1.mov', said('Το αρχείο δεν ανοίγει')).click()
+  await settle()
+  expect(copied).toEqual(['D:\\in\\1.mov'])
+
+  expect(said('Η ένταση δεν είναι στον στόχο. (-31.0 LUFS)').querySelector('button')?.textContent?.trim()).toBe('Άλλαξε τον στόχο έντασης')
+  // A code nobody has words for: the code and what the service said, never nothing.
+  expect(said('from_the_future').textContent).toContain('Something new')
+  button('Ξαναδοκίμασε: 3.mov').click()
+  await settle()
+  expect(calls.some((c) => c.method === 'POST' && c.path === '/api/jobs/job-3/retry')).toBe(true)
+
+  expect(said('Γέμισε ο δίσκος').querySelector('button')?.textContent?.trim()).toBe('Δες τι μπορεί να φύγει')
+  expect(said('5.mov').querySelector('button')?.textContent?.trim()).toBe('Βάλ’ το')
+})
+
+it('has a sentence and a way out for every code the service can send', () => {
+  const qc = [
+    'zero_duration', 'fps_mismatch', 'fps_converted', 'audio_sample_rate_not_48k', 'closed_gop_violation', 'keyframe_scan_failed',
+    'missing_faststart', 'silent_audio_loudness_skipped', 'short_clip_loudnorm_dynamic', 'duration_delta_exceeded',
+    'output_geometry_mismatch', 'output_pix_fmt_mismatch', 'output_color_tags_mismatch', 'output_field_order_mismatch',
+    'output_audio_channels_mismatch', 'hdr_tonemapped_to_sdr', 'hdr_not_tonemapped', 'output_loudness_off_target',
+    'output_true_peak_exceeded', 'output_loudness_unverified',
+  ]
+  const job = [
+    'lease_expired', 'source_missing_on_recovery', 'cancelled', 'io_disk_full', 'probe_failure', 'profile_disabled',
+    'audio_measurement_failure', 'publish_failure', 'retryable_error', 'validation_failure', 'transcode_failure', 'held_after_cancel',
+  ]
+  for (const key of [...qc.map((c) => `qc.${c}`), ...job.map((c) => `error.${c}`)]) {
+    for (const texts of [el, en] as Record<string, string>[]) {
+      expect(texts[key], key).toBeTruthy()
+      expect(texts[`${key}.hint`], key).toBeTruthy()
+    }
+  }
+})
+
+it('shows a warning of a finished clip until somebody has read it', async () => {
+  await mountApp({
+    'GET /api/jobs': [job(1, 'Completed', { uuid: 'uuid-1', finished_at: '2026-01-01T00:00:00Z' })],
+    'GET /api/assets': [asset(1, { warnings: ['silent_audio_loudness_skipped'] })],
+  })
+  expect(trouble().length).toBe(1)
+  button('Το είδα: clip 1').click()
+  await settle()
+  expect(card('Θέλουν εσένα')!.textContent).toContain('Τίποτα. Όλα πέρασαν.')
+  expect(card('Μόλις έτοιμα')!.textContent).toContain('clip 1')
+})
+
+it('leads from the clips that are gone to the library that shows only them', async () => {
+  await mountApp({ 'GET /api/assets': [asset(1), asset(2, { status: 'missing' }), asset(3, { status: 'missing' })] })
+  expect(trouble()[0]!.textContent).toContain('Λείπουν 2 έτοιμα αρχεία')
+  button('Δες τα: clip 2, clip 3').click()
+  await settle()
+  expect(document.querySelectorAll('tbody tr').length).toBe(2)
+})
+
+it('writes the room on the disk, and nothing it does not know', async () => {
+  await mountApp()
+  expect(card('Χώρος')!.textContent).toContain('1,4 TB')
+  expect(card('Χώρος')!.textContent).toContain('γεμίζει σε περίπου 23 ημέρες')
+  expect(card('Ταχύτητα')).toBeNull()
+  routes['GET /api/v2/overview'] = overview({
+    target: null, watch: null, fill: { bytes: null, days: 0, per_day: null, days_left: null }, bin: { assets: 2, bytes: null },
+  })
+  await open('/queue')
+  await open('/home')
+  const text = card('Χώρος')!.textContent!
+  expect(text).toContain('δεν απαντά')
+  expect(text).toContain('2 κλιπ είναι στον κάδο')
+  expect(text).not.toMatch(/NaN|null|undefined| 0 B/)
+})
+
+it('shows the cards that were chosen, and always what runs and what needs somebody', async () => {
+  await open('/settings/look')
+  await mountApp()
+  const boxes = [...document.querySelectorAll<HTMLInputElement>('input[role=switch]')]
+  expect(boxes.map((b) => b.checked)).toEqual([true, true, false, true])
+  for (const b of boxes) b.click()
+  await open('/home')
+  expect([...document.querySelectorAll('.home section')].map((s) => s.getAttribute('aria-label'))).toEqual([
+    'Τώρα τρέχουν', 'Θέλουν εσένα', 'Ταχύτητα',
+  ])
+  for (const c of CARDS) showCard(c, c !== 'speed')
+})
+
+it('can stop waiting for a folder', async () => {
+  await mountApp({
+    'GET /api/service/status': status({ state: 'stopped', running: false, waiting_for_folder: true, start_error: 'Ingest did not start: x' }),
+    'POST /api/service/stop': { success: true },
+  })
+  expect(document.querySelectorAll('.notice').length).toBe(1)
+  button('Μην περιμένεις').click()
+  await settle()
+  expect(calls.filter((c) => c.path === '/api/service/stop').length).toBe(1)
+})
+
+it('sends the key for a picture in a header, and lets the picture go', async () => {
+  let look: (seen: { isIntersecting: boolean }[]) => void = () => {}
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(f: typeof look) { look = f }
+    observe() {}
+    disconnect() {}
+  })
+  const made = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x')
+  const freed = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  setApiToken('right-key')
+  const thumb = '/api/v2/assets/uuid-1/thumb'
+  await mountApp({
+    'GET /api/jobs': [job(1, 'Completed', { uuid: 'uuid-1' })],
+    'GET /api/assets': [asset(1, { analysis: { thumb: `${thumb}?v=1` } })],
+    [`GET ${thumb}`]: {},
+  })
+  const asked = () => calls.filter((c) => c.path.includes('/thumb'))
+  expect(asked().length).toBe(0)
+  look([{ isIntersecting: true }])
+  await settle()
+  expect(asked().map((c) => [c.path, c.headers.get('X-Api-Token')])).toEqual([[`${thumb}?v=1`, 'right-key']])
+  expect(document.querySelector('img')?.getAttribute('src')).toBe('blob:x')
+  look([{ isIntersecting: false }])
+  await settle()
+  expect(freed).toHaveBeenCalledTimes(made.mock.calls.length)
+  expect(document.querySelector('img')).toBeNull()
+  setApiToken('')
+})
+
+it('asks for the numbers only while it is on screen', async () => {
+  await mountApp()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  const see = vi.spyOn(document, 'visibilityState', 'get')
+  const asked = () => calls.filter((c) => c.path === '/api/v2/overview').length
+  try {
+    // Twice, as looking away and back twice must not leave two timers.
+    for (const v of ['hidden', 'visible', 'hidden', 'visible'] as const) {
+      see.mockReturnValue(v)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(10)
+    }
+    const before = asked()
+    await vi.advanceTimersByTimeAsync(121_000)
+    expect(asked() - before).toBe(2)
+    see.mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    calls.length = 0
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(asked()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+    see.mockRestore()
+  }
+  expect(FakeEvents.all.length).toBeGreaterThan(0)
+})
+
+it('puts whoever asked for more troubles on the first new one', async () => {
+  window.innerHeight = 700
+  await mountApp({ 'GET /api/jobs': [1, 2, 3, 4, 5].map((n) => job(n, 'Failed')) })
+  const all = trouble().length
+  const more = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Δείξε κι άλλα'))!
+  more.focus()
+  more.click()
+  await settle()
+  expect(trouble()[all]!.contains(document.activeElement)).toBe(true)
+  window.innerHeight = 1080
+})
