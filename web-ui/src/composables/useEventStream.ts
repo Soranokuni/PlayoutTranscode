@@ -119,6 +119,16 @@ export interface ServiceStatusPayload {
   start_error?: string | null
   air_guard?: AirGuardStatus
   queue?: QueueStatus
+  previews?: PreviewsStatus
+}
+
+/** Previews and findings of files from before: how many are left, and why they
+ *  wait. `start` is for the operator, where no Aether ever reported. */
+export interface PreviewsStatus {
+  active: boolean
+  backlog: number
+  waiting_for: 'light' | 'start' | 'on_air' | 'paused' | 'ingest' | null
+  asked: boolean
 }
 
 export interface QueueStatus {
@@ -132,6 +142,8 @@ export type JobPriority = 'low' | 'normal' | 'high' | 'now'
 /** The limit while Aether is on air on the same computer. */
 export interface AirGuardStatus {
   mode: 'normal' | 'guarded'
+  /** What Aether said last. Null when none ever reported here. */
+  on_air: boolean | null
   /** Aether has reported since the service started. */
   heard: boolean
   /** Aether said "on air" and has not been heard for 15 s. */
@@ -1161,6 +1173,12 @@ export function useEventStream() {
     return r
   }
 
+  async function setCatchUp(on: boolean) {
+    const r = await apiPost<{ success: boolean; error?: string }>(on ? '/previews/start' : '/previews/stop')
+    await fetchServiceStatus()
+    return r
+  }
+
   async function setQueuePaused(paused: boolean) {
     const r = await apiPost<{ success: boolean; error?: string }>(paused ? '/queue/pause' : '/queue/resume')
     await fetchServiceStatus()
@@ -1284,6 +1302,7 @@ export function useEventStream() {
     startService,
     stopService,
     releaseAirGuard,
+    setCatchUp,
     setQueuePaused,
     fetchQueueOrder,
     setJobPriority,

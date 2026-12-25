@@ -386,6 +386,25 @@ async fn input_folders_are_saved_as_a_whole_and_bad_ones_refused() {
     assert_eq!((r.status().as_u16(), list().await), (200, good));
 }
 
+/// The command for old files, in both versions, and what the status says of them.
+/// What it starts is in the tests of the worker: here none runs.
+#[tokio::test]
+async fn old_files_are_asked_for_only_where_the_ingest_runs() {
+    let s = common::spawn_test_server().await;
+    for api in ["/api", "/api/v2"] {
+        let post = |what: &str| s.client().post(s.url(&format!("{api}/previews/{what}"))).send();
+        let refused = post("start").await.unwrap();
+        assert_eq!(refused.status(), 409);
+        assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"], "not_running");
+        let stopped = post("stop").await.unwrap();
+        assert_eq!(stopped.status(), 200);
+        let status = stopped.json::<serde_json::Value>().await.unwrap()["previews"].clone();
+        assert_eq!(status, serde_json::json!({ "active": false, "backlog": 0, "waiting_for": null, "asked": false }));
+        let health: serde_json::Value = s.client().get(s.url(&format!("{api}/health"))).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["previews"], status);
+    }
+}
+
 /// The profile and the analysis switch: saved and given back.
 #[tokio::test]
 async fn the_performance_profile_is_saved_and_a_wrong_one_refused() {

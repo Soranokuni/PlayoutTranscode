@@ -49,6 +49,10 @@ written from this list.
 - **Black, silence, freeze** can be switched on or off by itself in the same place. What is found is kept with
   the clip, for Aether to show. A file is never refused for it. While it is on, old clips are looked at too,
   the newest first, when nothing is on air and no file is being ingested; not in Light.
+- **Older clips wait for you when Aether has never reported on this computer** (an older Aether does not). The
+  service then cannot know what is on air, so it does not read the library by itself. Configuration, below
+  **Thumbnails, filmstrips, waveforms**: **Start now** and **Stop**. It reads a lot from the disk, so better outside
+  the programme. It goes on until it is done or the service restarts.
 - Every new clip gets a thumbnail, a filmstrip and a waveform a few seconds after it is ready, for Aether to
   show. A new trim gets a new thumbnail by itself. Clips from before the upgrade get theirs when nothing is on
   air and no file is being ingested, and the pause of the queue stops that too. They take about 0.2 MB per clip
@@ -82,3 +86,7 @@ written from this list.
 
 - The service version is shown at the top of the web UI, next to the name. The transcoder and
   Aether carry the same number when they were tested together.
+- The same file twice at the same time, from two folders or as an upload: the second waits ("Waiting: the same file
+  is being ingested") and is skipped when the first is ready. If the first is cancelled or breaks off, the second is
+  ingested; if something in the file itself is wrong, that counts for both. Before, the first could disappear from
+  the library.

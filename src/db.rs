@@ -2501,6 +2501,10 @@ pub struct FingerprintPurge {
 /// * only `error` / `processing` full-length rows are actually deleted. Those
 ///   are the leftovers of a failed ingest and carry nothing worth keeping.
 ///
+/// The caller holds the claim on the fingerprint
+/// ([`crate::jobs::JobQueue::claim_source`]), so none of them belongs to a job
+/// that still runs.
+///
 /// `file_exists` is injected so the decision is unit-testable without a
 /// filesystem.
 pub async fn purge_unusable_rows_by_fingerprint(

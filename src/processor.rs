@@ -404,6 +404,7 @@ pub trait TranscodeRunner {
     ) -> encoder::EncodeResult;
 }
 
+#[derive(Clone)]
 pub struct RealTranscodeRunner {
     /// Asked when an encode starts: does this job have the computer for itself?
     pub alone: StillRunning,
@@ -447,6 +448,17 @@ impl TranscodeRunner for RealTranscodeRunner {
 /// been asked to stop (PL-02).
 pub type StillRunning = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What became of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Processed {
+    /// Its job is at its end, however it went.
+    Done,
+    /// Nothing was done: another job ingests a file with this fingerprint, and
+    /// only its end shows whether this one is a duplicate. To be tried again
+    /// then ([`jobs::JobQueue::source_is_free`]), without a slot meanwhile.
+    SameSourceRuns(i64),
+}
+
 pub fn process_file_sync(
     queue: &jobs::JobQueue,
     tools: &bootstrap::ToolPaths,
@@ -456,7 +468,7 @@ pub fn process_file_sync(
     pool: &SqlitePool,
     active_pids: crate::service_handle::ActivePids,
     existing_job: Option<jobs::JobRecord>,
-) {
+) -> Processed {
     process_file_sync_with_runner(
         queue,
         tools,
@@ -470,7 +482,7 @@ pub fn process_file_sync(
             alone: std::sync::Arc::new(|| false),
         },
         std::sync::Arc::new(|| true),
-    );
+    )
 }
 
 pub fn process_file_sync_with_runner(
@@ -484,7 +496,7 @@ pub fn process_file_sync_with_runner(
     existing_job: Option<jobs::JobRecord>,
     runner: &impl TranscodeRunner,
     still_running: StillRunning,
-) {
+) -> Processed {
     process_file_sync_with_runner_and_measurer(
         queue,
         tools,
@@ -497,7 +509,7 @@ pub fn process_file_sync_with_runner(
         runner,
         &probe::RealLoudnessMeasurer,
         still_running,
-    );
+    )
 }
 
 pub fn process_file_sync_with_runner_and_measurer(
@@ -512,7 +524,7 @@ pub fn process_file_sync_with_runner_and_measurer(
     runner: &impl TranscodeRunner,
     measurer: &impl probe::LoudnessMeasurer,
     still_running: StillRunning,
-) {
+) -> Processed {
     let result = catch_unwind(AssertUnwindSafe(|| {
         process_file_inner(
             queue,
@@ -526,10 +538,10 @@ pub fn process_file_sync_with_runner_and_measurer(
             runner,
             measurer,
             still_running,
-        );
+        )
     }));
 
-    if let Err(panic_payload) = result {
+    result.unwrap_or_else(|panic_payload| {
         let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
             s.to_string()
         } else if let Some(s) = panic_payload.downcast_ref::<String>() {
@@ -550,7 +562,8 @@ pub fn process_file_sync_with_runner_and_measurer(
             })
             .to_string(),
         );
-    }
+        Processed::Done
+    })
 }
 
 /// The floor for the disk preflight, whatever the job's own estimate says.
@@ -1061,7 +1074,7 @@ fn process_file_inner(
     runner: &impl TranscodeRunner,
     measurer: &impl probe::LoudnessMeasurer,
     still_running: StillRunning,
-) {
+) -> Processed {
     // Every early return below happens before the main job record is created.
     //
     // T2-4 made them close out an *adopted* record, or it stayed Pending
@@ -1181,7 +1194,7 @@ fn process_file_inner(
                     prior.id,
                     input_path.display()
                 );
-                return;
+                return Processed::Done;
             }
         }
     }
@@ -1208,7 +1221,7 @@ fn process_file_inner(
     let Some(watch_root) = config.watch_root_of(input_path) else {
         tracing::warn!("Rejected path traversal attempt: {}", input_path.display());
         close_job("path_outside_watch_folder", "Input is outside the watch folder");
-        return;
+        return Processed::Done;
     };
 
     let initial_source_meta = std::fs::metadata(input_path).ok();
@@ -1236,7 +1249,7 @@ fn process_file_inner(
                     "{} was cancelled by the operator and already offered for retry; not ingesting",
                     input_path.display()
                 );
-                return;
+                return Processed::Done;
             }
             Ok(_) => {
                 tracing::info!(
@@ -1250,7 +1263,7 @@ fn process_file_inner(
                      Retry to ingest it now.",
                     None,
                 );
-                return;
+                return Processed::Done;
             }
             Err(e) => tracing::warn!(
                 "Cancel-hold lookup failed for {}: {} -- ingesting as usual",
@@ -1281,8 +1294,19 @@ fn process_file_inner(
         Err(e) => {
             tracing::error!("Fingerprint failed for {}: {}", input_path.display(), e);
             close_job("fingerprint_failure", "Could not read the source file");
-            return;
+            return Processed::Done;
         }
+    };
+
+    // Held to the end. Before this, the second of two identical files that came
+    // together deleted the row of the first while it was being encoded: the
+    // file was published, and no library had it.
+    let Some(_claim) = queue.claim_source(fingerprint) else {
+        tracing::info!(
+            "{} has the fingerprint of a file that is being ingested; it waits for the end of that",
+            input_path.display()
+        );
+        return Processed::SameSourceRuns(fingerprint);
     };
 
     // The full hash, computed lazily: only when the cheap sampled hash has
@@ -1372,7 +1396,7 @@ fn process_file_inner(
                 &existing.uuid,
                 "Skipped: an identical asset is already ingested",
             );
-            return;
+            return Processed::Done;
         }
 
         // T-2. Before deciding to re-transcode: has this exact source already
@@ -1428,7 +1452,7 @@ fn process_file_inner(
                             reason
                         ),
                     );
-                    return;
+                    return Processed::Done;
                 }
                 Ok(None) => {}
                 Err(e) => tracing::error!("Reproducible-QC-failure lookup failed: {}", e),
@@ -1490,7 +1514,7 @@ fn process_file_inner(
             "Hashing {} was interrupted by a cancel or the service stopping",
             input_path.display()
         );
-        return;
+        return Processed::Done;
     }
 
     let metadata_uuid = Uuid::new_v4().to_string();
@@ -1533,7 +1557,7 @@ fn process_file_inner(
             "db_insert_failed",
             "Could not create the registry entry for this file",
         );
-        return;
+        return Processed::Done;
     }
     label_from_its_origin(pool, &handle, config, input_path, &metadata_uuid);
 
@@ -1691,7 +1715,7 @@ fn process_file_inner(
             // as one would mark the file permanently failed (`probe:` is a
             // Permanent class) because somebody pressed Stop.
             if stop_now() {
-                return;
+                return Processed::Done;
             }
             let _ = queue.transition(
                 &job.id,
@@ -1718,7 +1742,7 @@ fn process_file_inner(
                 false,
             );
             publisher.cleanup_staging(&staged_output_path);
-            return;
+            return Processed::Done;
         }
     };
 
@@ -1761,7 +1785,7 @@ fn process_file_inner(
     if !profile.config_for(config).enabled {
         let source_sha256 = source_sha256.get();
         if stop_now() {
-            return;
+            return Processed::Done;
         }
         let _ = queue.transition(
             &job.id,
@@ -1787,11 +1811,11 @@ fn process_file_inner(
             false,
         );
         publisher.cleanup_staging(&staged_output_path);
-        return;
+        return Processed::Done;
     }
 
     if stop_now() {
-        return;
+        return Processed::Done;
     }
 
     let measured_loudness = if !probe_data.has_valid_audio() {
@@ -1804,7 +1828,7 @@ fn process_file_inner(
                 // Same as the probe: "audio measurement failed" is Permanent,
                 // and a killed pass says nothing about the audio.
                 if stop_now() {
-                    return;
+                    return Processed::Done;
                 }
                 let _ = queue.transition(
                     &job.id,
@@ -1831,7 +1855,7 @@ fn process_file_inner(
                     false,
                 );
                 publisher.cleanup_staging(&staged_output_path);
-                return;
+                return Processed::Done;
             }
         }
     };
@@ -1839,7 +1863,7 @@ fn process_file_inner(
     // Read to the end before the encode starts reading it again.
     let source_sha256 = source_sha256.get();
     if stop_now() {
-        return;
+        return Processed::Done;
     }
 
     let retry_policy = config.effective_retry_policy();
@@ -1889,7 +1913,7 @@ fn process_file_inner(
         );
         let _ = handle.block_on(db::mark_error(pool, &metadata_uuid));
         queue.prune_old(500);
-        return;
+        return Processed::Done;
     }
 
     // Resume the count a crash-recovered record carries (handoff #8):
@@ -1906,7 +1930,7 @@ fn process_file_inner(
         // lands while a failed attempt is backing off must not start another
         // ffmpeg.
         if stop_now() {
-            return;
+            return Processed::Done;
         }
 
         let stage_label = if max_attempts > 1 {
@@ -2101,7 +2125,7 @@ fn process_file_inner(
         // A stop kills every ffmpeg; without this the killed encode read as
         // an ordinary retryable failure (PL-02).
         if stop_now() {
-            return;
+            return Processed::Done;
         }
 
         if result.success {
@@ -2181,7 +2205,7 @@ fn process_file_inner(
         // A stop or a cancel ends the probe above, which says nothing about the
         // encode.
         if stop_now() {
-            return;
+            return Processed::Done;
         }
 
         if validation_ok {
@@ -2220,7 +2244,7 @@ fn process_file_inner(
             // Asked before the results are used: a pass that was cut short is
             // not a finding, and would have been published as one.
             if stop_now() {
-                return;
+                return Processed::Done;
             }
             let sha256 = sha256.flatten();
             let keyframe_scan = keyframe_scan
@@ -2249,7 +2273,7 @@ fn process_file_inner(
             );
             // Again: that look may have been cut short too.
             if stop_now() {
-                return;
+                return Processed::Done;
             }
             let qc_report = run_qc_evaluation(
                 &output_probe,
@@ -2290,7 +2314,7 @@ fn process_file_inner(
             ) {
                 if is_cancel_requested() {
                     finish_cancelled();
-                    return;
+                    return Processed::Done;
                 }
                 // Not a cancel: only the job record is off (gone, or in a phase
                 // nothing expected). The media passed QC, so publishing goes
@@ -2378,7 +2402,7 @@ fn process_file_inner(
                 let _ = handle.block_on(db::mark_error(pool, &metadata_uuid));
                 publisher.cleanup_staging(&staged_output_path);
                 queue.prune_old(500);
-                return;
+                return Processed::Done;
             }
 
             if let Err(e) = publisher.publish(&staged_output_path, &final_output_path) {
@@ -2396,7 +2420,7 @@ fn process_file_inner(
                 let _ = handle.block_on(db::mark_error(pool, &metadata_uuid));
                 publisher.cleanup_staging(&staged_output_path);
                 queue.prune_old(500);
-                return;
+                return Processed::Done;
             }
 
             let sidecar_loudness = measured_loudness.as_ref().map(|ml| identity::LoudnessInfo {
@@ -2487,7 +2511,7 @@ fn process_file_inner(
                     "sidecar_write_failed",
                     "The mezzanine encoded but its sidecar could not be written",
                 );
-                return;
+                return Processed::Done;
             }
 
             let keyframe_offsets_json =
@@ -2563,7 +2587,7 @@ fn process_file_inner(
                     "db_mark_ready_failed",
                     "The mezzanine encoded but the registry could not record it",
                 );
-                return;
+                return Processed::Done;
             }
 
             let _ = queue.transition(
@@ -2611,7 +2635,7 @@ fn process_file_inner(
                 cleanup_result
             );
             queue.prune_old(500);
-            return;
+            return Processed::Done;
         }
 
         last_error = validation_error.clone();
@@ -2705,6 +2729,7 @@ fn process_file_inner(
     }
 
     queue.prune_old(500);
+    Processed::Done
 }
 
 fn build_unique_output_path(video_dir: &Path, safe_stem: &str, uuid: &str) -> std::path::PathBuf {
@@ -4461,7 +4486,7 @@ mod tests {
             _audio_policy: &config::AudioPolicy,
             _measured_loudness: Option<&probe::MeasuredLoudness>,
         ) -> encoder::EncodeResult {
-            std::fs::write(output_path, b"encoded").unwrap();
+            std::fs::write(output_path, ENCODED).unwrap();
             (self.0)();
             encoder::EncodeResult {
                 output_path: output_path.to_path_buf(),
@@ -4474,6 +4499,9 @@ mod tests {
         }
     }
 
+    /// Enough of an MP4 for the check that it starts fast.
+    const ENCODED: &[u8] = b"ftyp, moov, mdat: encoded";
+
     /// Stand-ins for ffprobe and ffmpeg with fixed answers. With a file `slow`
     /// next to them, ffmpeg takes half a minute.
     fn stub_tools(dir: &Path) -> bootstrap::ToolPaths {
@@ -4483,7 +4511,8 @@ mod tests {
             r#"{"streams":[
                 {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
                  "r_frame_rate":"25/1","avg_frame_rate":"25/1","duration":"10.0",
-                 "field_order":"progressive","pix_fmt":"yuv420p"},
+                 "field_order":"progressive","pix_fmt":"yuv420p","color_range":"tv",
+                 "color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"},
                 {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2}],
                "format":{"duration":"10.0"}}"#,
         )
@@ -4725,7 +4754,7 @@ mod tests {
                         .unwrap();
                     let sidecar = std::fs::read_to_string(sidecar.path()).unwrap();
                     use sha2::Digest;
-                    let output = format!("{:x}", sha2::Sha256::digest(b"encoded"));
+                    let output = format!("{:x}", sha2::Sha256::digest(ENCODED));
                     assert!(sidecar.contains(&output), "the hash of the output: {sidecar}");
                     assert!(!sidecar.contains("output_loudness_unverified"), "{sidecar}");
                     assert!(!sidecar.contains("keyframe_scan_failed"), "{sidecar}");
@@ -4744,6 +4773,145 @@ mod tests {
                     assert_eq!(job.phase, jobs::JobPhase::Failed);
                     assert_eq!(job.error.as_deref(), Some("Audio measurement failed: no decoder"));
                     assert_eq!((rows[0].0.as_str(), rows[0].1.as_deref()), ("error", Some(hash.as_str())));
+                }
+            }
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Two identical files that come together, from two folders, the second one
+    /// uploaded. The second deleted the row of the first while it was encoded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_second_of_two_identical_files_is_judged_when_the_first_has_ended() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum First {
+            IsReady,
+            /// Over something in the file: the other would fail the same way.
+            FailsForItsBytes,
+            Panics,
+            IsCancelled,
+            IsStopped,
+            /// The same length, leader and tail, and other bytes between them.
+            IsAnotherFile,
+        }
+        let measured = probe::MeasuredLoudness {
+            input_i: -20.0,
+            input_tp: -3.0,
+            input_lra: 5.0,
+            input_thresh: -30.0,
+            target_offset: 0.0,
+            is_linear: true,
+            target_i: -23.0,
+            target_tp: -1.0,
+            target_lra: 7.0,
+            is_silent: false,
+            is_short: false,
+        };
+        for first in [
+            First::IsReady,
+            First::FailsForItsBytes,
+            First::Panics,
+            First::IsCancelled,
+            First::IsStopped,
+            First::IsAnotherFile,
+        ] {
+            let (queue, pool, mut cfg, root) = adoption_fixture("twice").await;
+            let sent = root.join("sent");
+            std::fs::create_dir_all(&sent).unwrap();
+            cfg.input_folders.push(config::InputFolder { path: sent.to_string_lossy().into_owned(), ..Default::default() });
+            let tools = stub_tools(&root.join("tools"));
+            let (a, b) = (Path::new(&cfg.paths.watch_folder).join("a.mov"), sent.join("b.mov"));
+            let mut bytes = vec![7u8; 1 << 20];
+            std::fs::write(&a, &bytes).unwrap();
+            if first == First::IsAnotherFile {
+                bytes[300_000] = 8;
+            }
+            std::fs::write(&b, &bytes).unwrap();
+            let meta = std::fs::metadata(&b).unwrap();
+            let intake = db::Intake {
+                upload_id: "up".into(),
+                input_path: b.to_string_lossy().into_owned(),
+                size_bytes: meta.len() as i64,
+                mtime_secs: crate::upload::mtime_secs(&meta),
+                rating: crate::upload::rating_for("promo"),
+                virtual_folder: None,
+                source: None,
+                asset_uuid: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                moved: false,
+            };
+            db::save_intake(&pool, &intake).await.unwrap();
+
+            let ingest = |file: &Path, measurer: Measurer, running: StillRunning| {
+                let (queue, tools, cfg, pool, file) = (queue.clone(), tools.clone(), cfg.clone(), pool.clone(), file.to_path_buf());
+                tokio::task::spawn_blocking(move || {
+                    process_file_sync_with_runner_and_measurer(
+                        &queue, &tools, Path::new(&cfg.paths.target_folder), &file, &cfg, &pool,
+                        Default::default(), None, &AfterEncode(Box::new(|| {})), &measurer, running,
+                    )
+                })
+            };
+            let (is_there, there) = std::sync::mpsc::channel::<()>();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            let may_go_on = std::sync::Mutex::new(may_go_on);
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let slow = Measurer(Box::new({
+                let (queue, runs, measured) = (queue.clone(), runs.clone(), measured.clone());
+                move || {
+                    is_there.send(()).unwrap();
+                    may_go_on.lock().unwrap().recv().unwrap();
+                    match first {
+                        First::IsReady | First::IsAnotherFile => return Ok(Some(measured.clone())),
+                        First::FailsForItsBytes => return Err("no decoder".into()),
+                        First::Panics => panic!("made up by the test"),
+                        First::IsCancelled => queue.request_cancel(&queue.all()[0].id).unwrap(),
+                        First::IsStopped => runs.store(false, std::sync::atomic::Ordering::SeqCst),
+                    }
+                    Err("interrupted".into())
+                }
+            }));
+            let of_a = ingest(&a, slow, std::sync::Arc::new(move || runs.load(std::sync::atomic::Ordering::SeqCst)));
+            tokio::task::spawn_blocking(move || there.recv().unwrap()).await.unwrap();
+            let rows = async || -> Vec<(String, String)> {
+                sqlx::query_as("SELECT uuid, status FROM media_assets ORDER BY rowid").fetch_all(&pool).await.unwrap()
+            };
+            let before = rows().await;
+            assert_eq!(before.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["processing"]);
+
+            let again = || {
+                let measured = measured.clone();
+                ingest(&b, Measurer(Box::new(move || Ok(Some(measured.clone())))), std::sync::Arc::new(|| true))
+            };
+            assert!(matches!(again().await.unwrap(), Processed::SameSourceRuns(_)), "{first:?}");
+            assert_eq!((rows().await, queue.all().len()), (before.clone(), 1), "{first:?}: nothing is touched");
+
+            go_on.send(()).unwrap();
+            assert_eq!(of_a.await.unwrap(), Processed::Done);
+            assert_eq!(again().await.unwrap(), Processed::Done);
+            let after = rows().await;
+            let ready: Vec<_> = after.iter().filter(|r| r.1 == "ready").map(|r| r.0.clone()).collect();
+            let files = std::fs::read_dir(Path::new(&cfg.paths.target_folder).join("videos")).unwrap().count();
+            let told = db::find_intake(&pool, "up").await.unwrap().unwrap().asset_uuid.expect("told which asset");
+            let of_b = queue.all().into_iter().find(|j| j.input_path.ends_with("b.mov")).unwrap();
+            match first {
+                First::IsReady | First::FailsForItsBytes => {
+                    let good = usize::from(first == First::IsReady);
+                    assert_eq!((after.len(), ready.len(), files), (1, good, good), "{first:?}");
+                    assert_eq!((of_b.phase, &told, &after[0].0), (jobs::JobPhase::Skipped, &before[0].0, &before[0].0));
+                }
+                First::IsAnotherFile => {
+                    assert_eq!((ready.len(), files), (2, 2));
+                    assert!(ready[0] == before[0].0 && told == ready[1]);
+                }
+                _ => {
+                    // What a panic leaves is found by its hash, or swept at the
+                    // next start when the hash was not there yet.
+                    let left = after.iter().filter(|r| first == First::Panics && r.1 == "processing").count();
+                    assert_eq!((after.len() - left, ready.len(), files), (1, 1, 1), "{first:?} {after:?}");
+                    assert_eq!((of_b.phase, &told), (jobs::JobPhase::Completed, &ready[0]), "{first:?}");
+                    let row = db::find_by_uuid(&pool, &told).await.unwrap().unwrap();
+                    assert_eq!(row.rating, "NONE|NONE|PROMO|[]");
                 }
             }
             pool.close().await;

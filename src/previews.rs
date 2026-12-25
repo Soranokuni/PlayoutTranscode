@@ -207,34 +207,108 @@ pub struct Situation {
     /// An ingest runs or is about to.
     pub busy: bool,
     pub light: bool,
+    /// No Aether ever reported here, so nobody knows what is on air, and the
+    /// operator did not ask for the old files either.
+    pub unasked: bool,
+}
+
+/// What old files wait for, for the status. What somebody can do something
+/// about comes first.
+fn in_the_way(s: Situation) -> Option<&'static str> {
+    [(s.light, "light"), (s.unasked, "start"), (s.on_air, "on_air"), (s.paused, "paused"), (s.busy, "ingest")]
+        .into_iter()
+        .find_map(|(is, why)| is.then_some(why))
 }
 
 /// `due`: a file that was just ingested or cut, which somebody is waiting to
 /// see. Anything else is catching up, and gives way to everything.
 pub fn may_run(due: bool, s: Situation) -> bool {
-    if s.paused {
-        return false;
-    }
     if due {
-        !(s.on_air && s.tight)
+        !(s.paused || s.on_air && s.tight)
     } else {
-        !(s.on_air || s.busy || s.light)
+        in_the_way(s).is_none()
     }
 }
 
 /// For the status of the service.
 #[derive(Debug, Default)]
 pub struct Progress {
+    /// There is a worker.
+    works: AtomicBool,
+    light: AtomicBool,
     active: AtomicBool,
     backlog: AtomicUsize,
+    /// The operator wants the old files now. Until they are done, or the run ends.
+    asked: AtomicBool,
+    wake: tokio::sync::Notify,
 }
 
 impl Progress {
-    pub fn status(&self) -> serde_json::Value {
+    fn situation(&self, handle: &ServiceHandle) -> Situation {
+        let guard = &handle.air_guard;
+        Situation {
+            paused: handle.slots.paused_since().is_some(),
+            on_air: guard.mode() == crate::air_guard::Mode::Guarded,
+            tight: guard.playout_is_tight(),
+            busy: !handle.slots.idle(),
+            light: self.light.load(Ordering::SeqCst),
+            unasked: !guard.was_ever_heard() && !self.asked.load(Ordering::SeqCst),
+        }
+    }
+
+    fn status(&self, handle: &ServiceHandle) -> serde_json::Value {
+        let backlog = self.backlog.load(Ordering::SeqCst);
         serde_json::json!({
             "active": self.active.load(Ordering::SeqCst),
-            "backlog": self.backlog.load(Ordering::SeqCst),
+            "backlog": backlog,
+            // Null when nothing is in the way, or nothing is left.
+            "waiting_for": if backlog == 0 { None } else { in_the_way(self.situation(handle)) },
+            "asked": self.asked.load(Ordering::SeqCst),
         })
+    }
+}
+
+impl ServiceHandle {
+    pub fn previews_status(&self) -> serde_json::Value {
+        self.previews.status(self)
+    }
+
+    /// The operator starts or stops the catching up with old files. It reads
+    /// each of them, from the disk that may be on air.
+    pub fn catch_up(&self, on: bool) -> Result<(), &'static str> {
+        let p = &self.previews;
+        if on && !p.works.load(Ordering::SeqCst) {
+            return Err("not_running");
+        }
+        if on && p.light.load(Ordering::SeqCst) {
+            return Err("light");
+        }
+        p.asked.store(on, Ordering::SeqCst);
+        p.wake.notify_one();
+        Ok(())
+    }
+}
+
+/// While there is a worker. Gone with it, however it ends: the next run asks again.
+struct Working(Arc<Progress>);
+
+impl Working {
+    fn new(progress: &Arc<Progress>, light: bool) -> Self {
+        progress.light.store(light, Ordering::SeqCst);
+        // Asked for in the moment the last run ended.
+        progress.asked.store(false, Ordering::SeqCst);
+        progress.works.store(true, Ordering::SeqCst);
+        Self(progress.clone())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let p = &self.0;
+        for flag in [&p.works, &p.active, &p.asked] {
+            flag.store(false, Ordering::SeqCst);
+        }
+        p.backlog.store(0, Ordering::SeqCst);
     }
 }
 
@@ -269,6 +343,13 @@ impl Task {
     }
 }
 
+/// Whether what the operator asked for is done. What cannot be made is no
+/// reason to go on; a disk that is full or a share that is away for a while is.
+fn old_ones_are_done(todo: &[Task], later: &Later) -> bool {
+    let soon = Instant::now() + LATER;
+    todo.iter().all(|t| t.row.due || later.get(&t.key()).is_some_and(|until| *until > soon))
+}
+
 impl Worker {
     async fn todo(&self) -> Result<Vec<Task>, sqlx::Error> {
         let mut todo = Vec::new();
@@ -287,19 +368,14 @@ impl Worker {
     }
 
     fn situation(&self) -> Situation {
-        let guard = &self.handle.air_guard;
-        Situation {
-            paused: self.handle.slots.paused_since().is_some(),
-            on_air: guard.mode() == crate::air_guard::Mode::Guarded,
-            tight: guard.playout_is_tight(),
-            busy: !self.handle.slots.idle(),
-            light: self.light,
-        }
+        self.handle.previews.situation(&self.handle)
     }
 
     /// Runs beside the ingest for as long as its run lasts, one file at a time.
     pub async fn run(self) {
         let Some(dir) = dir_of(&self.pool) else { return };
+        let progress = &self.handle.previews;
+        let _working = Working::new(progress, self.light);
         if let Err(e) = tidy(&self.pool, &dir).await {
             tracing::warn!("Previews: the folder could not be checked: {}", e);
         }
@@ -312,19 +388,23 @@ impl Worker {
         let mut unannounced = false;
         let mut announced = Instant::now();
         loop {
-            let mut todo = match self.todo().await {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("Previews: could not read the registry: {}", e);
-                    Vec::new()
-                }
-            };
+            let asked = progress.asked.load(Ordering::SeqCst);
+            let found = self.todo().await;
+            let known = found.is_ok();
+            let mut todo = found.unwrap_or_else(|e| {
+                tracing::warn!("Previews: could not read the registry: {}", e);
+                Vec::new()
+            });
             later.retain(|_, until| *until > Instant::now());
+            let done = known && old_ones_are_done(&todo, &later);
             let waiting = todo.len();
             todo.retain(|t| !later.contains_key(&t.key()));
             todo.sort_by_key(|t| (t.findings, if t.findings { cut_short.get(&t.row.uuid).copied().unwrap_or(0) } else { 0 }));
             let backlog = todo.iter().filter(|t| !t.row.due).count();
-            self.handle.previews.backlog.store(backlog, Ordering::SeqCst);
+            progress.backlog.store(backlog, Ordering::SeqCst);
+            if asked && done {
+                progress.asked.store(false, Ordering::SeqCst);
+            }
 
             // Old files are told in groups: each one would make every open
             // library read its whole list again.
@@ -336,19 +416,20 @@ impl Worker {
 
             let now = self.situation();
             let Some(task) = todo.into_iter().find(|t| may_run(t.row.due, now)) else {
-                if waiting == 0 {
-                    self.jobs.library_change().await;
-                } else {
-                    // What is in the way ends without telling.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), self.jobs.library_change()).await;
+                // What is in the way ends without telling.
+                let look_again = Duration::from_secs(if waiting == 0 { 24 * 60 * 60 } else { 5 });
+                tokio::select! {
+                    _ = self.jobs.library_change() => {}
+                    _ = progress.wake.notified() => {}
+                    _ = tokio::time::sleep(look_again) => {}
                 }
                 continue;
             };
 
-            self.handle.previews.active.store(true, Ordering::SeqCst);
+            progress.active.store(true, Ordering::SeqCst);
             let next = &task.row;
             let made = if task.findings { self.look_at(&next.uuid, &later).await } else { self.make_one(&dir, next).await };
-            self.handle.previews.active.store(false, Ordering::SeqCst);
+            progress.active.store(false, Ordering::SeqCst);
             match made {
                 Ok(()) if next.due => self.announce(Some(&next.uuid)),
                 Ok(()) => unannounced = true,
@@ -1116,6 +1197,93 @@ mod tests {
         assert_eq!(check(Situation { busy: true, ..calm }), (true, false));
         assert_eq!(check(Situation { light: true, ..calm }), (true, false));
         assert_eq!(check(Situation { paused: true, ..calm }), (false, false));
+        assert_eq!(check(Situation { unasked: true, ..calm }), (true, false));
+    }
+
+    /// A handle whose guard leaves the children of the other tests alone.
+    fn quiet_handle() -> ServiceHandle {
+        let mut handle = ServiceHandle::new();
+        handle.air_guard = crate::air_guard::AirGuard::new(handle.slots.clone(), Box::new(|_| Ok(())));
+        handle.slots.set_max(1);
+        handle
+    }
+
+    fn hint(handle: &ServiceHandle, on_air: bool) {
+        handle.air_guard.hint(crate::air_guard::HostHint { on_air, headroom: None }, true);
+    }
+
+    /// Aether of the station does not report yet. Until one does, the library is
+    /// not read behind the operator's back, not after a restart either.
+    #[test]
+    fn old_files_wait_for_an_aether_that_reports_or_for_the_operator() {
+        let handle = quiet_handle();
+        assert_eq!(handle.catch_up(true), Err("not_running"));
+        let run = Working::new(&handle.previews, false);
+        let old_and_new = |h: &ServiceHandle| {
+            let s = h.previews.situation(h);
+            (may_run(false, s), may_run(true, s))
+        };
+        let waits_for = |h: &ServiceHandle| h.previews_status()["waiting_for"].clone();
+        assert!(waits_for(&handle).is_null(), "nothing is left to do");
+        handle.previews.backlog.store(3, Ordering::SeqCst);
+        assert_eq!((old_and_new(&handle), waits_for(&handle)), ((false, true), "start".into()));
+
+        // Asked for, and taken back. The rest still comes first.
+        handle.catch_up(true).unwrap();
+        assert_eq!((old_and_new(&handle), waits_for(&handle).is_null()), ((true, true), true));
+        assert_eq!(handle.previews_status()["asked"], true);
+        let slot = handle.slots.try_acquire();
+        assert_eq!((old_and_new(&handle), waits_for(&handle)), ((false, true), "ingest".into()));
+        drop(slot);
+        handle.catch_up(false).unwrap();
+        assert_eq!(waits_for(&handle), "start");
+
+        // It holds until the run ends, and is not remembered.
+        handle.catch_up(true).unwrap();
+        drop(run);
+        let run = Working::new(&handle.previews, false);
+        assert_eq!(old_and_new(&handle), (false, true));
+
+        // Nor is what was asked for in the moment it ended.
+        drop(run);
+        handle.previews.asked.store(true, Ordering::SeqCst);
+        let run = Working::new(&handle.previews, false);
+        assert_eq!(old_and_new(&handle), (false, true));
+
+        // Once an Aether reports, it decides.
+        hint(&handle, false);
+        assert_eq!(old_and_new(&handle), (true, true));
+        hint(&handle, true);
+        handle.catch_up(true).unwrap();
+        handle.previews.backlog.store(3, Ordering::SeqCst);
+        assert_eq!((old_and_new(&handle), waits_for(&handle)), ((false, true), "on_air".into()));
+
+        // After a restart too: on air when it was last heard is on air, also
+        // with the contact lost, and off air is off air.
+        for (on_air, old) in [(true, false), (false, true)] {
+            hint(&handle, on_air);
+            let next = quiet_handle();
+            next.air_guard.restore(&handle.air_guard.saved().unwrap());
+            let _run = Working::new(&next.previews, false);
+            assert_eq!(old_and_new(&next), (old, true));
+        }
+
+        drop(run);
+        let _run = Working::new(&handle.previews, true);
+        assert_eq!(handle.catch_up(true), Err("light"));
+    }
+
+    #[test]
+    fn what_was_asked_for_ends_when_only_hopeless_files_are_left() {
+        let task = |uuid: &str, due| Task { row: db::PreviewCandidate { uuid: uuid.into(), due, tries: 0 }, findings: false };
+        let mut later = Later::new();
+        assert!(old_ones_are_done(&[task("new", true)], &later));
+        let old = [task("old", false)];
+        assert!(!old_ones_are_done(&old, &later));
+        later.insert(old[0].key(), Instant::now() + LATER);
+        assert!(!old_ones_are_done(&old, &later), "the share may be back in five minutes");
+        later.insert(old[0].key(), Instant::now() + LATER_IF_GONE);
+        assert!(old_ones_are_done(&old, &later));
     }
 
     /// What a deletion left behind goes, what a row lost is made again, and
@@ -1182,14 +1350,12 @@ mod tests {
         let_go("D:/t/nobody-reads-this.mp4").await;
     }
 
-    /// The worker with the real FFmpeg, whose folder is in PLAYOUT_TEST_FFMPEG:
-    /// the CI has none, and this test then checks nothing.
+    /// The worker with the real FFmpeg, whose folder is in PLAYOUT_TEST_FFMPEG.
+    /// The CI has none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
     async fn the_worker_makes_them_keeps_up_with_changes_and_lets_go() {
-        let Some(bin) = std::env::var_os("PLAYOUT_TEST_FFMPEG").map(PathBuf::from) else {
-            eprintln!("PLAYOUT_TEST_FFMPEG is not set: skipped");
-            return;
-        };
+        let bin = PathBuf::from(std::env::var_os("PLAYOUT_TEST_FFMPEG").expect("the folder of FFmpeg"));
         let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         let tools = ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
         let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
@@ -1225,7 +1391,7 @@ mod tests {
 
         let (events, _keep) = tokio::sync::broadcast::channel(64);
         let jobs = JobQueue::new(events, Some(pool.clone()));
-        let handle = ServiceHandle::new();
+        let handle = quiet_handle();
         let generation = handle.run_nothing();
         ready("sound", clip("sound.mp4", true, 4), 4_000).await;
         ready("mute", clip("mute.mp4", false, 4), 4_000).await;
@@ -1254,6 +1420,11 @@ mod tests {
             }
             panic!("{:?}", db::preview_candidates(&pool).await);
         };
+        // From before this run, so not by itself: nobody knows what is on air.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(db::preview_candidates(&pool).await.unwrap().len(), 3);
+        assert_eq!(handle.previews_status()["waiting_for"], "start");
+        handle.catch_up(true).unwrap();
         nothing_left().await;
         let has = |a: &MediaAsset, kind| file_of(&dir, kind, &a.uuid, &a.current_path).is_file();
         let sound = row("sound").await;
@@ -1278,6 +1449,15 @@ mod tests {
         };
         looked_at("sound").await;
         looked_at("mute").await;
+        for n in 0.. {
+            if handle.previews_status()["asked"] == false {
+                break;
+            }
+            assert!(n < 400, "it holds until they are done, and no longer");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // From here on an Aether reports.
+        hint(&handle, false);
         let sidecar = std::fs::read_to_string(crate::identity::sidecar_path_for(Path::new(&sound.current_path))).unwrap();
         let sidecar: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
         let black = sidecar["analysis"]["black"][0][0].as_i64().unwrap();
@@ -1385,6 +1565,8 @@ mod tests {
         assert!(gone.media_removed && gone.cleanup_failures.is_empty(), "{gone:?}");
 
         running.abort();
+        let _ = running.await;
+        assert_eq!(handle.catch_up(true), Err("not_running"), "nor is anything asked of the next run");
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }

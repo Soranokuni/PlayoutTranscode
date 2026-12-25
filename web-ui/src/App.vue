@@ -344,6 +344,15 @@
               </select>
               <span class="text-muted field-note">Made after a file is ready. Older files follow while nothing is ingested and Aether is not on air.</span>
             </div>
+            <div v-if="oldFiles && airGuard?.on_air === null && (oldFiles.asked || oldFiles.waiting_for === 'start')" class="form-row" role="status">
+              <span class="field-note">
+                {{ oldFiles.backlog }} left to do for older files. No Aether has ever reported here, so they wait for you.
+                <strong style="color:var(--accent-amber)">It reads a lot from the disk: better outside the programme.</strong>
+              </span>
+              <button type="button" class="btn" :disabled="serviceBusy" @click="onCatchUp(!oldFiles.asked)">
+                {{ oldFiles.asked ? 'Stop' : 'Start now' }}
+              </button>
+            </div>
             <div class="form-row">
               <label for="f-max-concurrent">Max concurrent</label>
               <input id="f-max-concurrent" type="number" min="1" max="16" v-model.number="editConcurrency" class="input" style="width:70px" />
@@ -485,7 +494,7 @@ const activeTab = ref('dashboard')
 const {
   jobs, assets, watchfolder, stats, config, toolchain,
   serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs, health,
-  fetchConfig, putConfig, startService, stopService, releaseAirGuard,
+  fetchConfig, putConfig, startService, stopService, releaseAirGuard, setCatchUp,
   setQueuePaused, fetchQueueOrder,
   setJobPriority, waitForStopped, downloadFFmpeg,
   setLogPolling, clearLogs, retryJob, cancelJob, retryAllFailed, dismissJob, dismissFinishedJobs,
@@ -648,6 +657,18 @@ const airGuardText = computed(() => {
     ? `Aether was on air and has stopped answering. The limit stays: ${limit}. If nothing is on air, press Full speed.`
     : `Aether is on air: ${limit}.`
 })
+
+const oldFiles = computed(() => serviceStatus.value?.previews)
+
+async function onCatchUp(on: boolean) {
+  if (serviceBusy.value) return
+  serviceBusy.value = true
+  try {
+    await setCatchUp(on)
+  } finally {
+    serviceBusy.value = false
+  }
+}
 
 async function onFullSpeed() {
   if (serviceBusy.value) return

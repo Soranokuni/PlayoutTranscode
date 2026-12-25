@@ -895,7 +895,7 @@ pub fn start_processing_loop(
                         let existing = jobs.find_pending_by_input_path(&path.to_string_lossy());
                         // Already waiting for a slot, with a task behind it: a
                         // second dispatch would process it twice.
-                        if existing.as_ref().is_some_and(|j| has_a_task(j, &gate.slots)) {
+                        if existing.as_ref().is_some_and(|j| has_a_task(j, &gate.slots, &jobs)) {
                             continue;
                         }
                         let existing = existing.map(|j| j.id);
@@ -979,8 +979,8 @@ fn may_take_every_core(
 /// first ingest is known by its record until the processor starts to probe,
 /// which can be minutes after its slot came, with a long file to hash. A retried
 /// or recovered one is known only while it waits.
-fn has_a_task(job: &crate::jobs::JobRecord, slots: &Slots) -> bool {
-    job.waiting_for_slot || slots.waits(&job.id)
+fn has_a_task(job: &crate::jobs::JobRecord, slots: &Slots, jobs: &JobQueue) -> bool {
+    job.waiting_for_slot || slots.waits(&job.id) || jobs.is_parked(&job.id)
 }
 
 /// Dispatches one input file through the concurrency semaphore into the processor.
@@ -1004,7 +1004,7 @@ fn dispatch_one(
 ) {
     // Has its place already: the watcher offered the file between the request
     // for a retry and here.
-    if existing_job_id.as_deref().is_some_and(|id| gate.slots.waits(id)) {
+    if existing_job_id.as_deref().is_some_and(|id| gate.slots.waits(id) || jobs.is_parked(id)) {
         return;
     }
     let t = tools.clone();
@@ -1023,15 +1023,9 @@ fn dispatch_one(
     let ready_permit = gate.slots.try_acquire();
     let mut forget_on_exit = None;
     if ready_permit.is_none() && existing.is_none() {
-        let mut job = crate::jobs::JobRecord::new(&path.to_string_lossy(), "pending");
-        job.priority = cfg.rule_by_name(&path).and_then(|r| r.priority).unwrap_or_default();
-        let id = job.id.clone();
-        jobs.push_waiting(job);
-        existing = jobs.get(&id);
-        forget_on_exit = Some(ForgetWaiting {
-            queue: jobs.clone(),
-            id,
-        });
+        let waiting = show_waiting(jobs, cfg, &path);
+        existing = jobs.get(&waiting.id);
+        forget_on_exit = Some(waiting);
     }
 
     // The queue knows a waiting job by its record, which every one of them has.
@@ -1051,31 +1045,14 @@ fn dispatch_one(
         // Dropped on every way out of this task, including the runtime
         // dropping it mid-wait at a stop: a record still only waiting then
         // goes, instead of sitting Queued until the process restarts.
-        let _forget_on_exit = forget_on_exit;
+        let mut _forget_on_exit = forget_on_exit;
+        let (mut existing, mut job_id) = (existing, job_id);
         // Wait for an available concurrency slot without blocking the main event loop
-        let permit = match turn {
+        let mut permit = match turn {
             Some(turn) => turn.await,
             None => ready_permit,
         };
-        let Some(permit) = permit else {
-            return;
-        };
 
-        // If the service stopped -- or stopped and started again -- while this
-        // task waited for a permit, exit cleanly.
-        if !gate.is_current_run(generation) {
-            return;
-        }
-        jq.stops_waiting(&job_id);
-
-        // PL-02. The processor used to have no idea the service was stopping:
-        // a stop killed ffmpeg, the processor read that as a retryable
-        // "ffmpeg exited with code 1", and relaunched an ffmpeg nobody would
-        // ever kill -- which is also why a stop sat in `Stopping` for the
-        // whole re-encode.
-        let run_gate = gate.clone();
-        let still_running: crate::processor::StillRunning =
-            Arc::new(move || run_gate.is_current_run(generation));
         // More threads than the settings give, only where no other job needs
         // them.
         let alone_gate = gate.clone();
@@ -1085,24 +1062,86 @@ fn dispatch_one(
                 alone_gate.slots.quiet() && may_take_every_core(profile, &alone_gate.air_guard)
             }),
         };
-        let _ = tokio::task::spawn_blocking(move || {
-            // Permit is moved here and kept alive for the full duration of processing
-            let _held_permit = permit;
-            crate::processor::process_file_sync_with_runner(
-                &jq,
-                &t,
-                &tg,
-                &path,
-                &c,
-                &p,
-                apids,
-                existing,
-                &runner,
-                still_running,
-            );
-        })
-        .await;
+        // PL-02. The processor used to have no idea the service was stopping:
+        // a stop killed ffmpeg, the processor read that as a retryable
+        // "ffmpeg exited with code 1", and relaunched an ffmpeg nobody would
+        // ever kill -- which is also why a stop sat in `Stopping` for the
+        // whole re-encode.
+        let run_gate = gate.clone();
+        let still_running: crate::processor::StillRunning =
+            Arc::new(move || run_gate.is_current_run(generation));
+
+        // Once, except for a file that another job is ingesting already.
+        loop {
+            let Some(held) = permit else {
+                return;
+            };
+
+            // If the service stopped -- or stopped and started again -- while this
+            // task waited for a permit, exit cleanly.
+            if !gate.is_current_run(generation) {
+                return;
+            }
+            let priority = jq.get(&job_id).map(|j| j.priority);
+            jq.stops_waiting(&job_id);
+
+            let (jobs, t, tg, path, c, p) = (jq.clone(), t.clone(), tg.clone(), path.clone(), c.clone(), p.clone());
+            let (apids, runner, running) = (apids.clone(), runner.clone(), still_running.clone());
+            let input = path.clone();
+            let cfg = c.clone();
+            let processed = tokio::task::spawn_blocking(move || {
+                // Permit is moved here and kept alive for the full duration of processing
+                let _held_permit = held;
+                crate::processor::process_file_sync_with_runner(
+                    &jobs, &t, &tg, &path, &c, &p, apids, existing, &runner, running,
+                )
+            })
+            .await;
+            let Ok(crate::processor::Processed::SameSourceRuns(source)) = processed else {
+                return;
+            };
+
+            // Its slot is free again. The first may need it: a wait with it, and one
+            // slot in all, would never end.
+            if jq.get(&job_id).is_none() {
+                let waiting = show_waiting(&jq, &cfg, &input);
+                job_id = waiting.id.clone();
+                _forget_on_exit = Some(waiting);
+            }
+            let wanted = priority.or_else(|| jq.get(&job_id).map(|j| j.priority)).unwrap_or_default();
+            let parked = jq.park(&job_id, wanted);
+            // Not when it was cancelled, nor when the file that is being ingested
+            // is this one: a retry the watcher offered once more while it was
+            // hashed has two tasks and one record.
+            let waits =
+                || jq.get(&job_id).is_some_and(|j| j.phase == crate::jobs::JobPhase::Queued && !j.cancel_requested);
+            if !jq.source_is_free(source, || gate.is_current_run(generation) && waits()).await {
+                return;
+            }
+            jq.show_waiting_for_slot(&job_id);
+            let priority = jq.get(&job_id).map(|j| j.priority).unwrap_or_default();
+            let turn = gate.slots.acquire(&job_id, priority);
+            // Changed just before it was in the queue.
+            if let Some(now) = jq.get(&job_id).map(|j| j.priority).filter(|now| *now != priority) {
+                gate.slots.set_priority(&job_id, now);
+            }
+            drop(parked);
+            if !waits() {
+                gate.slots.forget(&job_id);
+            }
+            permit = turn.await;
+            existing = jq.get(&job_id);
+        }
     });
+}
+
+/// A record for a file that has none and has to wait.
+fn show_waiting(jobs: &JobQueue, cfg: &config::AppConfig, path: &Path) -> ForgetWaiting {
+    let mut job = crate::jobs::JobRecord::new(&path.to_string_lossy(), "pending");
+    job.priority = cfg.rule_by_name(path).and_then(|r| r.priority).unwrap_or_default();
+    let id = job.id.clone();
+    jobs.push_waiting(job);
+    ForgetWaiting { queue: jobs.clone(), id }
 }
 
 /// Keeps [`ServiceHandle::missing_folders`], and says when a folder goes away
@@ -1421,7 +1460,7 @@ mod lifecycle_tests {
         offer("retried.mxf", Some(id.clone()));
         assert_eq!(handle.slots.order(), [id.clone(), new.clone()], "a retry of what waits already");
         // What the loop asks before it dispatches an offered file.
-        let has_task = |id: &str| has_a_task(&jobs.get(id).unwrap(), &handle.slots);
+        let has_task = |id: &str| has_a_task(&jobs.get(id).unwrap(), &handle.slots, &jobs);
         assert!(has_task(&id) && has_task(&new));
         // The slot is there and the file is being hashed.
         handle.slots.forget(&new);
@@ -1454,6 +1493,115 @@ mod lifecycle_tests {
         jobs.request_cancel(&gone_id).unwrap();
         offer("gone.mxf", Some(gone_id));
         assert!(handle.slots.order().is_empty());
+    }
+
+    /// A file whose twin is being ingested waits for the end of that, with one
+    /// place, which can be cancelled and stopped, and without a slot: there may
+    /// be only one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_twin_of_a_running_file_waits_without_a_slot() {
+        use crate::air_guard::Priority;
+        use crate::jobs::JobPhase;
+        let root = std::env::temp_dir().join(format!("pt-twin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("watch")).unwrap();
+        let pool = crate::db::init_pool(&root.join("jobs.db")).await.unwrap();
+        let mut cfg = config::AppConfig::default();
+        cfg.paths.watch_folder = root.join("watch").to_string_lossy().into_owned();
+        cfg.paths.target_folder = root.join("target").to_string_lossy().into_owned();
+        let tools = bootstrap::ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() };
+        let (target, pids): (PathBuf, ActivePids) = (root.join("target"), Default::default());
+        let file = |name: &str| {
+            let path = root.join("watch").join(name);
+            std::fs::write(&path, vec![7u8; 4096]).unwrap();
+            path
+        };
+        let handle = ServiceHandle::new();
+        handle.slots.set_max(1);
+        let generation = handle.begin_start(0).unwrap();
+        handle.run_state.lock().state = ServiceState::Running;
+        let jobs = JobQueue::new(tokio::sync::broadcast::channel(64).0, None);
+        let offer = |path: &Path, id: Option<String>| {
+            dispatch_one(&tools, &cfg, &jobs, &target, &pool, &pids, path.into(), id, &handle, generation)
+        };
+        let until = async |what: &str, is: &dyn Fn() -> bool| {
+            for _ in 0..800 {
+                if is() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what}: {:?}", jobs.all());
+        };
+        let of = |path: &Path| jobs.all().into_iter().find(|j| j.input_path == path.to_string_lossy());
+        let parked = |path: &Path| of(path).is_some_and(|j| jobs.is_parked(&j.id));
+
+        // The first one, at work.
+        let first = file("a.mxf");
+        let source = crate::fingerprint::compute_sampled_fingerprint(&first).unwrap();
+        let at_work = jobs.claim_source(source).unwrap();
+        assert!(jobs.claim_source(source).is_none());
+
+        // One nobody has seen, and a retry, which has its record.
+        let (new, old) = (file("b.mxf"), file("c.mxf"));
+        offer(&new, None);
+        until("the new one waits", &|| parked(&new)).await;
+        let record = crate::jobs::JobRecord::new(&old.to_string_lossy(), "ProfileA");
+        let old_id = record.id.clone();
+        jobs.push(record);
+        offer(&old, Some(old_id.clone()));
+        until("the retry waits", &|| parked(&old)).await;
+        assert!(handle.slots.idle() && handle.slots.try_acquire().is_some(), "neither holds the only slot");
+        let shown = of(&new).unwrap();
+        assert_eq!((shown.phase, shown.current_stage.as_str()), (JobPhase::Queued, "Waiting: the same file is being ingested"));
+        // Not a second time, whoever asks.
+        assert!([&new, &old].iter().all(|p| has_a_task(&of(p).unwrap(), &handle.slots, &jobs)));
+        offer(&old, Some(old_id.clone()));
+        assert!(jobs.set_priority(&shown.id, Priority::High));
+
+        // Both go on when the first ends, by their priority, and one by one:
+        // each is the twin of the other.
+        handle.slots.pause(Some("now".into()));
+        drop(at_work);
+        until("they wait for a slot", &|| handle.slots.order().len() == 2).await;
+        assert_eq!(handle.slots.order(), [shown.id.clone(), old_id.clone()]);
+        assert_eq!(of(&new).unwrap().current_stage, "Waiting for a free slot");
+        assert!(!parked(&new) && !parked(&old));
+        handle.slots.pause(None);
+        until("they end", &|| jobs.pending().is_empty() && jobs.all().iter().all(|j| j.phase.is_terminal())).await;
+        assert_eq!(jobs.all().len(), 2);
+        until("nothing is held", &|| handle.slots.idle()).await;
+        let at_work = jobs.claim_source(source).expect("the claims are gone too");
+
+        // The file at work is this very job, which the watcher offered again.
+        let same = file("same.mxf");
+        let mut record = crate::jobs::JobRecord::new(&same.to_string_lossy(), "ProfileA");
+        record.transition_to(JobPhase::Probing, None).unwrap();
+        let (same_id, as_it_was) = (record.id.clone(), record.clone());
+        jobs.push(record);
+        offer(&same, Some(same_id.clone()));
+        until("it has let go", &|| handle.slots.idle() && !jobs.is_parked(&same_id)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = jobs.get(&same_id).unwrap();
+        assert_eq!((now.phase, &now.current_stage, now.error), (JobPhase::Probing, &as_it_was.current_stage, None));
+
+        // Cancelled while it waits: it never starts.
+        let unwanted = file("d.mxf");
+        offer(&unwanted, None);
+        until("it waits", &|| parked(&unwanted)).await;
+        jobs.request_cancel(&of(&unwanted).unwrap().id).unwrap();
+        until("it is let go", &|| !parked(&unwanted)).await;
+        assert_eq!(of(&unwanted).unwrap().phase, JobPhase::Cancelled);
+
+        // Stopped while it waits: it leaves nothing, so the next start offers it.
+        let later = file("e.mxf");
+        offer(&later, None);
+        until("it waits", &|| parked(&later)).await;
+        handle.run_state.lock().generation += 1;
+        until("it is gone", &|| of(&later).is_none()).await;
+        drop(at_work);
+        assert!(handle.slots.idle() && handle.slots.order().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A file whose processing thread panics before it shows a phase -- while it
@@ -1507,7 +1655,7 @@ mod lifecycle_tests {
 
         offer();
         let id = pending().expect("it waits").id;
-        assert!(has_a_task(&jobs.get(&id).unwrap(), &handle.slots));
+        assert!(has_a_task(&jobs.get(&id).unwrap(), &handle.slots, &jobs));
         // Its turn, also during the pause.
         handle.slots.set_priority(&id, crate::air_guard::Priority::Now);
         for _ in 0..500 {

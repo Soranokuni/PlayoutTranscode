@@ -172,7 +172,14 @@ The files are in `<data>/previews/`, not beside the media, because CasparCG's sc
 there. They can be deleted at any time and are made again. `[performance] previews` is `auto` (on in Normal
 and Full, off in Light), `on` or `off`. New files get theirs also while Aether is on air, unless it says it is
 short of time; old files are caught up with only when nothing is on air, paused, or being ingested, and never
-in Light. Health has `previews: { active, backlog }`.
+in Light. Where no `host-hint` was ever taken (`air_guard.on_air` is null) nobody knows what is on air, and old
+files wait for the operator: `POST /api/previews/start` and `/api/previews/stop`, also under `/api/v2`. A start
+holds until nothing is left to do or the ingest stops, and is not kept over a restart. 200
+`{ "success": true, "previews": {..} }`; 409 with `error` `not_running` (or both are switched off) or `light`.
+
+Health and `/api/service/status` have `previews: { active, backlog, waiting_for, asked }`. `backlog` counts what is
+left for old files, previews and findings apart. `waiting_for` says why they wait: `light`, `start` (for the
+operator), `on_air` (also when contact was lost on air), `paused`, `ingest`, or null.
 
 ## 6. ToolchainStatus (`src/bootstrap.rs:18-26`)
 
