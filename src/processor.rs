@@ -1446,7 +1446,7 @@ fn process_file_inner(
                 // The people's override. Not by clearing the verdict in the
                 // registry: a copy of the file can hold another row than the
                 // one its job knows of.
-                Ok(Some(failed)) if existing_job.as_ref().is_some_and(|j| j.look_again) => {
+                Ok(Some(failed)) if existing_job.as_ref().and_then(|j| queue.get(&j.id)).is_some_and(|j| j.look_again) => {
                     tracing::info!("Asset {} failed on the same bytes; looked at again, as asked", failed.uuid);
                 }
                 Ok(Some(failed)) => {
@@ -5128,7 +5128,6 @@ mod tests {
             ("legacy", None, "duration_delta_exceeded"),
         ] {
             db::insert_processing(&pool, uuid, bytes, Some(&hash), "D:/target/x.mp4", uuid).await.unwrap();
-            // Published and then failed: these rows are not cleaned up.
             sqlx::query("UPDATE media_assets SET status = 'error', mezzanine_ok = 0, duration_ms = 1000, qc_verdict_key = ?2, warnings = ?3 WHERE uuid = ?1")
                 .bind(uuid).bind(key).bind(format!("[\"{why}\"]"))
                 .execute(&pool).await.unwrap();
