@@ -2425,10 +2425,8 @@ fn process_file_inner(
                 .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
 
             // Within the length of the output, which is what the trims use too.
-            let analysis_json = result
-                .detected
-                .clone()
-                .and_then(|d| serde_json::to_string(&d.finish(duration_ms)).ok());
+            let analysis = result.detected.clone().map(|d| d.finish(duration_ms));
+            let analysis_json = analysis.as_ref().and_then(|a| serde_json::to_string(a).ok());
 
             let validation_report = identity::ValidationReport {
                 mezzanine_ok,
@@ -2468,6 +2466,7 @@ fn process_file_inner(
                 Some(validation_report),
                 sha256,
                 file_size_bytes,
+                analysis,
             ) {
                 // Used to log and continue to `mark_ready`, which published a
                 // `ready` asset with no sidecar -- and the sidecar is the
@@ -3494,6 +3493,13 @@ pub fn backfill_qc_from_sidecars(pool: &SqlitePool, handle: &tokio::runtime::Han
             .loudness
             .as_ref()
             .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
+        if let Some(json) = payload.analysis.as_ref().and_then(|a| serde_json::to_string(a).ok()) {
+            if let Err(e) = handle.block_on(db::fill_analysis(pool, &uuid, &json)) {
+                // Without its QC report the row is looked at again next start.
+                tracing::warn!(uuid = %uuid, "QC backfill could not write the analysis: {}", e);
+                continue;
+            }
+        }
         match handle.block_on(db::record_qc_and_loudness(
             pool,
             &uuid,
@@ -4722,6 +4728,8 @@ mod tests {
             "target_lufs": -23.0, "target_true_peak_dbtp": -1.0, "normalization_mode": "ebu_r128",
             "linear_applied": true
         });
+        assert!(v.get("analysis").is_none(), "nobody looked, so it is not there");
+        v["analysis"] = serde_json::json!({ "black": [[0, 400]], "silence": [], "freeze": [] });
         std::fs::write(&sidecar, serde_json::to_string(&v).unwrap()).unwrap();
 
         let run = |pool: SqlitePool| {
@@ -4735,6 +4743,20 @@ mod tests {
         assert!(response.qc_report.expect("qc report").passed);
         let loudness = response.loudness.expect("loudness");
         assert_eq!((loudness.integrated_lufs, loudness.lra_lu, loudness.mode.as_str()), (-23.0, 5.0, "ebu_r128"));
+        assert_eq!(response.analysis.expect("analysis").black, [[0, 400]]);
+
+        // One that somebody edited costs itself and not the rest.
+        v["analysis"] = serde_json::json!({ "black": [[0, 400, 7]] });
+        let edited: identity::SidecarPayload = serde_json::from_value(v).unwrap();
+        assert!(edited.analysis.is_none() && edited.qc_report.is_some());
+
+        // What the registry knows wins, and a sidecar made again from it has it.
+        crate::db::fill_analysis(&pool, "old", r#"{"black":[],"silence":[],"freeze":[]}"#).await.unwrap();
+        let asset = crate::db::find_by_uuid(&pool, "old").await.unwrap().unwrap();
+        let sidecar = identity::build_sidecar_from_db_asset_with_probe(&asset, None).unwrap();
+        let again: identity::SidecarPayload =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(again.analysis.expect("in the sidecar").black, [[0, 400]]);
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
