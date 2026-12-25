@@ -353,6 +353,10 @@ clean_source_after_success = false
 include_extensions = []
 exclude_extensions = []
 upload_max_gb = 200           # largest file POST /api/v2/ingest takes
+# Lets a clip get the file of another one and keep its name, trim, rating and
+# sub-clips. Only when Aether knows of it: an older one can play the old file
+# while this service is down.
+replace_file = false
 
 [logging]
 # Console level, and the level written to the rotated JSON files.

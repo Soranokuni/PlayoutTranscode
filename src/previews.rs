@@ -586,14 +586,16 @@ impl Worker {
         };
         let json = serde_json::to_string(&found).unwrap_or_default();
         // The sidecar first: once the registry has it, nobody comes back here.
-        let id = uuid.to_string();
+        let (id, path) = (uuid.to_string(), asset.current_path.clone());
         let patched = tokio::task::spawn_blocking(move || {
             crate::identity::patch_sidecar_analysis(Path::new(&asset.current_path), &id, &found)
         });
         if let Ok(Err(e)) = patched.await {
             return Err(Failure::Bad(format!("the sidecar does not take the analysis: {e}")));
         }
-        db::fill_analysis(&self.pool, uuid, &json).await.map_err(no_answer)?;
+        if let Some(_same) = db::still_plays(&self.pool, uuid, &path).await.map_err(no_answer)? {
+            db::fill_analysis(&self.pool, uuid, &json).await.map_err(no_answer)?;
+        }
         drop(reading);
         Ok(())
     }
@@ -606,7 +608,10 @@ impl Worker {
         if valid_thumb(&asset).is_none() {
             match self.work(dir, next.due, &reading, &asset, |m, a| m.thumb(a)).await {
                 Ok(ms) => {
-                    if db::save_thumb(&self.pool, &next.uuid, ms).await.map_err(no_answer)? == 0 {
+                    // Of a file it does not play any more: the next one is due.
+                    let same = db::still_plays(&self.pool, &next.uuid, &asset.current_path).await.map_err(no_answer)?;
+                    if same.is_none() || db::save_thumb(&self.pool, &next.uuid, ms).await.map_err(no_answer)? == 0 {
+                        drop(same);
                         self.gone(dir, &asset, &[Kind::Thumb]).await;
                     }
                 }

@@ -372,6 +372,7 @@ Four of these are new. Map them to operator-facing wording:
 | `cancelled` | An operator cancelled the job; nothing was published | "Cancelled" |
 | `held_after_cancel` | Phase `skipped` (state `Completed`). The file was offered again after an operator cancelled it, so it was **not** ingested; `POST /api/jobs/{id}/retry` ingests it. Asked once per cancel: later offers of the unchanged file create no record | "Cancelled earlier — retry to ingest" |
 | `in_recycle_bin` | Phase `skipped` (state `Completed`), `uuid` = the clip in the recycle bin. Its source is still in the watch folder, so a start offered it again, and it was **not** ingested. `POST /api/jobs/{id}/retry` ingests it, and so does a new copy in the folder, if Windows gave it a new creation date (a copy over the old file keeps the old one). A restart does not say it again while this job is listed | "In the recycle bin — restore it, or retry to ingest" |
+| `source_replaced` | The same for a source whose clip plays another file now (`V2-0-CONTRACT.md` §6l) and whose old file is not in the recycle bin any more. `uuid` = that clip | "Replaced — retry to ingest it as a new clip" |
 | `duplicate_skipped` | **Legacy — see 5.3.** No longer produced | — |
 
 The web UI renders this same table from `web-ui/src/lib/errorCategories.ts`.

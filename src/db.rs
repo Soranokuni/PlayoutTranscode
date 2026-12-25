@@ -266,6 +266,116 @@ impl From<MediaAsset> for AssetResponse {
 /// so: a value that is formatted into a statement needs a `bind` instead.
 const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json, thumb_ms, previews_json, ingest_source";
 
+/// Held by whoever changes which file an asset plays, or decides by the file that
+/// it plays: between the look at its length and the write of a trim, another file
+/// could come. One process owns the registry, so a lock in it is enough. Never
+/// held while a file is touched.
+pub async fn file_change() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ONE.lock().await
+}
+
+/// What was found out about the file of an asset is written under its uuid, and
+/// the file may be another by then. While the answer is held it stays the same.
+pub async fn still_plays(
+    pool: &SqlitePool,
+    uuid: &str,
+    path: &str,
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>, sqlx::Error> {
+    let one = file_change().await;
+    let same: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM media_assets WHERE uuid = ?1 AND current_path = ?2)")
+            .bind(uuid)
+            .bind(path)
+            .fetch_one(pool)
+            .await?;
+    Ok(same.then_some(one))
+}
+
+/// Delete the row of an ingest that failed, unless it got a good file since it
+/// was read (`replace.rs`): then it is somebody's asset.
+async fn drop_debris(pool: &SqlitePool, uuid: &str, path: &str) -> Result<u64, sqlx::Error> {
+    let gone = sqlx::query(
+        "DELETE FROM media_assets WHERE uuid = ?1 AND current_path = ?2 AND status IN ('error', 'processing')",
+    )
+    .bind(uuid)
+    .bind(path)
+    .execute(pool)
+    .await?;
+    Ok(gone.rows_affected())
+}
+
+async fn rows_where(
+    conn: &mut sqlx::SqliteConnection,
+    condition: &'static str,
+    value: &str,
+) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    let sql = format!("SELECT {SELECT_COLS} FROM media_assets WHERE {condition} ORDER BY uuid");
+    sqlx::query_as(AssertSqlSafe(sql)).bind(value).fetch_all(conn).await
+}
+
+/// In the recycle bin or not, as all three.
+pub async fn row_of(conn: &mut sqlx::SqliteConnection, uuid: &str) -> Result<Option<MediaAsset>, sqlx::Error> {
+    Ok(rows_where(conn, "uuid = ?1", uuid).await?.pop())
+}
+
+pub async fn rows_of_parent(conn: &mut sqlx::SqliteConnection, uuid: &str) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    rows_where(conn, "parent_uuid = ?1", uuid).await
+}
+
+pub async fn rows_on_path(conn: &mut sqlx::SqliteConnection, path: &str) -> Result<Vec<MediaAsset>, sqlx::Error> {
+    rows_where(conn, "current_path = ?1", path).await
+}
+
+/// Write a row that got another file: all that [`MediaAsset`] has of it. Its
+/// pictures are of the old one and are made again.
+pub async fn save_with_new_file(conn: &mut sqlx::SqliteConnection, a: &MediaAsset) -> Result<(), sqlx::Error> {
+    let saved = sqlx::query(
+        "UPDATE media_assets SET
+            current_path = ?2, duration_ms = ?3, trim_in_ms = ?4, trim_out_ms = ?5, status = ?6, mezzanine_ok = ?7,
+            fps = ?8, fps_num = ?9, fps_den = ?10, total_frames = ?11, gop_frames = ?12,
+            keyframe_safe_start_ms = ?13, keyframe_offsets_json = ?14, warnings = ?15, qc_verdict_key = ?16,
+            qc_report_json = ?17, loudness_json = ?18, analysis_json = ?19, previews_json = ?20,
+            fingerprint = ?21, source_sha256 = ?22, ingest_source = ?23,
+            rating = ?24, tp = ?25, display_name = ?26, virtual_folder = ?27, original_virtual_folder = ?28,
+            deleted_at = ?29,
+            thumb_ms = NULL, preview_tries = 0, preview_due = 1, bin_released_for = NULL
+         WHERE uuid = ?1",
+    )
+    .bind(&a.uuid)
+    .bind(&a.current_path)
+    .bind(a.duration_ms)
+    .bind(a.trim_in_ms)
+    .bind(a.trim_out_ms)
+    .bind(&a.status)
+    .bind(a.mezzanine_ok)
+    .bind(a.fps)
+    .bind(a.fps_num)
+    .bind(a.fps_den)
+    .bind(a.total_frames)
+    .bind(a.gop_frames)
+    .bind(a.keyframe_safe_start_ms)
+    .bind(&a.keyframe_offsets_json)
+    .bind(&a.warnings)
+    .bind(&a.qc_verdict_key)
+    .bind(&a.qc_report_json)
+    .bind(&a.loudness_json)
+    .bind(&a.analysis_json)
+    .bind(&a.previews_json)
+    .bind(a.fingerprint)
+    .bind(&a.source_sha256)
+    .bind(&a.ingest_source)
+    .bind(&a.rating)
+    .bind(&a.tp)
+    .bind(&a.display_name)
+    .bind(&a.virtual_folder)
+    .bind(&a.original_virtual_folder)
+    .bind(&a.deleted_at)
+    .execute(conn)
+    .await?;
+    if saved.rows_affected() == 1 { Ok(()) } else { Err(sqlx::Error::RowNotFound) }
+}
+
 /// Find all assets with a given status. Used for startup recovery scans.
 pub async fn find_all_with_status(
     pool: &SqlitePool,
@@ -376,11 +486,9 @@ pub async fn recover_failed_assets(
                 .unwrap_or(false);
 
             if still_in_watch {
-                purge_row_by_uuid(pool, &a.uuid).await?;
-                out.purged_for_retry += 1;
+                out.purged_for_retry += drop_debris(pool, &a.uuid, &a.current_path).await? as usize;
             } else if !src_path.exists() {
-                purge_row_by_uuid(pool, &a.uuid).await?;
-                out.purged_dead += 1;
+                out.purged_dead += drop_debris(pool, &a.uuid, &a.current_path).await? as usize;
             } else {
                 out.kept_dead += 1;
             }
@@ -945,6 +1053,8 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     )
     .execute(&pool)
     .await?;
+
+    crate::replace::create_table(&pool).await?;
 
     // What came with a file that was sent over the API, for the asset it
     // becomes: the watcher knows it by its path only. Size and date, so that
@@ -2277,19 +2387,39 @@ pub async fn count_rows_by_path(pool: &SqlitePool, current_path: &str) -> Result
     Ok(count)
 }
 
+/// The caller holds [`file_change`] since it looked at the length of the file.
 pub async fn set_trim(
     pool: &SqlitePool,
     uuid: &str,
     trim_in_ms: i64,
     trim_out_ms: i64,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result =
         sqlx::query("UPDATE media_assets SET trim_in_ms = ?1, trim_out_ms = ?2, preview_tries = 0, preview_due = 1 WHERE uuid = ?3 AND deleted_at IS NULL")
             .bind(trim_in_ms)
             .bind(trim_out_ms)
             .bind(uuid)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+    // A sub-clip that did not fit the new file of its parent, and now does. This
+    // was its only fault: it is as good as its parent.
+    if let Some(sub) = row_of(&mut tx, uuid).await? {
+        let parent = match sub.parent_uuid.as_deref() {
+            Some(p) if sub.warnings.contains(SUBCLIP_OUTSIDE_PARENT) => row_of(&mut tx, p).await?,
+            _ => None,
+        };
+        if let Some(parent) = parent.filter(|p| p.current_path == sub.current_path) {
+            let after = crate::replace::judged_again(&sub, &parent);
+            sqlx::query("UPDATE media_assets SET status = ?2, warnings = ?3 WHERE uuid = ?1")
+                .bind(uuid)
+                .bind(after.status)
+                .bind(after.warnings)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -2468,9 +2598,11 @@ async fn apply_presence(
         match (status.as_str(), present) {
             ("ready", false) => {
                 let r = sqlx::query(
-                    "UPDATE media_assets SET status = 'missing' WHERE uuid = ?1 AND status = 'ready'",
+                    "UPDATE media_assets SET status = 'missing'
+                     WHERE uuid = ?1 AND status = 'ready' AND current_path = ?2",
                 )
                 .bind(&uuid)
+                .bind(&path)
                 .execute(&mut *tx)
                 .await?;
                 if r.rows_affected() > 0 {
@@ -2488,9 +2620,10 @@ async fn apply_presence(
                 // it is the right refusal: a QC-failed row belongs at `error`.
                 let restored = sqlx::query(
                     "UPDATE media_assets SET status = 'ready'
-                     WHERE uuid = ?1 AND status = 'missing' AND mezzanine_ok = 1",
+                     WHERE uuid = ?1 AND status = 'missing' AND mezzanine_ok = 1 AND current_path = ?2",
                 )
                 .bind(&uuid)
+                .bind(&path)
                 .execute(&mut *tx)
                 .await?;
                 if restored.rows_affected() > 0 {
@@ -2498,9 +2631,11 @@ async fn apply_presence(
                     tracing::info!("Asset {} is back on disk at {}; restored to 'ready'", uuid, path);
                 } else {
                     let r = sqlx::query(
-                        "UPDATE media_assets SET status = 'error' WHERE uuid = ?1 AND status = 'missing'",
+                        "UPDATE media_assets SET status = 'error'
+                         WHERE uuid = ?1 AND status = 'missing' AND current_path = ?2",
                     )
                     .bind(&uuid)
+                    .bind(&path)
                     .execute(&mut *tx)
                     .await?;
                     if r.rows_affected() > 0 {
@@ -2608,8 +2743,9 @@ pub async fn purge_unusable_rows_by_fingerprint(
                 if !path.is_empty() && file_exists(&path) {
                     out.protected += 1;
                 } else {
-                    sqlx::query("UPDATE media_assets SET status = 'error' WHERE uuid = ?1")
+                    sqlx::query("UPDATE media_assets SET status = 'error' WHERE uuid = ?1 AND current_path = ?2")
                         .bind(&uuid)
+                        .bind(&path)
                         .execute(pool)
                         .await?;
                     out.demoted += 1;
@@ -2621,11 +2757,7 @@ pub async fn purge_unusable_rows_by_fingerprint(
                 }
             }
             "error" | "processing" => {
-                sqlx::query("DELETE FROM media_assets WHERE uuid = ?1")
-                    .bind(&uuid)
-                    .execute(pool)
-                    .await?;
-                out.deleted += 1;
+                out.deleted += drop_debris(pool, &uuid, &path).await?;
             }
             // Anything else (a status a later version introduces) is left
             // alone. Failing safe here costs a duplicate row; failing open
@@ -2671,6 +2803,9 @@ pub enum PurgeMode {
     /// count's job and it is not negotiable by the caller.
     #[default]
     DeleteMediaIfUnreferenced,
+    /// The same for a file that an asset played until a short time ago, which
+    /// the default leaves alone: it can still be on air, and undo needs it.
+    DeleteMediaAlsoIfReplaced,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -2919,6 +3054,9 @@ pub async fn purge_binned_asset_with_context(
     purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, Some(ANY_TIME)).await
 }
 
+/// Warning of a purge that kept a file: `recently_replaced:<uuid>`.
+pub const RECENTLY_REPLACED: &str = "recently_replaced";
+
 /// After every `deleted_at`, which are compared as text.
 const ANY_TIME: &str = "9999";
 
@@ -2940,11 +3078,16 @@ async fn purge_asset(
         cleanup_failures: Vec::new(),
         warnings: vec![why.to_string()],
     };
+    // From here to the DELETE it cannot get another file.
+    let one = file_change().await;
     let Some(a) = find_by_uuid_raw(pool, uuid).await? else {
         return Ok(nothing("asset_not_found"));
     };
 
     let path = a.current_path.clone();
+    if mode == PurgeMode::DeleteMediaIfUnreferenced && crate::replace::recently_replaced(pool, &path).await? {
+        return Ok(nothing(&format!("{RECENTLY_REPLACED}:{uuid}")));
+    }
     if let Some(by) = binned_by {
         // In the DELETE itself: a restore may come at any moment before it.
         let gone = sqlx::query("DELETE FROM media_assets WHERE uuid = ?1 AND deleted_at <= ?2")
@@ -2959,6 +3102,8 @@ async fn purge_asset(
         purge_row_by_uuid(pool, uuid).await?;
     }
 
+    drop(one);
+
     let remaining_refs = count_rows_by_path(pool, &path).await?;
     crate::previews::forget(pool, uuid, &path, remaining_refs == 0).await;
     let mut media_removed = false;
@@ -2969,7 +3114,9 @@ async fn purge_asset(
 
     let should_remove_file = match mode {
         PurgeMode::KeepMedia => false,
-        PurgeMode::DeleteMediaIfUnreferenced => remaining_refs == 0 && !path.is_empty(),
+        PurgeMode::DeleteMediaIfUnreferenced | PurgeMode::DeleteMediaAlsoIfReplaced => {
+            remaining_refs == 0 && !path.is_empty()
+        }
     };
     // W-2. Whether the file is ours to delete is a question about where it is,
     // not about the row's status. This used to skip every non-`ready` row on
@@ -3969,6 +4116,8 @@ pub async fn store_source_sha256(
 pub struct BinHold {
     pub uuid: String,
     pub binned_at: String,
+    /// Not in the bin any more, but this asset got another file instead.
+    pub replaced: bool,
 }
 
 /// Is the clip of exactly these bytes in the recycle bin, and is it to stay
@@ -3999,8 +4148,12 @@ pub async fn check_bin_hold(
     .bind(source_sha256)
     .fetch_optional(pool)
     .await?;
-    let Some((uuid, deleted_at, released_for)) = row else {
-        return Ok(None);
+    let (uuid, deleted_at, released_for, replaced) = match row {
+        Some((uuid, at, released)) => (uuid, at, released, false),
+        None => match crate::replace::replaced_source(pool, fingerprint, source_sha256).await? {
+            Some((uuid, at, released)) => (uuid, at.clone(), released.then_some(at), true),
+            None => return Ok(None),
+        },
     };
     if released_for.as_ref() == Some(&deleted_at) {
         return Ok(None);
@@ -4012,7 +4165,7 @@ pub async fn check_bin_hold(
         release_binned_source(pool, &uuid).await?;
         return Ok(None);
     }
-    Ok(Some(BinHold { uuid, binned_at: deleted_at }))
+    Ok(Some(BinHold { uuid, binned_at: deleted_at, replaced }))
 }
 
 /// A person wants the source of this clip ingested, though it is in the bin.
@@ -4021,7 +4174,7 @@ pub async fn release_binned_source(pool: &SqlitePool, uuid: &str) -> Result<(), 
         .bind(uuid)
         .execute(pool)
         .await?;
-    Ok(())
+    crate::replace::release_source(pool, uuid).await
 }
 
 /// What a watch-folder offer of a cancelled source should do.

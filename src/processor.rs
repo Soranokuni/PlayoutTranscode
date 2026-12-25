@@ -985,6 +985,9 @@ pub const HELD_AFTER_CANCEL: &str = "held_after_cancel";
 /// `error_category` of a `Skipped` job whose clip is in the recycle bin.
 pub const IN_RECYCLE_BIN: &str = "in_recycle_bin";
 
+/// The same for a source whose clip got another file, and is in the bin no more.
+pub const SOURCE_REPLACED: &str = "source_replaced";
+
 /// How long a running encode may go without its media time advancing (PL-03).
 const ENCODE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// The same, before the first progress report: ffmpeg is still probing an
@@ -1548,12 +1551,20 @@ fn process_file_inner(
         match handle.block_on(db::check_bin_hold(pool, fingerprint, &hash, put_there, asked)) {
             Ok(None) => {}
             Ok(Some(hold)) => {
-                tracing::info!("{} is not ingested: its clip {} is in the recycle bin", input_path.display(), hold.uuid);
+                let (category, message) = if hold.replaced {
+                    (SOURCE_REPLACED, "Skipped: another file has taken the place of this one. Retry to ingest it again.")
+                } else {
+                    (
+                        IN_RECYCLE_BIN,
+                        "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
+                    )
+                };
+                tracing::info!("{} is not ingested ({}): {}", input_path.display(), category, hold.uuid);
                 skip_or_ignore(
                     queue.knows_binned_source(&input_path.to_string_lossy(), &hold),
-                    Some(IN_RECYCLE_BIN),
+                    Some(category),
                     &hold.uuid,
-                    "Skipped: the clip of this file is in the recycle bin. Restore it there, or retry to ingest the file again.",
+                    message,
                 );
                 return Processed::Done;
             }
@@ -3687,6 +3698,10 @@ pub fn backfill_qc_from_sidecars(pool: &SqlitePool, handle: &tokio::runtime::Han
             .loudness
             .as_ref()
             .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
+        // Another file came meanwhile: this is not about it.
+        let Ok(Some(_same)) = handle.block_on(db::still_plays(pool, &uuid, &current_path)) else {
+            continue;
+        };
         if let Some(json) = payload.analysis.as_ref().and_then(|a| serde_json::to_string(a).ok()) {
             if let Err(e) = handle.block_on(db::fill_analysis(pool, &uuid, &json)) {
                 // Without its QC report the row is looked at again next start.

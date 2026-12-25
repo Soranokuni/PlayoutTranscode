@@ -278,6 +278,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         // The timeout and the limit on requests end with the head of the answer,
         // so neither cuts a film.
         .route("/play/{ticket}", get(crate::play::get_play))
+        .route("/assets/{uuid}/replace", get(crate::replace::get_replacement).post(crate::replace::post_replace))
+        .route("/assets/{uuid}/replace/undo", post(crate::replace::post_undo))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
         .route("/assets/{uuid}/restore", post(post_restore_asset))
         .route("/assets/{uuid}/purge", delete(delete_purge_asset))
@@ -445,8 +447,9 @@ fn asset_mutation_scope(method: &axum::http::Method, path: &str) -> Option<Optio
             // fetch the whole library again.
             Some("batch") => None,
             None => Some(None),
-            // Only asked for, and the worker tells when they are there; or played.
-            Some(_) if matches!(parts.next(), Some("previews" | "play")) => None,
+            // Only asked for, and the worker tells when they are there; or played;
+            // or it names all the assets it changed itself.
+            Some(_) if matches!(parts.next(), Some("previews" | "play" | "replace")) => None,
             Some(uuid) if is_canonical_uuid(uuid) => Some(Some(uuid.to_string())),
             Some(_) => None,
         },
@@ -849,6 +852,11 @@ const AUDIT_FIELDS: &[&str] = &[
     "input_path",
     "delete_file",
     "only_binned",
+    "confirm_replaced",
+    "with_uuid",
+    "dry_run",
+    "if_trim_does_not_fit",
+    "old_name",
     "state",
     "filename",
     "size_bytes",
@@ -2265,6 +2273,7 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "include_extensions": config.ingestion.include_extensions,
             "exclude_extensions": config.ingestion.exclude_extensions,
             "upload_max_gb": config.ingestion.upload_max_gb,
+            "replace_file": config.ingestion.replace_file,
         },
         "logging": {
             "level": config.logging.level,
@@ -3592,7 +3601,8 @@ async fn post_retry_job(
         }
     };
     // Before its category is gone, and kept: it can wait for a slot past a restart.
-    if let (Some(crate::processor::IN_RECYCLE_BIN), Some(clip)) = (job.error_category.as_deref(), &job.uuid) {
+    let held = [Some(crate::processor::IN_RECYCLE_BIN), Some(crate::processor::SOURCE_REPLACED)];
+    if let Some(clip) = job.uuid.as_ref().filter(|_| held.contains(&job.error_category.as_deref())) {
         if let Err(e) = db::release_binned_source(&state.pool, clip).await {
             tracing::error!("Could not note that {} is wanted again: {}", job.input_path, e);
         }
@@ -4231,6 +4241,8 @@ async fn put_trim(
             .into_response();
     }
 
+    // Until the trim is written it is about the file whose length is read here.
+    let same_file = db::file_change().await;
     let asset = match db::find_by_uuid(&state.pool, &uuid).await {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -4281,6 +4293,7 @@ async fn put_trim(
     }
 
     let set = db::set_trim(&state.pool, &uuid, body.trim_in_ms, effective_out).await;
+    drop(same_file);
 
     // C-12. The sidecar is PlayOut's copy for when this service is down. A
     // sub-clip has none of its own (C-11). Best effort: the registry is the
@@ -4445,6 +4458,7 @@ async fn post_subclip(
             .into_response();
     }
 
+    let _same_file = db::file_change().await;
     let parent = match db::find_by_uuid(&state.pool, &uuid).await {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -4735,6 +4749,10 @@ struct PurgeQuery {
     /// the asset since the caller saw it in the recycle bin.
     #[serde(default)]
     only_binned: bool,
+    /// Also a file that an asset played until a short time ago. Without it 409
+    /// `recently_replaced`, and nothing is deleted.
+    #[serde(default)]
+    confirm_replaced: bool,
 }
 
 /// Clear the recorded QC verdict on an asset, so its source is examined again.
@@ -4788,6 +4806,7 @@ async fn delete_purge_asset(
     // which one they have. Absent the parameter, behave exactly as before.
     let mode = match q.delete_file {
         Some(false) => db::PurgeMode::KeepMedia,
+        Some(true) | None if q.confirm_replaced => db::PurgeMode::DeleteMediaAlsoIfReplaced,
         Some(true) | None => db::PurgeMode::DeleteMediaIfUnreferenced,
     };
     let cfg = state.config.lock().clone();
@@ -4809,12 +4828,10 @@ async fn delete_purge_asset(
     };
     match purged {
         Ok(result) => {
-            if result.warnings == ["not_in_bin"] {
-                (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({"error": "not_in_bin", "result": result})),
-                )
-                    .into_response()
+            let kept = result.rows_deleted == 0 && result.warnings.iter().any(|w| w.starts_with(db::RECENTLY_REPLACED));
+            if kept || result.warnings == ["not_in_bin"] {
+                let error = if kept { db::RECENTLY_REPLACED } else { "not_in_bin" };
+                (StatusCode::CONFLICT, Json(serde_json::json!({"error": error, "result": result}))).into_response()
             } else if result.rows_deleted == 0 {
                 (
                     StatusCode::NOT_FOUND,
@@ -4864,6 +4881,8 @@ async fn post_regenerate_sidecar(
 
             match outcome {
                 Ok(Ok(path)) => {
+                    // The probe takes time, and it may be of the other one now.
+                    crate::replace::sidecar_was_written(&state.pool, &uuid, &asset.current_path).await;
                     tracing::info!("Regenerated sidecar for asset '{}': {}", uuid, path.display());
                     (
                         StatusCode::OK,

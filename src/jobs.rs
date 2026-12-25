@@ -514,7 +514,10 @@ impl JobQueue {
             && self.jobs.read().iter().any(|j| {
                 j.input_path == path
                     && j.phase == JobPhase::Skipped
-                    && j.error_category.as_deref() == Some(crate::processor::IN_RECYCLE_BIN)
+                    && matches!(
+                        j.error_category.as_deref(),
+                        Some(crate::processor::IN_RECYCLE_BIN | crate::processor::SOURCE_REPLACED)
+                    )
                     && j.uuid.as_deref() == Some(&hold.uuid)
                     && j.created_at > hold.binned_at
             })

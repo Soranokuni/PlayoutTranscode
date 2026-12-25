@@ -34,6 +34,7 @@ pub mod previews;
 pub mod probe;
 pub mod processor;
 pub mod profiles;
+pub mod replace;
 pub mod server;
 pub mod service_handle;
 pub mod upload;

@@ -41,7 +41,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/service/install` | POST | — | `{"success": true, "message"}` or `{"success": false, "error"}` |
 | `/api/service/uninstall` | POST | — | `{"success": true, "message"}` or `{"success": false, "error"}` |
 | `/api/assets?status=` | GET | optional `status` query | `AssetResponse[]` |
-| `/api/assets/{uuid}/purge?delete_file=&only_binned=` | DELETE | `delete_file=true\|false`; `only_binned=true` deletes nothing when the asset is no longer in the recycle bin | `StructuredPurgeResult`; `409` `not_in_bin` |
+| `/api/assets/{uuid}/purge?delete_file=&only_binned=` | DELETE | `delete_file=true\|false`; `only_binned=true` deletes nothing when the asset is no longer in the recycle bin; `confirm_replaced=true`: see §6l | `StructuredPurgeResult`; `409` `not_in_bin`, `recently_replaced` |
 | `/api/assets/{uuid}/clear-verdict` | POST | — | `{"cleared": bool, "detail": string}` |
 | `/api/jobs/{id}` | DELETE | — | `{"dismissed": 1, "id": string}` |
 | `/api/jobs/finished?state=` | DELETE | `failed\|completed\|cancelled`, comma-separated | `{"dismissed": n, "ids": string[]}` |
@@ -315,6 +315,8 @@ POST /api/v2/in-use/check  { "uuids": ["…"] }   → { "known": bool, "truncate
 - `check` looks at the file, because that is what a deletion takes: an asset is used when any asset with the same
   file is in a list, a sub-clip too, in the recycle bin or not. One entry for each `client`. `by_uuid` and
   `display_name` are of the asset in the list, which is the asked one if that is there itself.
+- For 24 hours after a replacement (§6l) the old file counts as used by the asset that played it: the row on air keeps
+  it to its end.
 
 ## 6h. The page
 
@@ -415,6 +417,44 @@ POST /api/v2/notifications/test  { "channel": "email"|"webhook" } → 200 { "ok"
 - **Webhook**: `POST`, JSON `{ "kind", "at", "title", "message", "items": [{ "name", "reason" }] }`, with the secret as
   `Authorization: Bearer`. Any 2xx is taken as received; redirects are not followed. `kind` is `test` for a test.
 - `GET /api/events?only=notice` has nothing but `notice` events, not even `connected`.
+
+## 6l. Another file for an asset (4.0.0, additive)
+
+A corrected master is ingested as an asset of its own. Then the two swap files: the old uuid keeps its name, folder,
+rating, `tp`, trim and sub-clips and plays the new file, so no rundown changes. No file is moved, renamed or deleted.
+Off unless `[ingestion] replace_file = true`, because an Aether that does not know of it can play the old file while
+this service is down.
+
+```
+GET  /api/v2/assets/{uuid}/replace        → { "enabled": bool, "replacement": null | { "asset_uuid", "old_uuid",
+                                              "replaced_at", "undo": { "possible": bool, "reason": code | null } } }
+POST /api/v2/assets/{uuid}/replace        { "with_uuid", "dry_run"?, "if_trim_does_not_fit"?, "old_name"?, "seen"? }
+                                          → { "applied", "seen", "old", "new", "trim", "subclips",
+                                              "also_on_old_file", "replaced_at" }
+POST /api/v2/assets/{uuid}/replace/undo   { "dry_run"? }   → { "applied", "asset_uuid", "back_uuid" }
+```
+
+- `old` and `new`: `duration_ms`, `fps_num`, `fps_den`, `rating`, `tp`, `status`, `current_path`, `file_present`. The
+  marks of the clip stay, whatever the new one had.
+- `trim`: `fits`, `whole_file`, `in_ms`, `out_ms`, `after_in_ms`, `after_out_ms` (`null` when refused), `can_clamp`.
+  An OUT that is exactly the old end follows the new end, in the sub-clips too.
+- `subclips`: `uuid`, `display_name`, `in_ms`, `out_ms`, `fits`, `after_in_ms`, `after_out_ms`, `in_bin`. One that does
+  not fit becomes `error` with `subclip_outside_reencoded_parent`, until `PUT /trim` puts it inside the file.
+- `if_trim_does_not_fit`: `refuse` (default), `clamp` (keep the IN, play to the new end) or `reset` (the whole file).
+- `seen` of a dry run makes the real call answer 409 `changed` when the assets are not what was shown.
+- The old asset may be `ready`, `error` or `missing`; the new one is `ready`. 409: `replace_disabled`, `same_asset`,
+  `is_subclip`, `in_bin`, `old_busy`, `new_not_ready`, `new_has_subclips`, `new_file_missing`, `changed`, and with the
+  whole answer beside `error`: `trim_does_not_fit`, `clamp_not_possible`. 404 `asset_not_found`. 422 `bad_with_uuid`,
+  `bad_if_trim_does_not_fit`, `bad_old_name`.
+- The uuid that brought the file has the old one now and goes to the recycle bin as `<name> (before replacement)`.
+  Purging it within 24 hours answers 409 `recently_replaced`, without `confirm_replaced=true`; emptying the bin leaves
+  it there with the warning `recently_replaced:<uuid>`.
+- Undo works from either uuid, also when the setting is off. It is a new check: 409 `nothing_to_undo`,
+  `old_file_missing`, or `changed_since` when a trim, a file, a sub-clip or the recycle bin changed after it. Names and
+  marks that a person changed since stay.
+- `assets_changed` is sent for each asset that changed. The sidecars follow the registry; if the service ends before
+  that, the next start writes them.
+- The replaced source is not ingested again by itself (`source_replaced`).
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

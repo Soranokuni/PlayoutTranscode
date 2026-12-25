@@ -203,12 +203,12 @@
           </span>
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
           <button
-            v-if="inBin(job)"
+            v-if="heldBack(job)"
             type="button"
             class="btn btn--sm btn--ghost"
             :disabled="busy.has(job.id)"
             :aria-label="t('queue.ingestOf', { name: fileName(job.input_path) })"
-            :title="t('error.in_recycle_bin.hint')"
+            :title="t(`error.${heldBack(job)}.hint`)"
             @click="run(job.id, () => retry(job.id))"
           >
             {{ t('queue.ingest') }}
@@ -342,11 +342,13 @@ function firstLine(text: string): string {
   return line.length > 220 ? `${line.slice(0, 217)}…` : line
 }
 
-/** Not ingested again, because its clip is in the recycle bin. */
-const inBin = (job: JobRecord) => job.phase === 'skipped' && job.error_category === 'in_recycle_bin'
+/** Not ingested again, because its clip is in the recycle bin or got another file. */
+const heldBack = (job: JobRecord) =>
+  job.phase === 'skipped' ? (['in_recycle_bin', 'source_replaced'] as const).find((c) => c === job.error_category) : undefined
 
 function outcome(job: JobRecord): string {
-  if (inBin(job)) return t('queue.historyInBin')
+  const held = heldBack(job)
+  if (held) return t(`error.${held}`)
   if (job.state === 'Cancelled') return t('queue.historyCancelled')
   if (noGood(job)) return t(job.phase === 'skipped' ? 'queue.historyFailed' : 'error.validation_failure')
   return t(job.phase === 'skipped' ? 'queue.historySkipped' : 'queue.historyDone')
