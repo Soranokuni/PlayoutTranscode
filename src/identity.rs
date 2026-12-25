@@ -1181,6 +1181,7 @@ mod tests {
             analysis_json: None,
             thumb_ms: None,
             previews_json: None,
+            ingest_source: None,
         };
 
         // A 720p50 MPEG-2 asset with 5.1 audio: nothing like the 1080p25 H.264
@@ -1277,6 +1278,7 @@ mod tests {
             analysis_json: None,
             thumb_ms: None,
             previews_json: None,
+            ingest_source: None,
         };
 
         let path = build_sidecar_from_db_asset_with_probe(&asset, None).unwrap();
@@ -1324,6 +1326,7 @@ mod tests {
             analysis_json: None,
             thumb_ms: None,
             previews_json: None,
+            ingest_source: None,
         };
 
         let tools = crate::bootstrap::ToolPaths {
@@ -1381,6 +1384,7 @@ mod tests {
             analysis_json: None,
             thumb_ms: None,
             previews_json: None,
+            ingest_source: None,
         };
 
         let tools = crate::bootstrap::ToolPaths {

@@ -1275,6 +1275,12 @@ An asset can carry `analysis`, with any of these keys; the shapes are in `V2-0-C
 
 An asset without `analysis`, or with only some of it, is as good as any other.
 
+### 15.0a Sending a file (4.0.0)
+
+`POST /api/v2/ingest` announces a file, `PUT /api/v2/ingest/{upload_id}?offset=N` sends it in pieces of any
+size, and `GET` on the same address says where to go on after a lost connection. Routes and errors are in
+`V2-0-CONTRACT.md` §6b. After `accepted` it is an ingest like any other: follow `job_id` or `asset_uuid`.
+
 ### 15.1 `qc_report` arrives with `ready`
 
 The QC report and loudness are written in the same transaction that makes an

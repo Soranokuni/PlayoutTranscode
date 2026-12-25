@@ -310,3 +310,20 @@ async fn no_token_configured_means_open_loopback_access() {
     let json = s.get_json("/api/config").await;
     assert_eq!(json["server"]["api_token_set"], false);
 }
+
+#[tokio::test]
+async fn uploads_require_a_token() {
+    let s = authed_server().await;
+    let what = json!({ "filename": "a.mp4", "size_bytes": 5 });
+    assert_eq!(s.post_json("/api/v2/ingest", what.clone()).await.status(), 401);
+    let r = s.client().post(s.url("/api/v2/ingest")).header("X-Api-Token", TOKEN).json(&what).send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let up: serde_json::Value = r.json().await.unwrap();
+    let url = format!("/api/v2/ingest/{}", up["upload_id"].as_str().unwrap());
+    let r = s.client().put(s.url(&format!("{url}?offset=0"))).body("hello").send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(s.get(&url).await.status(), 401);
+    assert_eq!(s.client().delete(s.url(&url)).send().await.unwrap().status(), 401);
+    let r = s.client().get(s.url(&url)).header("X-Api-Token", TOKEN).send().await.unwrap();
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["offset"], 0, "nothing arrived");
+}

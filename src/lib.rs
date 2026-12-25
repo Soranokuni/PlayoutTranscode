@@ -30,6 +30,7 @@ pub mod processor;
 pub mod profiles;
 pub mod server;
 pub mod service_handle;
+pub mod upload;
 pub mod watcher;
 
 /// Windows Service Control Manager integration. Absent on other platforms; the

@@ -560,6 +560,16 @@ impl JobQueue {
         }
     }
 
+    /// The first record of this input path since then, whatever became of it.
+    /// Not one of an earlier or a later file of that name.
+    pub fn first_by_input_path(&self, path: &str, since: &str) -> Option<JobRecord> {
+        let jobs = self.jobs.read();
+        jobs.iter()
+            .filter(|j| j.input_path == path && j.created_at.as_str() >= since)
+            .min_by(|a, b| a.created_at.cmp(&b.created_at))
+            .cloned()
+    }
+
     /// The oldest pending job for this input path, if any.
     ///
     /// The dispatcher uses this to adopt a record recovered at startup instead

@@ -79,6 +79,9 @@ pub struct MediaAsset {
     /// file were made.
     #[sqlx(default)]
     pub previews_json: Option<String>,
+    /// Who sent the file, as they called themselves in the upload.
+    #[sqlx(default)]
+    pub ingest_source: Option<String>,
 }
 
 /// The loudness measurement on the asset payload (C-13), in the field names
@@ -149,6 +152,10 @@ pub struct AssetResponse {
     /// Absent when there is none of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AssetAnalysis>,
+    /// Who sent the file over the API, as they called themselves. Absent for
+    /// one that came through a folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest_source: Option<String>,
 }
 
 /// The `analysis` of the asset payload. What is absent was not made or not
@@ -242,6 +249,7 @@ impl From<MediaAsset> for AssetResponse {
                 .as_deref()
                 .and_then(|j| serde_json::from_str(j).ok()),
             analysis,
+            ingest_source: a.ingest_source,
         }
     }
 }
@@ -251,7 +259,7 @@ impl From<MediaAsset> for AssetResponse {
 /// `SUBCLIP_PREDICATE`, fixed table and column names, WHERE clauses picked from
 /// a fixed set) and runs of `?`. Whatever comes from a caller is bound. Keep it
 /// so: a value that is formatted into a statement needs a `bind` instead.
-const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json, thumb_ms, previews_json";
+const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json, thumb_ms, previews_json, ingest_source";
 
 /// Find all assets with a given status. Used for startup recovery scans.
 pub async fn find_all_with_status(
@@ -919,6 +927,26 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     .execute(&pool)
     .await?;
 
+    // What came with a file that was sent over the API, for the asset it
+    // becomes: the watcher knows it by its path only. Size and date, so that
+    // another file put in its place later is not taken for it.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS ingest_intake (
+            upload_id      TEXT PRIMARY KEY NOT NULL,
+            input_path     TEXT NOT NULL,
+            size_bytes     INTEGER NOT NULL,
+            mtime_secs     INTEGER NOT NULL,
+            rating         TEXT,
+            virtual_folder TEXT,
+            source         TEXT,
+            asset_uuid     TEXT,
+            created_at     TEXT NOT NULL,
+            moved          INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS transcode_jobs (
             id TEXT PRIMARY KEY NOT NULL,
@@ -1018,6 +1046,7 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         ("previews_json", "TEXT", "NULL"),
         ("preview_tries", "INTEGER", "0"),
         ("preview_due", "INTEGER", "0"),
+        ("ingest_source", "TEXT", "NULL"),
     ] {
         let sql = if default == "NULL" {
             format!(
@@ -1143,6 +1172,122 @@ pub async fn insert_processing(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// A file that was sent over the API, and what the sender said about it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct Intake {
+    pub upload_id: String,
+    pub input_path: String,
+    pub size_bytes: i64,
+    pub mtime_secs: i64,
+    pub rating: Option<String>,
+    pub virtual_folder: Option<String>,
+    pub source: Option<String>,
+    /// The asset it became, or the one that had these bytes already.
+    pub asset_uuid: Option<String>,
+    pub created_at: String,
+    /// It is known to have reached the watch folder.
+    pub moved: bool,
+}
+
+/// How long the origin of a sent file is remembered.
+const INTAKE_DAYS: i64 = 90;
+
+pub async fn save_intake(pool: &SqlitePool, i: &Intake) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO ingest_intake (upload_id, input_path, size_bytes, mtime_secs, rating, virtual_folder, source, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind(&i.upload_id)
+    .bind(&i.input_path)
+    .bind(i.size_bytes)
+    .bind(i.mtime_secs)
+    .bind(&i.rating)
+    .bind(&i.virtual_folder)
+    .bind(&i.source)
+    .bind(&i.created_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+const INTAKE_COLS: &str =
+    "upload_id, input_path, size_bytes, mtime_secs, rating, virtual_folder, source, asset_uuid, created_at, moved";
+
+pub async fn find_intake(pool: &SqlitePool, upload_id: &str) -> Result<Option<Intake>, sqlx::Error> {
+    let sql = format!("SELECT {INTAKE_COLS} FROM ingest_intake WHERE upload_id = ?1");
+    sqlx::query_as(AssertSqlSafe(sql)).bind(upload_id).fetch_optional(pool).await
+}
+
+/// The upload this very file came with. By its name and not its path, which can
+/// be spelled in more than one way.
+pub async fn intake_of_file(
+    pool: &SqlitePool,
+    file: &std::path::Path,
+    size_bytes: i64,
+    mtime_secs: i64,
+) -> Result<Option<Intake>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {INTAKE_COLS} FROM ingest_intake
+         WHERE size_bytes = ?1 AND mtime_secs = ?2 ORDER BY created_at DESC"
+    );
+    let same: Vec<Intake> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(size_bytes)
+        .bind(mtime_secs)
+        .fetch_all(pool)
+        .await?;
+    Ok(same.into_iter().find(|i| std::path::Path::new(&i.input_path).file_name() == file.file_name()))
+}
+
+/// Give a new asset what was said about its file before anybody saw it.
+pub async fn label_new_asset(
+    pool: &SqlitePool,
+    uuid: &str,
+    rating: Option<&str>,
+    virtual_folder: Option<&str>,
+    intake: Option<&Intake>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE media_assets SET rating = COALESCE(?2, rating), virtual_folder = COALESCE(?3, virtual_folder),
+             ingest_source = ?4
+         WHERE uuid = ?1",
+    )
+    .bind(uuid)
+    .bind(rating)
+    .bind(virtual_folder)
+    .bind(intake.and_then(|i| i.source.as_deref()))
+    .execute(pool)
+    .await?;
+    if let Some(i) = intake {
+        set_intake_asset(pool, &i.upload_id, uuid).await?;
+    }
+    Ok(())
+}
+
+pub async fn set_intake_asset(pool: &SqlitePool, upload_id: &str, uuid: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE ingest_intake SET asset_uuid = ?2 WHERE upload_id = ?1")
+        .bind(upload_id)
+        .bind(uuid)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_intake_moved(pool: &SqlitePool, upload_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE ingest_intake SET moved = 1 WHERE upload_id = ?1").bind(upload_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn forget_intake(pool: &SqlitePool, upload_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM ingest_intake WHERE upload_id = ?1").bind(upload_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn prune_intake(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let before = (chrono::Utc::now() - chrono::Duration::days(INTAKE_DAYS)).to_rfc3339();
+    let r = sqlx::query("DELETE FROM ingest_intake WHERE created_at < ?1").bind(before).execute(pool).await?;
+    Ok(r.rows_affected())
 }
 
 /// The source hash of a row whose ingest began before the file was read to the

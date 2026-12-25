@@ -24,6 +24,33 @@ pub fn reads_side_by_side(path: &Path) -> bool {
     }
 }
 
+/// What this account may still write on the volume of `folder`. `None` when
+/// nobody can say.
+pub fn free_bytes(folder: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: NUL-terminated and alive through the call; two of the three
+        // answers are not wanted.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The answer on this thread, so that a test does not depend on the disk

@@ -54,6 +54,10 @@ written from this list.
   air and no file is being ingested, and the pause of the queue stops that too. They take about 0.2 MB per clip
   in the data folder of the service. Configuration:
   **Thumbnails, filmstrips, waveforms** (Light has them off unless switched on).
+- Aether and other programs can send a file to the service over the network, without access to the watch folder.
+  An upload that broke goes on where it stopped; one that nobody finishes is removed after a day. The largest
+  file is 200 GB (`upload_max_gb` under `[ingestion]` in `config.toml`). While a file arrives it is in the hidden
+  folder `.playout-upload` in the watch folder: leave that alone.
 - Web UI, ingest queue: **Pause queue** lets what runs finish and starts no other file. It stays paused after
   a restart, and an amber line on every tab says since when, with **Resume** next to it. A waiting file can be
   given a high or low priority, and **Now** makes it the next one, also while the queue is paused.

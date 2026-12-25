@@ -70,6 +70,9 @@ pub fn is_temp_file_name(path: &Path) -> bool {
         Some(n) => n,
         None => return true,
     };
+    if path.components().any(|c| c.as_os_str() == crate::upload::UPLOAD_DIR) {
+        return true;
+    }
 
     // Hidden files, temporary staging files, or editor backup files
     if file_name.starts_with('.') || file_name.starts_with(".tmp_") || file_name.starts_with('~') {
@@ -95,6 +98,7 @@ pub fn is_temp_file_name(path: &Path) -> bool {
 pub fn collect_candidates(root: &Path) -> Vec<WatchCandidate> {
     WalkDir::new(root)
         .into_iter()
+        .filter_entry(|entry| entry.file_name() != crate::upload::UPLOAD_DIR)
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| {
