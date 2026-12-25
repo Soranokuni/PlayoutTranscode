@@ -1,0 +1,385 @@
+/* Copied from Soranokuni/PlayOutVue, src/assets/main.css, by scripts/sync-aether.mjs. Do not edit here. */
+:root, .dark-theme {
+  /* Core Colors - Broadcast Midnight */
+  --bg-primary: #090d16;
+  --bg-secondary: #0f172a;
+  --bg-tertiary: #1e293b;
+  --bg-surface: rgba(30, 41, 59, 0.85);
+  --bg-surface-elevated: #334155;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(56, 189, 248, 0.16);
+  --bg-input: rgba(15, 23, 42, 0.85);
+
+  /* Round 3 §7.1: panel depth. A panel body, its header strip and the inset
+     wells (timecode, clocks) are three distinct surfaces so the eye can find
+     the edge of a region without a border on every side. Static shadows only
+     — the perf rule forbids *animating* box-shadow, not using it. */
+  --surface-panel: #0f172a;
+  --surface-panel-header: #16203a;
+  --surface-inset: #060a12;
+  /* §5.3: a row is not the panel it sits in. The two themes that give rows
+     their own step (Graphite, Paper) need the distinction to exist everywhere,
+     so every theme names it even where the value is the panel's. */
+  --surface-row: var(--bg-secondary);
+  --highlight-top: rgba(255, 255, 255, 0.06);
+  --shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  --danger-tint: color-mix(in srgb, var(--status-error) 6%, transparent);
+  --danger-tint-strong: color-mix(in srgb, var(--status-error) 16%, transparent);
+
+  /* Accents.
+
+     §5.1: `--accent-primary` is the action colour — primary buttons, focus,
+     selection, the active tab. `--accent-blue` keeps its *content* meaning
+     (type "show", processing, cued). They are the same hue in the three
+     original themes and deliberately different in Ember, whose primary is
+     amber; a theme with an amber primary cannot honestly be called blue. */
+  --accent-primary: var(--accent-blue);
+  --accent-blue: #38bdf8;
+  --accent-cyan: #00e5ff;
+  --accent-red: #f43f5e;
+  --accent-green: #2ecc71;
+  --accent-yellow: #fbbf24;
+  --accent-orange: #f97316;
+  --accent-purple: #a855f7;
+  --onair-glow: rgba(244, 63, 94, 0.4);
+
+  /* Text */
+  --text-primary: #f8fafc;
+  --text-secondary: #94a3b8;
+  /* §10: was #64748b, ~4.1:1 on --bg-secondary — below the 4.5:1 floor, and
+     this is the token every micro-label uses. */
+  --text-muted: #7c8aa5;
+  --text-inverse: #0f172a;
+
+  /* Borders & Glass */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-medium: rgba(255, 255, 255, 0.16);
+  --border-strong: rgba(255, 255, 255, 0.28);
+  color-scheme: dark;
+}
+
+.light-theme {
+  --bg-primary: #f1f5f9;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e2e8f0;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #f8fafc;
+  --bg-hover: rgba(15, 23, 42, 0.05);
+  --bg-active: rgba(2, 132, 199, 0.14);
+  --bg-input: #ffffff;
+
+  --surface-panel: #ffffff;
+  --surface-panel-header: #eef2f7;
+  --surface-inset: #e2e8f0;
+  --surface-row: var(--bg-secondary);
+  --highlight-top: rgba(255, 255, 255, 0.7);
+  --shadow-inset: inset 0 1px 2px rgba(15, 23, 42, 0.12);
+  --danger-tint: color-mix(in srgb, var(--status-error) 6%, transparent);
+  --danger-tint-strong: color-mix(in srgb, var(--status-error) 14%, transparent);
+
+  /* §10: white on #0284c7 is 4.10:1; #0369a1 is 5.93:1. */
+  --accent-primary: var(--accent-blue);
+  --accent-blue: #0369a1;
+  --accent-cyan: #0891b2;
+  --accent-red: #dc2626;
+  --accent-green: #16a34a;
+  --accent-yellow: #d97706;
+  --accent-orange: #ea580c;
+  --accent-purple: #9333ea;
+  --onair-glow: rgba(220, 38, 38, 0.25);
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-inverse: #ffffff;
+
+  --border-subtle: rgba(15, 23, 42, 0.12);
+  --border-medium: rgba(15, 23, 42, 0.22);
+  --border-strong: rgba(15, 23, 42, 0.38);
+  color-scheme: light;
+}
+
+:root, .dark-theme {
+  /* Text drawn on top of a filled accent / status surface */
+  --text-on-accent: #041018;
+  --text-on-danger: #ffffff;
+  --text-on-warning: #1a1206;
+  --text-on-success: #04150c;
+
+  /* Operational status */
+  --status-ready: #2ecc71;
+  --status-processing: #38bdf8;
+  --status-warning: #fbbf24;
+  /* §10: 3.67:1 against --text-on-danger at #f43f5e; 4.70:1 here. */
+  --status-error: #e11d48;
+  --status-offline: #64748b;
+  /* §10: #f43f5e carried only 3.67:1 against --text-on-danger, and this is
+     the STOP button and the LIVE ON AIR pill. Darkened to 4.70:1. */
+  --status-onair: #e11d48;
+  --status-armed: #f97316;
+  --status-cued: #00e5ff;
+  --status-unsaved: #fbbf24;
+
+  /* NCRTV age ratings — the green/cyan/yellow/orange/red semantics are fixed
+     across every theme; only lightness moves for contrast. */
+  --rating-k: #2ecc71;
+  --rating-k-fg: #04150c;
+  --rating-8: #22d3ee;
+  --rating-8-fg: #04181c;
+  --rating-12: #facc15;
+  --rating-12-fg: #1a1602;
+  --rating-16: #f97316;
+  --rating-16-fg: #1c0c02;
+  /* §10: white on #ef4444 was 3.76:1 and on #a855f7 was 3.96:1. */
+  --rating-18: #dc2626;
+  --rating-18-fg: #ffffff;
+  --rating-tp: #9333ea;
+  --rating-tp-fg: #ffffff;
+  /* ΕΣΡ content descriptors (letter chips beside the age chip). */
+  --desc-violence: #f87171;
+  --desc-violence-fg: #1a0505;
+  --desc-sex: #f472b6;
+  --desc-sex-fg: #1f0612;
+  --desc-substances: #a78bfa;
+  --desc-substances-fg: #0f0726;
+  --desc-language: #fbbf24;
+  --desc-language-fg: #1a1206;
+
+  /* Content type */
+  --type-movie: #f43f5e;
+  --type-show: #38bdf8;
+  --type-documentary: #8b5cf6;
+  --type-news: #2ecc71;
+  --type-kids: #facc15;
+  --type-spot: #f97316;
+  --type-promo: #2dd4bf;
+  --type-jingle: #e879f9;
+  --type-telemarketing: #a3e635;
+
+  /* The old commercial tag is the spot / telemarketing content type now. */
+  --tag-spot: var(--type-spot);
+  --tag-telemarketing: var(--type-telemarketing);
+
+  /* Elevation */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-3: 0 12px 32px rgba(0, 0, 0, 0.55);
+
+  --focus-ring: 0 0 0 2px var(--bg-primary), 0 0 0 4px var(--accent-primary);
+
+  /* Floating surfaces (menus, popovers, dropdowns).
+
+     These used --bg-secondary, which is also the panel background, so a menu
+     opened over a panel was the same colour as the thing it floated above and
+     read as a hole rather than a layer. A popover is one step lighter than the
+     surface under it in every theme, with its own border and shadow. */
+  --surface-popover: #16203a;
+  --surface-popover-border: rgba(255, 255, 255, 0.14);
+
+  /* Modal / overlay scrim */
+  --backdrop: rgba(0, 0, 0, 0.72);
+  --backdrop-strong: rgba(0, 0, 0, 0.86);
+}
+
+.light-theme {
+  --text-on-accent: #ffffff;
+  --text-on-danger: #ffffff;
+  /* §10: near-black on the light theme's #c2410c is only 3.58:1; white is
+     5.18:1. The light theme's warning surfaces are dark enough for white. */
+  --text-on-warning: #ffffff;
+  --text-on-success: #ffffff;
+
+  /* Light themes need darker, more saturated status colours to keep filled
+     chips and their text above 4.5:1. */
+  --status-ready: #15803d;
+  --status-processing: #0369a1;
+  --status-warning: #b45309;
+  --status-error: #be123c;
+  --status-offline: #64748b;
+  --status-onair: #be123c;
+  --status-armed: #c2410c;
+  --status-cued: #0e7490;
+  --status-unsaved: #b45309;
+
+  --rating-k: #15803d;
+  --rating-k-fg: #ffffff;
+  --rating-8: #0e7490;
+  --rating-8-fg: #ffffff;
+  --rating-12: #a16207;
+  --rating-12-fg: #ffffff;
+  --rating-16: #c2410c;
+  --rating-16-fg: #ffffff;
+  --rating-18: #b91c1c;
+  --rating-18-fg: #ffffff;
+  --rating-tp: #7e22ce;
+  --rating-tp-fg: #ffffff;
+  /* ΕΣΡ content descriptors (letter chips beside the age chip). */
+  --desc-violence: #b91c1c;
+  --desc-violence-fg: #ffffff;
+  --desc-sex: #be185d;
+  --desc-sex-fg: #ffffff;
+  --desc-substances: #6d28d9;
+  --desc-substances-fg: #ffffff;
+  --desc-language: #92400e;
+  --desc-language-fg: #ffffff;
+
+  --type-movie: #be123c;
+  --type-show: #0369a1;
+  --type-documentary: #6d28d9;
+  --type-news: #15803d;
+  --type-kids: #a16207;
+  --type-spot: #c2410c;
+  --type-promo: #0f766e;
+  --type-jingle: #a21caf;
+  --type-telemarketing: #4d7c0f;
+
+  /* The old commercial tag is the spot / telemarketing content type now. */
+  --tag-spot: var(--type-spot);
+  --tag-telemarketing: var(--type-telemarketing);
+
+  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-2: 0 4px 12px rgba(15, 23, 42, 0.12);
+  --shadow-3: 0 12px 32px rgba(15, 23, 42, 0.18);
+
+  --focus-ring: 0 0 0 2px var(--bg-secondary), 0 0 0 4px var(--accent-primary);
+
+  /* A light popover cannot go lighter than white, so it separates by border
+     and shadow instead. */
+  --surface-popover: #ffffff;
+  --surface-popover-border: rgba(15, 23, 42, 0.16);
+
+  /* A light theme needs a lighter scrim: pure black at 72% reads as a fault. */
+  --backdrop: rgba(15, 23, 42, 0.42);
+  --backdrop-strong: rgba(15, 23, 42, 0.62);
+}
+
+:root {
+  --z-panel: 10;
+  --z-sticky: 20;
+  --z-popover: 100;
+  --z-drawer: 200;
+  --z-modal: 1000;
+  --z-modal-nested: 1100;
+  --z-context-menu: 1200;
+  --z-palette: 1300;
+  --z-toast: 1400;
+  --z-banner: 1500;
+
+  /* §3.2 — the spacing grid. 2 · 4 · 8 · 12 · 16 · 20 · 24 · 32, and nothing
+     else. The recurring 6px / 10px / 14px of the old styles were not a scale;
+     they were 149 independent decisions. When 8 feels too wide between an icon
+     and its label, the answer is 4, never 6. */
+  --space-0: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* §3.3 — the radius ladder. An element inside a padded container has
+     radius = outer − padding, floored at --radius-sm: a row (6) inside a panel
+     (12) with a 4–8px inset is correct by that rule. --radius-lg moved 10 → 8
+     because 8 was already the app's de-facto card radius in 17 places. */
+  --radius-sm: 4px;    /* chips, kbd, inline badges, menu items */
+  --radius-md: 6px;    /* buttons, inputs, rows */
+  --radius-lg: 8px;    /* cards, wells, docks, popovers */
+  --radius-xl: 12px;   /* panels, modals */
+  --radius-pill: 999px;
+
+  /* §3.1 — type. Five sizes, four weights, three trackings, three leadings.
+     Floor for user-facing text; micro-labels may not go below --fs-xs.
+     The sizes are ratios of `--type-unit`, which each density tier sets.
+     They used to be rem, so the root's 16px fixed them and the density
+     setting moved the rows while the type inside them stayed put. */
+  --fs-xs: calc(var(--type-unit) * 0.7);   /* micro-labels, chips, column headers. The floor. */
+  --fs-sm: calc(var(--type-unit) * 0.78);  /* secondary text, buttons, menu items */
+  --fs-md: calc(var(--type-unit) * 0.86);  /* body, row titles */
+  --fs-lg: calc(var(--type-unit) * 0.95);  /* panel titles, modal titles */
+  --fs-xl: calc(var(--type-unit) * 1.1);   /* the one display size outside timecode */
+
+  /* 800 and 900 are gone from the app: they were doing hierarchy work that
+     size and colour should do. */
+  --fw-regular: 400;  /* body copy, values */
+  --fw-medium: 500;   /* row titles, labels that must read at a glance */
+  --fw-semibold: 600; /* buttons, section titles, selected states */
+  --fw-bold: 700;     /* panel titles, timecode, the on-air pill. Nothing else. */
+
+  --tracking-tight: -0.01em; /* --fs-lg and up */
+  --tracking-normal: 0;
+  --tracking-caps: 0.06em;   /* every uppercase micro-label; the only tracking > 0 */
+
+  --lh-tight: 1.2;   /* single-line controls, titles */
+  --lh-body: 1.45;   /* paragraphs, hints, descriptions */
+  --lh-none: 1;      /* timecode, chips */
+
+  --control-h-sm: var(--btn-h-compact);
+  --control-h-md: var(--btn-h-standard);
+
+  /* §3.4 — motion. Two durations for interaction, one for entrances, one
+     curve. `transition: all` is banned, and box-shadow is never transitioned
+     or animated: a glow that must pulse is a pseudo-element whose *opacity*
+     moves. */
+  --dur-fast: 120ms;  /* colour, opacity, border: hover/press/focus */
+  --dur-base: 180ms;  /* transform: things that move */
+  --dur-slow: 260ms;  /* modal scrim + panel entrance only */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1); /* only the two on-air pulses */
+  --dur-pulse: 1.6s;  /* the one heartbeat: see @keyframes onair-pulse below */
+  --dur-spin: 0.8s;   /* the one spinner */
+
+  /* §3.6 — two opacities. The app had six disabled treatments. */
+  --opacity-disabled: 0.4;
+  --opacity-muted: 0.6;   /* played rows, secondary decoration */
+
+  /* §3.7 — the emphasis border. Toasts and the trim panel's in/out markers
+     are the same device, so they are the same width. */
+  --border-accent-w: 3px;
+
+  /* §2.2: a list that reserves a stable scrollbar gutter has to agree with
+     everything measured against it about how wide that gutter is. */
+  --scrollbar-w: 8px;
+
+  /* §2.3 — the panel strips.
+     The library's header was 59px and the rundown's 54, so the divider under
+     them stepped across the 8px resizer, and every strip below inherited the
+     offset. One height each, and the content is centred in it rather than
+     setting it. The heights themselves are per density tier, below. */
+
+  /* §3.9 — the one stacking token a component could not express locally. */
+  --z-context-menu-nested: 1250;
+
+}
+
+:root, body {
+  --shadow-highlight: inset 0 1px 0 var(--highlight-top);
+  --glow-onair: 0 0 0 1px color-mix(in srgb, var(--status-onair) 55%, transparent), 0 0 16px var(--onair-glow);
+  --glow-armed: 0 0 0 1px color-mix(in srgb, var(--status-armed) 55%, transparent), 0 0 12px color-mix(in srgb, var(--status-armed) 35%, transparent);
+  --glow-accent: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 45%, transparent), 0 0 12px color-mix(in srgb, var(--accent-primary) 30%, transparent);
+}
+
+:root, [data-ui-scale="comfortable"], .scale-comfortable {
+  --ui-scale: 1.15;
+  --type-unit: 15px;
+  --font-size-base: 14.5px;
+  --row-h-rundown: 40px;
+  --row-h-library: 32px;
+  --btn-h-compact: 26px;
+  --btn-h-standard: 32px;
+  --panel-header-h: 44px;
+  --panel-toolbar-h: 36px;
+  --panel-strip-h: 32px;
+  --timecode-font-size: 1.25rem;
+}
+
+:root {
+  --fs-tc: var(--timecode-font-size);
+  /* §7.6: the control bar's master timecode is the one number read from
+     across the room, so it is a scale step above every other clock rather
+     than a hard-coded 1.75rem that ignored the density setting entirely. */
+  --fs-tc-hero: calc(var(--timecode-font-size) * 1.3);
+
+  --font-ui: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, 'Courier New', monospace;
+}

@@ -142,6 +142,12 @@ jobs:
       # as well as bundles.
       - run: npm run build
         working-directory: web-ui
+      - run: npm test
+        working-directory: web-ui
+      # The colours, controls, icons and fonts are Aether's. A change made to
+      # the copies here fails; a newer Aether is only reported.
+      - run: node scripts/sync-aether.mjs --check
+        working-directory: web-ui
 
   audit:
     name: dependency advisories

@@ -1,25 +1,26 @@
 <template>
-  <div class="progress-wrapper">
-    <div class="progress-outer">
-      <div
-        class="progress-inner"
-        :class="{ indeterminate: !determinate, complete: percent >= 100 }"
-        :style="determinate ? { width: clampPercent + '%' } : {}"
-      />
+  <div class="meter-row">
+    <div
+      class="meter"
+      role="progressbar"
+      :aria-label="label"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      :aria-valuenow="determinate ? Math.round(shown) : undefined"
+    >
+      <i :class="{ guess: !determinate }" :style="determinate ? { width: `${shown}%` } : undefined" />
     </div>
-    <div class="progress-details">
-      <span v-if="determinate && Number.isFinite(percent)" class="progress-pct">{{ Math.round(percent) }}%</span>
-      <span v-else class="progress-pct indeterminate-label">Analyzing</span>
-      <span v-if="eta" class="progress-eta">{{ eta }}</span>
-      <span v-if="speedText" class="progress-speed">{{ speedText }}</span>
-    </div>
+    <span class="num">{{ text }}</span>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { t } from '../i18n'
+import { clock, speed as readable } from '../lib/format'
 
 const props = defineProps<{
+  label: string
   percent: number
   determinate: boolean
   speed?: string
@@ -27,99 +28,52 @@ const props = defineProps<{
   currentTimeMs?: number
 }>()
 
-const clampPercent = computed(() => Math.min(100, Math.max(0, props.percent)))
+const shown = computed(() => Math.min(100, Math.max(0, props.percent || 0)))
 
-const speedText = computed(() => {
-  if (!props.speed || props.speed === '0x') return ''
-  return props.speed
+const left = computed(() => {
+  const rate = parseFloat(props.speed || '')
+  if (!props.determinate || shown.value <= 0 || shown.value >= 100 || !(rate > 0)) return ''
+  if (!props.durationMs || !props.currentTimeMs) return ''
+  const ms = (props.durationMs - props.currentTimeMs) / rate
+  return ms > 0 ? t('queue.left', { time: clock(ms) }) : ''
 })
 
-const eta = computed(() => {
-  if (!props.determinate || props.percent <= 0 || props.percent >= 100) return ''
-  const speedNumeric = parseFloat(props.speed || '1')
-  if (!Number.isFinite(speedNumeric) || speedNumeric <= 0) return ''
-  if (props.durationMs && props.currentTimeMs && props.durationMs > 0) {
-    const remaining = (props.durationMs - props.currentTimeMs) / speedNumeric
-    if (remaining <= 0) return ''
-    const totalSecs = Math.round(remaining / 1000)
-    if (totalSecs < 60) return `${totalSecs}s left`
-    const mins = Math.floor(totalSecs / 60)
-    const secs = totalSecs % 60
-    return `${mins}:${secs.toString().padStart(2, '0')} left`
-  }
-  return ''
-})
+const text = computed(() =>
+  [props.determinate ? `${Math.round(shown.value)}%` : t('queue.analyzing'), left.value, readable(props.speed)]
+    .filter(Boolean)
+    .join(' · '),
+)
 </script>
 
 <style scoped>
-.progress-wrapper {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 0;
-}
-
-.progress-outer {
-  width: 140px;
-  height: 6px;
-  background: rgba(255,255,255,0.06);
-  border-radius: 3px;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.progress-inner {
-  height: 100%;
-  background: var(--accent-cyan);
-  border-radius: 3px;
-  transition: width 300ms ease-in-out;
-}
-
-.progress-inner.complete {
-  background: var(--accent-emerald);
-}
-
-.progress-inner.indeterminate {
-  width: 30%;
-  animation: progressPulse 1.4s ease-in-out infinite;
-  background: var(--accent-cyan);
-}
-
-@keyframes progressPulse {
-  0% { margin-left: 0; width: 25%; }
-  50% { margin-left: 35%; width: 30%; }
-  100% { margin-left: 75%; width: 25%; }
-}
-
-.progress-details {
+.meter-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11px;
+  gap: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
   white-space: nowrap;
-  flex-shrink: 0;
 }
-
-.progress-pct {
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--accent-cyan);
-  min-width: 32px;
+.meter {
+  flex: 1;
+  min-width: 80px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--border-medium);
 }
-
-.progress-pct.indeterminate-label {
-  color: var(--text-secondary);
+.meter i {
+  display: block;
+  height: 100%;
+  background: var(--accent-primary);
 }
-
-.progress-eta {
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
+.meter i.guess {
+  width: 30%;
+  animation: guess 1.4s var(--ease-in-out) infinite alternate;
 }
-
-.progress-speed {
-  color: var(--accent-cyan);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
+@keyframes guess {
+  to {
+    transform: translateX(233%);
+  }
 }
 </style>

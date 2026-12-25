@@ -1,0 +1,288 @@
+import { expect, it, vi } from 'vitest'
+import { asset, button, calls, config, FakeEvents, job, mountApp, net, routes, settle, status } from './helpers'
+import { setLang } from '../src/i18n'
+import { setApiToken } from '../src/api/auth'
+
+const HOSTILE = '<img src=x onerror="window.__xss=1"><iframe onload="window.__xss=1">'
+
+it('shows markup from a name, a folder or ffmpeg as text, on every page', async () => {
+  await mountApp({
+    'GET /api/assets': [asset(1, { display_name: HOSTILE, virtual_folder: `/${HOSTILE}`, current_path: `D:\\${HOSTILE}`, status: HOSTILE })],
+    'GET /api/jobs': [
+      job(1, 'Failed', { input_path: HOSTILE, error: HOSTILE, error_category: HOSTILE, stderr_log: [HOSTILE] }),
+      job(2, 'Processing', { input_path: HOSTILE, phase: HOSTILE, encode_bitrate: HOSTILE, profile: HOSTILE, source_frame_count: 1 }),
+      job(3, 'Pending', { input_path: HOSTILE, current_stage: HOSTILE }),
+      job(4, 'Completed', { input_path: HOSTILE, finished_at: '2026-01-01T00:00:00Z' }),
+    ],
+    'GET /api/service/status': status({ state: 'stopped', start_error: HOSTILE }),
+    'GET /api/logs': { lines: [{ seq: 1, text: HOSTILE }], next: 1, dropped: false },
+    'POST /api/jobs/job-1/retry': () => ({ status: 409, body: { error: HOSTILE } }),
+    'GET /api/config': config({ paths: { watch_folder: HOSTILE, target_folder: HOSTILE, input_folders: [{ path: HOSTILE }] } }),
+  })
+  const clean = () => {
+    expect(document.querySelectorAll('img, iframe').length).toBe(0)
+    expect((window as { __xss?: number }).__xss).toBeUndefined()
+  }
+  expect(document.body.textContent).toContain(HOSTILE)
+  button(`Ξαναδοκίμασε το «${HOSTILE}»`).click()
+  await settle()
+  expect(document.querySelector('.toast')?.textContent).toContain(HOSTILE)
+  button('Στον κάδο').click()
+  await settle()
+  expect(document.querySelector('.dialog h2')?.textContent).toContain(HOSTILE)
+  clean()
+  button('Άκυρο').click()
+  for (const section of ['folders', 'quality', 'service', 'look', 'log']) {
+    location.hash = `/settings/${section}`
+    window.dispatchEvent(new Event('hashchange'))
+    await settle()
+    clean()
+  }
+  expect(document.body.textContent).toContain(HOSTILE)
+})
+
+it('deletes the clip that was asked about, though the list changed in between', async () => {
+  await mountApp({
+    'GET /api/assets': [asset(1), asset(2)],
+    'DELETE /api/assets/uuid-1/purge': { media_removed: false },
+    'GET /api/assets/uuid-1': () => ({ status: 404 }),
+    'GET /api/assets/uuid-3': asset(3),
+  })
+  const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 1'))!
+  button('Διαγραφή…', row).click()
+  await settle()
+  expect(document.querySelector('.dialog h2')?.textContent).toContain('clip 1')
+  // Never the button that deletes, and never the file unless it is ticked.
+  expect(document.activeElement?.textContent?.trim()).toBe('Άκυρο')
+  expect(document.querySelector<HTMLInputElement>('.dialog input')!.checked).toBe(false)
+
+  FakeEvents.last.say('assets_changed', { uuid: 'uuid-3' })
+  await settle()
+  expect(document.querySelector('.dialog h2')?.textContent).toContain('clip 1')
+  button('Σβήσ’ το οριστικά').click()
+  await settle()
+  const sent = calls.filter((c) => c.method === 'DELETE')
+  expect(sent.map((c) => c.path)).toEqual(['/api/assets/uuid-1/purge?delete_file=false'])
+  expect(sent[0]!.headers.get('X-Confirm-Destructive')).toBe('yes')
+  expect(document.querySelector('tbody')?.textContent).not.toContain('clip 1')
+})
+
+it('deletes once on a double click, and says so when the file stays', async () => {
+  await mountApp({ 'GET /api/assets': [asset(1)], 'DELETE /api/assets/uuid-1/purge': { media_removed: false } })
+  button('Διαγραφή…').click()
+  await settle()
+  const file = document.querySelector<HTMLInputElement>('.dialog input')!
+  file.click()
+  await settle()
+  net.delay = 5
+  const go = [...document.querySelectorAll<HTMLButtonElement>('.dialog button')].at(-1)!
+  go.click()
+  go.click()
+  await vi.waitFor(() => expect(document.querySelector('.toasts')?.textContent).toContain('το αρχείο έμεινε'), 3000)
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual(['/api/assets/uuid-1/purge?delete_file=true'])
+})
+
+it('asks for the key on a 401, says when it is wrong, and opens with the right one', async () => {
+  let good = false
+  const guarded = (body: unknown) => (init: RequestInit) =>
+    new Headers(init.headers).get('X-Api-Token') === 'right-key' ? ((good = true), { body }) : { status: 401 }
+  await mountApp({
+    'GET /api/config': guarded(config()),
+    'GET /api/jobs': guarded([]),
+    'GET /api/stats': guarded({}),
+    'GET /api/service/status': guarded(status()),
+    'GET /api/assets': guarded([asset(1)]),
+  })
+  const type = async (value: string) => {
+    const input = document.querySelector<HTMLInputElement>('input[type=password]')!
+    input.value = value
+    input.dispatchEvent(new Event('input'))
+    await settle()
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await settle()
+  }
+  await type('wrong')
+  expect(document.querySelector('[role=alert]')?.textContent).toContain('δεν δέχτηκε')
+  expect(document.querySelector<HTMLInputElement>('input[type=password]')!.value).toBe('wrong')
+  // Over a network: the form is off the page before the settings are read.
+  net.delay = 5
+  await type('right-key')
+  expect(good).toBe(true)
+  await vi.waitFor(() => expect(document.body.textContent).toContain('clip 1'), 3000)
+  expect(document.querySelector('input[type=password]')).toBeNull()
+  expect(document.body.textContent).toContain('clip 1')
+  // The key travels in a header. Only the event stream, which cannot send one,
+  // has it in its address.
+  expect(calls.every((c) => !c.path.includes('right-key'))).toBe(true)
+  expect(document.body.innerHTML).not.toContain('right-key')
+  setApiToken('')
+})
+
+it('keeps unsaved settings when the key stops working', async () => {
+  location.hash = '#/settings/quality'
+  await mountApp()
+  const slider = document.querySelector<HTMLInputElement>('input[type=range], input[type=number]')!
+  slider.value = '19'
+  slider.dispatchEvent(new Event('input', { bubbles: true }))
+  slider.dispatchEvent(new Event('change', { bubbles: true }))
+  await settle()
+  expect(document.body.textContent).toContain('Έχεις αλλαγές που δεν σώθηκαν')
+  const before = { ...routes }
+  for (const k of Object.keys(routes)) routes[k] = () => ({ status: 401 })
+  FakeEvents.last.say('resync')
+  await vi.waitFor(() => expect(document.querySelector('input[type=password]')).toBeTruthy(), 3000)
+  Object.assign(routes, before)
+  const input = document.querySelector<HTMLInputElement>('input[type=password]')!
+  input.value = 'new'
+  input.dispatchEvent(new Event('input'))
+  await settle()
+  document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(document.body.textContent).toContain('Έχεις αλλαγές που δεν σώθηκαν'), 3000)
+  setApiToken('')
+})
+
+it('says that the service is gone, and recovers when it is back', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  try {
+    const down = () => Promise.reject(new TypeError('Failed to fetch'))
+    const mounted = mountApp({ 'GET /api/jobs': [job(1, 'Pending')] })
+    await vi.advanceTimersByTimeAsync(100)
+    await mounted
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const before = { ...routes }
+    for (const k of Object.keys(routes)) routes[k] = down
+    FakeEvents.last.onerror?.()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(document.querySelector('.notice')?.textContent).toContain('δεν απαντά')
+    expect(document.body.textContent).toContain('1.mov')
+
+    Object.assign(routes, before, { 'GET /api/jobs': [job(2, 'Pending')] })
+    await vi.advanceTimersByTimeAsync(5000)
+    FakeEvents.last.onopen?.()
+    FakeEvents.last.say('connected')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(document.querySelector('.notice')).toBeNull()
+    expect(document.body.textContent).toContain('2.mov')
+    expect(document.body.textContent).not.toContain('1.mov')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('does nothing while nobody sees it, and catches up afterwards', async () => {
+  await mountApp()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  const see = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    const stream = FakeEvents.last
+    document.dispatchEvent(new Event('visibilitychange'))
+    calls.length = 0
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(calls).toEqual([])
+    expect(stream.closed).toBe(true)
+    see.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(FakeEvents.last).not.toBe(stream)
+    FakeEvents.last.say('connected')
+    await vi.advanceTimersByTimeAsync(10)
+    expect(calls.map((c) => c.path)).toContain('/api/jobs')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('keeps its stream over a short look at another tab', async () => {
+  await mountApp()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
+  const see = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+  try {
+    const streams = FakeEvents.all.length
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(3000)
+    see.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(FakeEvents.all.length).toBe(streams)
+    expect(FakeEvents.last.closed).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('shows a pause of another tab, and an unknown failure code as it is', async () => {
+  await mountApp({ 'GET /api/jobs': [job(1, 'Failed', { error_category: 'brand_new_code' })] })
+  expect(document.body.textContent).toContain('brand_new_code')
+  routes['GET /api/service/status'] = status({ queue: { paused: true, paused_since: null, waiting: 0 } })
+  FakeEvents.last.say('queue')
+  await settle()
+  expect(document.querySelector('.notice')?.textContent).toContain('σε παύση')
+  expect(button('Συνέχισε')).toBeTruthy()
+})
+
+it('keeps the focus in the list when a row goes away', async () => {
+  await mountApp({
+    'GET /api/jobs': [job(1, 'Pending'), job(2, 'Pending'), job(3, 'Pending')],
+    'GET /api/queue': { order: ['job-1', 'job-2', 'job-3'] },
+    'POST /api/jobs/job-2/cancel': { success: true },
+    'GET /api/assets': [asset(1), asset(2)],
+    'POST /api/assets/uuid-2/trash': { success: true },
+    'GET /api/assets/uuid-2': () => ({ status: 404 }),
+  })
+  const cancel = button('Βγάλε το «2.mov» από την ουρά')
+  cancel.focus()
+  cancel.click()
+  FakeEvents.last.say('job_removed', { ids: ['job-2'] })
+  await settle()
+  expect(document.activeElement).toBe(button('Βγάλε το «3.mov» από την ουρά'))
+
+  const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 2'))!
+  const bin = button('Στον κάδο', row)
+  bin.focus()
+  bin.click()
+  await settle()
+  button('Στον κάδο', document.querySelector('.dialog')!).click()
+  await settle()
+  expect(document.querySelector('tbody')?.textContent).not.toContain('clip 2')
+  expect(document.activeElement).toBe(button('Στον κάδο', document.querySelector('tbody tr')!))
+})
+
+it('changes language at once, without asking the service for anything', async () => {
+  await mountApp()
+  calls.length = 0
+  button('EN').click()
+  await settle()
+  expect(document.querySelector('nav')?.textContent).toContain('Settings')
+  expect(document.title).toBe('Media ingest')
+  expect(calls).toEqual([])
+  setLang('el')
+})
+
+it('starts with the folders on a first run, but not when the service is only silent', async () => {
+  await mountApp({ 'GET /api/config': () => ({ status: 503 }) })
+  expect(document.body.textContent).toContain('Φορτώνουν')
+  expect(document.body.textContent).not.toContain('Πρώτη εκκίνηση')
+})
+
+it('restarts only after the old run has stopped', async () => {
+  let state = 'running'
+  const order: string[] = []
+  await mountApp({
+    'GET /api/service/status': () => ({ body: status({ state, running: state === 'running', restart_required: true }) }),
+    'POST /api/service/stop': () => {
+      order.push('stop')
+      state = 'stopping'
+      setTimeout(() => (state = 'stopped'), 300)
+      return { body: { success: true } }
+    },
+    'POST /api/service/start': () => {
+      order.push(`start while ${state}`)
+      state = 'running'
+      return { body: { success: true } }
+    },
+  })
+  button('Επανεκκίνηση').click()
+  await settle()
+  button('Επανεκκίνηση', document.querySelector('.dialog')!).click()
+  await vi.waitFor(() => expect(order).toEqual(['stop', 'start while stopped']), 3000)
+  await vi.waitFor(() => expect(document.querySelector('.dialog')).toBeNull())
+})

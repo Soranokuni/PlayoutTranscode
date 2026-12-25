@@ -1,0 +1,330 @@
+/* Copied from Soranokuni/PlayOutVue, src/assets/components.css, by scripts/sync-aether.mjs. Do not edit here. */
+/* ==========================================================================
+   SHARED CONTROL SURFACES (UI/UX plan §3.2, perf backlog F-24)
+
+   Buttons, inputs and toolbars were re-implemented per component: 40+ button
+   class families with paddings from 4 to 10px, radii from 4px to fully round,
+   four different hover treatments and disabled opacities from .3 to .6, and
+   `.glass-input` defined eight separate times with eight different results.
+
+   These are the shared definitions. They are global (imported once from
+   main.ts) rather than scoped, because their whole purpose is that a control
+   looks the same wherever it appears. Components opt in by class; the
+   `BaseButton` / `Chip` / `Kbd` / `EmptyState` primitives wrap them.
+   ========================================================================== */
+
+/* --- Buttons ------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: var(--control-h-md);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-none);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  /* PERF: explicit property list. `transition: all` animated width and
+     box-shadow on every label change. */
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+/* §7.2: the one press. A control that does not move under the finger reads as
+   unresponsive on a touchscreen and as broken on a slow IPC round trip.
+   Transform only, so it costs the compositor and nothing else. */
+.btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn {
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+.btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-hover));
+  border-color: var(--border-strong);
+}
+
+.btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* One disabled treatment, everywhere. */
+.btn:disabled,
+.btn[aria-disabled='true'] {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.btn--sm {
+  height: var(--control-h-sm);
+  padding: 0 var(--space-3);
+  font-size: var(--fs-xs);
+}
+
+.btn--primary {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--text-on-accent);
+}
+
+.btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 85%, var(--text-primary));
+  border-color: color-mix(in srgb, var(--accent-primary) 85%, var(--text-primary));
+}
+
+.btn--secondary {
+  background: var(--bg-hover);
+  border-color: var(--border-medium);
+}
+
+.btn--danger {
+  background: var(--status-error);
+  border-color: var(--status-error);
+  color: var(--text-on-danger);
+}
+
+.btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-error) 85%, var(--text-primary));
+  border-color: color-mix(in srgb, var(--status-error) 85%, var(--text-primary));
+}
+
+.btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.btn--ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+/* Square, label-less. Requires an aria-label — see BaseButton. */
+.btn--icon {
+  width: var(--control-h-md);
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.btn--icon:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.btn--icon.btn--sm {
+  width: var(--control-h-sm);
+}
+
+/* --- Fields -------------------------------------------------------------- */
+
+.input,
+.select {
+  width: 100%;
+  height: var(--control-h-md);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.input::placeholder {
+  color: var(--text-muted);
+}
+
+.input:hover:not(:disabled),
+.select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.input:focus,
+.select:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: var(--focus-ring);
+}
+
+.input:disabled,
+.select:disabled {
+  /* §3.6: was 0.5 while every other disabled control in this file was 0.4. */
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.input--invalid {
+  border-color: var(--status-error);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.field-label {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-secondary);
+}
+
+.field-hint {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+.field-error {
+  font-size: var(--fs-xs);
+  color: var(--status-error);
+}
+
+/* --- Toolbar ------------------------------------------------------------- */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-md);
+  min-width: 0;
+}
+
+.toolbar-spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* --- Popovers ------------------------------------------------------------
+
+   Three floating menus (the context menu, the library's actions dropdown and
+   the rundown header's overflow) had three separate definitions of the same
+   surface: three radii, three borders, three shadows and three hover
+   treatments. They are one pattern, so they are one definition. A popover is
+   one elevation step above whatever it floats over -- `--surface-popover`,
+   not `--bg-secondary`, which is also the panel background and made a menu
+   read as a hole rather than a layer.
+   ------------------------------------------------------------------------- */
+
+/* §7.4: one entrance for every floating surface. Opacity and transform only,
+   and it is an entrance, not a loop -- a menu that keeps moving after it has
+   arrived is a menu the operator waits for. */
+@keyframes popover-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.popover-surface {
+  animation: popover-enter var(--dur-fast) var(--ease-out);
+  background: var(--surface-popover);
+  border: 1px solid var(--surface-popover-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-3);
+  padding: var(--space-1);
+  color: var(--text-primary);
+}
+
+.popover-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-h-sm);
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.popover-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+}
+
+.popover-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.popover-item:disabled {
+  opacity: var(--opacity-disabled);
+  cursor: not-allowed;
+}
+
+.popover-item--danger {
+  color: var(--status-error);
+}
+
+.popover-item--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-error) 16%, transparent);
+}
+
+.popover-divider {
+  height: 1px;
+  margin: var(--space-1) 0;
+  background: var(--border-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .popover-surface {
+    animation: none;
+  }
+}
+
+/* §3.1 — the one uppercase micro-label.
+ *
+ * Twenty-six places re-declared the same four properties to say "this is a
+ * small capitalised label": column headers, STARTS, NEXT UP, ROUTING, the day
+ * separators, section headings in menus and Settings. They did not agree —
+ * nine sizes between 0.70 and 0.85rem and sixteen letter-spacings — so the
+ * labels that should have read as one family read as near-misses. */
+.label-caps {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+  line-height: var(--lh-tight);
+  color: var(--text-muted);
+}
