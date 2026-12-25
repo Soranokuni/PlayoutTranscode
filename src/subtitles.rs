@@ -167,14 +167,9 @@ pub fn sweep(sidecars: &Path, max_age_secs: u64) -> usize {
     crate::processor::remove_old_files(sidecars, max_age_secs, |_, name| name.starts_with(".tmp_") && name.ends_with(".srt"))
 }
 
-/// FFmpeg moves a whole SRT that has a text before its zero until that text is
-/// at zero, and all others are late. So it writes them an hour late, and
-/// [`on_time`] takes the hour off again.
-const LATE_SECS: i64 = 3600;
-
-/// `text` as FFmpeg wrote it, on the clock of the picture. A text that was over
-/// before the first picture is left out, and one that was still there starts
-/// with it. `None` without any.
+/// `text` as FFmpeg wrote it, on the clock of the picture, where a text may lie
+/// before zero, as `00:00:-1,-500`. One that was over before the first picture is
+/// left out, and one that was still there starts with it. `None` without any.
 fn on_time(text: &str) -> Option<String> {
     let millis = |time: &str| {
         let (clock, part) = time.split_once(',')?;
@@ -182,7 +177,7 @@ fn on_time(text: &str) -> Option<String> {
         for piece in clock.split(':') {
             all = all * 60 + piece.parse::<i64>().ok()?;
         }
-        Some(all * 1000 + part.parse::<i64>().ok()? - LATE_SECS * 1000)
+        Some(all * 1000 + part.parse::<i64>().ok()?)
     };
     let times = |line: &str| {
         let (from, to) = line.split_once(" --> ")?;
@@ -190,7 +185,13 @@ fn on_time(text: &str) -> Option<String> {
     };
     let clock = |ms: i64| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
     let lines: Vec<&str> = text.lines().collect();
-    let starts: Vec<usize> = (1..lines.len()).filter(|n| lines[n - 1].parse::<u64>().is_ok() && times(lines[*n]).is_some()).collect();
+    // FFmpeg counts them. Any other number is a part of a text.
+    let mut starts: Vec<usize> = Vec::new();
+    for n in 1..lines.len() {
+        if lines[n - 1].parse() == Ok(starts.len() + 1) && times(lines[n]).is_some() {
+            starts.push(n);
+        }
+    }
     let mut out = String::new();
     let mut count = 0;
     for (n, start) in starts.iter().enumerate() {
@@ -227,7 +228,8 @@ pub fn save(tools: &ToolPaths, config: &AppConfig, src: &ProbeData, input: &Path
     for (stream, encoder) in wanted {
         let file = folder.join(format!(".tmp_{uuid}_{}.srt", stream.index));
         command.args(["-map", &format!("0:{}", stream.index), "-c:s", encoder]);
-        command.args(["-output_ts_offset", &LATE_SECS.to_string(), "-f", "srt"]).arg(&file);
+        // Or it moves them all until the first is at zero.
+        command.args(["-avoid_negative_ts", "disabled", "-f", "srt"]).arg(&file);
         // Before it is there: whatever happens, `Saved` removes it.
         saved.files.push((stream.clone(), file));
     }
@@ -246,7 +248,7 @@ pub fn save(tools: &ToolPaths, config: &AppConfig, src: &ProbeData, input: &Path
         return Saved::default();
     }
     saved.files.retain(|(stream, file)| {
-        let text = std::fs::read_to_string(&*file).ok().and_then(|text| on_time(&text));
+        let text = std::fs::read_to_string(&file).ok().and_then(|text| on_time(&text));
         let good = text.is_some_and(|text| std::fs::write(&*file, text).is_ok());
         if !good {
             tracing::warn!("The subtitles {} of {} could not be saved", stream.label(), input.display());
@@ -299,13 +301,14 @@ mod tests {
 
     #[test]
     fn a_text_before_the_picture_moves_no_other() {
-        let late = "1\r\n00:59:57,000 --> 00:59:58,500\r\nover\r\n\r\n2\r\n00:59:59,000 --> 01:00:01,000\r\nstill there\r\n\r\n\
-                    3\n01:00:02,040 --> 01:00:03,000\n7\n\ntwo --> lines\n\n4\n01:00:05,000 --> 01:00:06,000\n\n\n5\n101:00:00,000 --> 101:00:01,000\nend\n\n";
-        let right = "1\n00:00:00,000 --> 00:00:01,000\nstill there\n\n2\n00:00:02,040 --> 00:00:03,000\n7\n\ntwo --> lines\n\n\
+        let made = "1\r\n00:00:-3,000 --> 00:00:-1,-500\r\nover\r\n\r\n2\r\n00:-1:-1,000 --> 00:00:01,000\r\nstill there\r\n\r\n\
+                    3\n00:00:02,040 --> 00:00:03,000\n7\n00:00:09,000 --> 00:00:10,000\n\ntwo --> lines\n\n4\n00:00:05,000 --> 00:00:06,000\n\n\n\
+                    5\n100:00:00,000 --> 100:00:01,000\nend\n\n";
+        let right = "1\n00:00:00,000 --> 00:00:01,000\nstill there\n\n2\n00:00:02,040 --> 00:00:03,000\n7\n00:00:09,000 --> 00:00:10,000\n\ntwo --> lines\n\n\
                      3\n100:00:00,000 --> 100:00:01,000\nend\n\n";
-        assert_eq!(on_time(late).as_deref(), Some(right));
+        assert_eq!(on_time(made).as_deref(), Some(right));
         assert_eq!(on_time(""), None);
-        assert_eq!(on_time("1\n00:10:00,000 --> 00:20:00,000\nover\n\n"), None);
+        assert_eq!(on_time("1\n00:-20:00,000 --> 00:-10:00,000\nover\n\n"), None);
     }
 
     #[test]
