@@ -28,7 +28,8 @@ pub struct ServerState {
     pub config: Arc<Mutex<AppConfig>>,
     /// Where the config is saved, guarded so that one change at a time reads,
     /// edits and writes it. Taken before `config`, which readers need meanwhile.
-    config_file: Arc<Mutex<std::path::PathBuf>>,
+    config_file: Arc<tokio::sync::Mutex<std::path::PathBuf>>,
+    pub(crate) running: Arc<Running>,
     pub toolchain_status: Arc<ToolchainStatus>,
     pub service_handle: ServiceHandle,
     ingest: IngestStarter,
@@ -144,6 +145,15 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         config_path,
     } = deps;
     let state_toolchain = Arc::new(toolchain_status);
+    let running = {
+        let cfg = config.lock();
+        Arc::new(Running {
+            port,
+            bind_address: bind_address.to_string(),
+            server: cfg.server.clone(),
+            logging: cfg.logging.clone(),
+        })
+    };
     let state = ServerState {
         jobs: jobs.clone(),
         ingest: IngestStarter {
@@ -155,7 +165,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
             runtime: tokio::runtime::Handle::current(),
         },
         config,
-        config_file: Arc::new(Mutex::new(config_path)),
+        config_file: Arc::new(tokio::sync::Mutex::new(config_path)),
+        running: running.clone(),
         toolchain_status: state_toolchain.clone(),
         service_handle,
         web_ui_dir: Arc::new(web_ui_dir),
@@ -299,14 +310,9 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/db/schema", get(get_db_schema_handler))
         .route("/db/backup", post(post_db_backup));
 
-    let (allowed_origins, api_token, hosts) = {
-        let cfg = state.config.lock();
-        (
-            allowed_origin_list(port, &cfg.server.allowed_origins),
-            Arc::new(cfg.server.api_token.clone()),
-            Arc::new(HostRules::new(port, bind_address, &cfg.server.allowed_hosts)),
-        )
-    };
+    let allowed_origins = allowed_origin_list(port, &running.server.allowed_origins);
+    let api_token = Arc::new(running.server.api_token.clone());
+    let hosts = Arc::new(HostRules::new(port, bind_address, &running.server.allowed_hosts));
     let cors = build_cors(&allowed_origins);
     let failed_attempts = Arc::new(FailedAttempts::default());
 
@@ -856,7 +862,37 @@ const AUDIT_VALUE_CHARS: usize = 200;
 /// A handler's own account of what changed, for the audit line. Only `PUT
 /// /config` needs one: its body can hold anything, so it is not quoted.
 #[derive(Clone)]
-struct AuditDetail(String);
+struct AuditDetail(Arc<SavedSettings>);
+
+/// The settings that were saved, until the audit line of the request has them.
+///
+/// The save goes on when the client leaves or the request takes too long, and
+/// that line is written then, without them. They get one of their own.
+struct SavedSettings(parking_lot::Mutex<String>);
+
+impl SavedSettings {
+    fn take(&self) -> String {
+        std::mem::take(&mut *self.0.lock())
+    }
+}
+
+impl Drop for SavedSettings {
+    fn drop(&mut self) {
+        let changes = self.take();
+        if !changes.is_empty() {
+            tracing::warn!(
+                target: "audit",
+                op = "PUT",
+                path = "/api/config",
+                remote_addr = "unknown",
+                status = 200,
+                client = "",
+                detail = %format!("{changes} saved_after_the_client_left"),
+                "destructive operation"
+            );
+        }
+    }
+}
 
 /// `key=value` for the audit line. JSON quoting keeps control characters in a
 /// name from forging a second line on the console.
@@ -1020,7 +1056,7 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
     };
     let response = next.run(req).await;
     if let Some(AuditDetail(d)) = response.extensions().get() {
-        record.detail.push(d.clone());
+        record.detail.push(d.take());
     }
     record.status = Some(response.status().as_u16());
     response
@@ -2137,6 +2173,7 @@ async fn list_pending_jobs(State(state): State<ServerState>, params: PageQuery) 
 }
 
 async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let running = &state.running;
     let config = state.config.lock();
     let max_concurrency = config.ingestion.max_concurrency;
     let per_encode_threads = config
@@ -2165,6 +2202,9 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "allowed_hosts": config.server.allowed_hosts,
             // Never echo the token itself.
             "api_token_set": !config.server.api_token.is_empty(),
+            // Saved, and not what this process was started with.
+            "restart_needed": config.server != running.server || config.logging != running.logging,
+            "running": { "web_port": running.port, "bind_address": running.bind_address },
         },
         "encoding": {
             "preset": config.encoding.preset,
@@ -2209,9 +2249,13 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "max_attempts": config.ingestion.max_attempts,
             "retry_delay_ms": config.ingestion.retry_delay_ms,
             "clean_source_after_success": config.ingestion.clean_source_after_success,
+            "include_extensions": config.ingestion.include_extensions,
+            "exclude_extensions": config.ingestion.exclude_extensions,
+            "upload_max_gb": config.ingestion.upload_max_gb,
         },
         "logging": {
             "level": config.logging.level,
+            "retain_days": config.logging.retain_days,
         },
         "system": {
             "available_logical_cores": available_cores,
@@ -2268,6 +2312,14 @@ struct ConfigUpdate {
     air_guard: Option<AirGuardConfigUpdate>,
     #[serde(default)]
     performance: Option<PerformanceConfigUpdate>,
+    /// These two are read by `patch_checked`.
+    #[serde(default)]
+    server: Option<serde_json::Value>,
+    #[serde(default)]
+    logging: Option<serde_json::Value>,
+    /// The operator knows that the page may not be found at its address any more.
+    #[serde(default)]
+    confirm_lockout: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2352,6 +2404,13 @@ struct IngestionConfigUpdate {
     retry_delay_ms: Option<u64>,
     #[serde(default)]
     clean_source_after_success: Option<bool>,
+    /// The rest is read by `patch_checked`.
+    #[serde(default)]
+    include_extensions: Option<serde_json::Value>,
+    #[serde(default)]
+    exclude_extensions: Option<serde_json::Value>,
+    #[serde(default)]
+    upload_max_gb: Option<serde_json::Value>,
 }
 
 /// Apply a `PUT /api/config` patch to a copy of the running config and
@@ -2500,19 +2559,31 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
     }
 
     let mut saw_v2 = false;
-    if let Some(ap) = body.audio_policy {
+    if let Some(ap) = body.audio_policy.filter(|p| {
+        let (shown, now) = (current.effective_audio_policy(), config.effective_audio_policy());
+        current.audio_policy.is_some() || *p != shown || *p != now
+    }) {
         config.audio_policy = Some(ap);
         saw_v2 = true;
     }
-    if let Some(vp) = body.validation_policy {
+    if let Some(vp) = body.validation_policy.filter(|p| {
+        let (shown, now) = (current.effective_validation_policy(), config.effective_validation_policy());
+        current.validation_policy.is_some() || *p != shown || *p != now
+    }) {
         config.validation_policy = Some(vp);
         saw_v2 = true;
     }
-    if let Some(sp) = body.storage_policy {
+    if let Some(sp) = body.storage_policy.filter(|p| {
+        let (shown, now) = (current.effective_storage_policy(), config.effective_storage_policy());
+        current.storage_policy.is_some() || *p != shown || *p != now
+    }) {
         config.storage_policy = Some(sp);
         saw_v2 = true;
     }
-    if let Some(rp) = body.retry_policy_v2 {
+    if let Some(rp) = body.retry_policy_v2.filter(|p| {
+        let (shown, now) = (current.effective_retry_policy(), config.effective_retry_policy());
+        current.retry_policy_v2.is_some() || *p != shown || *p != now
+    }) {
         config.retry_policy_v2 = Some(rp);
         saw_v2 = true;
     }
@@ -2544,8 +2615,10 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
             );
         }
         tp.download_sha256 = on_disk.download_sha256;
-        config.toolchain_policy = Some(tp);
-        saw_v2 = true;
+        if current.toolchain_policy.is_some() || tp != current.effective_toolchain_policy() {
+            config.toolchain_policy = Some(tp);
+            saw_v2 = true;
+        }
     }
     if saw_v2 {
         config.version = 2;
@@ -2563,10 +2636,13 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
 fn config_changes(old: &AppConfig, new: &AppConfig) -> String {
     fn walk(prefix: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
         if let serde_json::Value::Object(map) = b {
+            let name = |k: &String| if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
             for (k, v) in map {
-                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-                walk(&key, a.get(k).unwrap_or(&serde_json::Value::Null), v, out);
+                walk(&name(k), a.get(k).unwrap_or(&serde_json::Value::Null), v, out);
             }
+            // The last input folder went away, and the list with it.
+            let gone = a.as_object().into_iter().flat_map(|a| a.keys()).filter(|k| !map.contains_key(*k));
+            out.extend(gone.map(|k| format!("{}=null", name(k))));
         } else if a != b {
             out.push(if prefix.starts_with("server.") {
                 prefix.to_string()
@@ -2581,44 +2657,323 @@ fn config_changes(old: &AppConfig, new: &AppConfig) -> String {
     out.join(" ")
 }
 
-async fn put_config(
-    State(state): State<ServerState>,
-    Json(body): Json<ConfigUpdate>,
-) -> impl IntoResponse {
+/// What this process was started with. `[server]` and `[logging]` are read once:
+/// a change that is saved holds from the next start, all of it together.
+pub(crate) struct Running {
+    port: u16,
+    bind_address: String,
+    pub(crate) server: crate::config::ServerConfig,
+    logging: crate::config::LoggingConfig,
+}
+
+/// One setting that was refused, by the name and code the page knows.
+#[derive(Serialize)]
+struct SettingError {
+    key: &'static str,
+    code: &'static str,
+    #[serde(skip)]
+    text: String,
+}
+
+/// Apply the settings whose errors the page shows at the field, and check the
+/// ones that are new.
+///
+/// They come as plain JSON: serde's own refusal quotes the value it did not
+/// like, and one of these is the token. Tries to open the port, so it must not
+/// run on the runtime.
+fn patch_checked(current: &AppConfig, body: &ConfigUpdate, running: &Running) -> (AppConfig, Vec<SettingError>) {
+    let mut config = current.clone();
+    let mut errors = Vec::new();
+    let mut refuse = |key, code, text: String| errors.push(SettingError { key, code, text });
+    let sent = |section: &Option<serde_json::Value>, key: &str| {
+        section.as_ref().and_then(|s| s.get(key)).filter(|v| !v.is_null()).cloned()
+    };
+    let list = |v: &serde_json::Value| -> Option<Vec<String>> {
+        v.as_array()?.iter().map(|s| Some(s.as_str()?.trim().to_string())).collect()
+    };
+
+    let mut port_ok = true;
+    if let Some(v) = sent(&body.server, "web_port") {
+        match v.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0) {
+            Some(p) => config.server.web_port = p,
+            None => {
+                port_ok = false;
+                let must = if v == 0 { "not be 0" } else { "be between 1 and 65535" };
+                refuse("server.web_port", "bad_port", format!("server.web_port must {must}"));
+            }
+        }
+    }
+    let mut address_ok = true;
+    if let Some(v) = sent(&body.server, "bind_address") {
+        match v.as_str() {
+            Some(a) if a == current.server.bind_address => {}
+            Some(a) => {
+                let to = listen_ip(a.trim());
+                // Another way to write the one that is there changes nothing.
+                if to.is_none() || to != listen_ip(&current.server.bind_address) {
+                    config.server.bind_address = to.map_or_else(|| a.trim().to_string(), |ip| ip.to_string());
+                }
+            }
+            None => {
+                address_ok = false;
+                refuse("server.bind_address", "address_not_here", "server.bind_address must be text".into());
+            }
+        }
+    }
+    let new_address = config.server.bind_address != current.server.bind_address;
+    if address_ok && (new_address || config.server.web_port != current.server.web_port) {
+        let port = port_ok.then_some(config.server.web_port);
+        match listen_problem(&config.server.bind_address, new_address, port, running) {
+            Some("address_not_here") => refuse(
+                "server.bind_address",
+                "address_not_here",
+                format!("server.bind_address '{}' is not an address of this computer", config.server.bind_address),
+            ),
+            Some(code) => refuse(
+                "server.web_port",
+                code,
+                format!("server.web_port {} is used by another program", config.server.web_port),
+            ),
+            None => {}
+        }
+    }
+
+    let mut token_ok = true;
+    if let Some(v) = sent(&body.server, "api_token") {
+        match v.as_str() {
+            Some(t) => config.server.api_token = t.to_string(),
+            None => {
+                token_ok = false;
+                refuse("server.api_token", "token_bad_characters", "server.api_token must be text".into());
+            }
+        }
+    }
+    let (bind, token) = (&config.server.bind_address, &config.server.api_token);
+    let exposed = new_address && !crate::config::is_loopback_bind(bind);
+    if token_ok && (exposed || *token != current.server.api_token) {
+        if token.is_empty() {
+            if let Err(e) = crate::config::check_exposed_bind(bind, token) {
+                refuse("server.api_token", "token_needed", format!("{e} (run `PlayoutTranscode gen-token`)"));
+            }
+        } else {
+            let min = crate::config::MIN_API_TOKEN_LEN;
+            if token.chars().count() < min {
+                let text = format!("server.api_token must be at least {min} characters");
+                refuse("server.api_token", "token_too_short", text);
+            }
+            if !token.chars().all(|c| c.is_ascii_graphic()) {
+                let text = "server.api_token must be printable ASCII with no spaces";
+                refuse("server.api_token", "token_bad_characters", text.into());
+            }
+        }
+    }
+
+    if let Some(v) = sent(&body.server, "allowed_origins") {
+        match list(&v) {
+            Some(l) if l == current.server.allowed_origins => {}
+            Some(l) => match l.iter().try_for_each(|o| crate::config::check_allowed_origin(o)) {
+                Ok(()) => config.server.allowed_origins = l,
+                Err(e) => refuse("server.allowed_origins", "bad_origin", e),
+            },
+            None => refuse("server.allowed_origins", "bad_origin", "server.allowed_origins must be a list of text".into()),
+        }
+    }
+    if let Some(v) = sent(&body.server, "allowed_hosts") {
+        match list(&v) {
+            Some(l) if l == current.server.allowed_hosts => {}
+            Some(l) => match l.iter().try_for_each(|h| crate::config::check_allowed_host(h)) {
+                Ok(()) => config.server.allowed_hosts = l,
+                Err(e) => refuse("server.allowed_hosts", "bad_host", e),
+            },
+            None => refuse("server.allowed_hosts", "bad_host", "server.allowed_hosts must be a list of text".into()),
+        }
+    }
+
+    if let Some(v) = sent(&body.logging, "level").filter(|v| *v != current.logging.level) {
+        let level = v.as_str().unwrap_or_default().trim().to_lowercase();
+        match crate::config::check_log_level(&level) {
+            Ok(()) => config.logging.level = level,
+            Err(e) => refuse("logging.level", "bad_level", e),
+        }
+    }
+    if let Some(v) = sent(&body.logging, "retain_days") {
+        match v.as_u64().and_then(|d| u16::try_from(d).ok()) {
+            Some(d) => config.logging.retain_days = d,
+            None => {
+                let text = "logging.retain_days must be between 0 and 65535";
+                refuse("logging.retain_days", "bad_size", text.into());
+            }
+        }
+    }
+
+    let new = body.ingestion.as_ref();
+    let include = new.and_then(|i| i.include_extensions.as_ref());
+    let exclude = new.and_then(|i| i.exclude_extensions.as_ref());
+    for (key, sent, kept) in [
+        ("ingestion.include_extensions", include, &mut config.ingestion.include_extensions),
+        ("ingestion.exclude_extensions", exclude, &mut config.ingestion.exclude_extensions),
+    ] {
+        let Some(sent) = sent.filter(|v| !v.is_null()) else { continue };
+        let sent = list(sent);
+        if sent.as_ref() == Some(kept) {
+            continue;
+        }
+        match sent.and_then(|l| l.iter().map(|e| clean_extension(e)).collect::<Option<Vec<_>>>()) {
+            Some(mut l) => {
+                let mut seen = HashSet::new();
+                l.retain(|e| seen.insert(e.clone()));
+                *kept = l;
+            }
+            None => refuse(key, "bad_extension", format!("{key} must be a list like [\"mxf\", \"mov\"]")),
+        }
+    }
+    let size = new.and_then(|i| i.upload_max_gb.as_ref()).filter(|v| !v.is_null());
+    if let Some(v) = size.filter(|v| **v != current.ingestion.upload_max_gb) {
+        match v.as_u64().filter(|gb| (1..=MAX_UPLOAD_GB).contains(gb)) {
+            Some(gb) => config.ingestion.upload_max_gb = gb,
+            None => {
+                let text = format!("ingestion.upload_max_gb must be between 1 and {MAX_UPLOAD_GB}");
+                refuse("ingestion.upload_max_gb", "bad_size", text);
+            }
+        }
+    }
+    (config, errors)
+}
+
+/// A petabyte: more is a slip of the finger.
+const MAX_UPLOAD_GB: u64 = 1_000_000;
+
+/// `mxf` for `.MXF` and `*.mxf`: the watcher compares with that.
+fn clean_extension(sent: &str) -> Option<String> {
+    let e = sent.strip_prefix('*').unwrap_or(sent);
+    let e = e.strip_prefix('.').unwrap_or(e);
+    let good = (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric());
+    good.then(|| e.to_ascii_lowercase())
+}
+
+/// An address the start can listen on, with or without the brackets of a v6
+/// one. No scope (`fe80::1%5`): its number can be another after a restart.
+fn listen_ip(address: &str) -> Option<std::net::IpAddr> {
+    match address.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok().map(Into::into),
+        None => address.parse().ok(),
+    }
+}
+
+/// Why the service could not listen there at its next start.
+///
+/// `port` is `None` if that is wrong already and only the address is asked.
+fn listen_problem(address: &str, new_address: bool, port: Option<u16>, running: &Running) -> Option<&'static str> {
+    let Some(to) = listen_ip(address) else {
+        // A name that somebody wrote in the file keeps working; it is not looked
+        // up here.
+        return new_address.then_some("address_not_here");
+    };
+    if new_address && !to.is_unspecified() && !can_bind(to, 0) {
+        return Some("address_not_here");
+    }
+    let port = port?;
+    // On its own port this process would find itself, also from one address to
+    // all of them and back. On Windows a listener has either v4 or v6.
+    let meets = |now: std::net::IpAddr| {
+        let same_kind = cfg!(not(windows)) || now.is_ipv4() == to.is_ipv4();
+        now == to || (same_kind && (now.is_unspecified() || to.is_unspecified()))
+    };
+    let own = port == running.port && listen_ip(&running.bind_address).is_none_or(meets);
+    (!own && !can_bind(to, port)).then_some("port_taken")
+}
+
+/// Only takes the port, as the start does, and never listens: that would open it
+/// to the network, and bring up the question of the Windows firewall.
+fn can_bind(ip: std::net::IpAddr, port: u16) -> bool {
+    let socket = if ip.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() };
+    let Ok(socket) = socket else { return false };
+    // As the listener has it there: a connection that has just ended is no
+    // reason to refuse.
+    #[cfg(not(windows))]
+    let _ = socket.set_reuseaddr(true);
+    socket.bind((ip, port).into()).is_ok()
+}
+
+/// The changes after which the operator may not find the page any more.
+fn lockout(old: &AppConfig, new: &AppConfig) -> Vec<&'static str> {
+    let (old, new) = (&old.server, &new.server);
+    [
+        ("web_port", old.web_port != new.web_port),
+        ("bind_address", old.bind_address != new.bind_address),
+        ("allowed_hosts", old.allowed_hosts != new.allowed_hosts),
+        ("api_token", old.api_token != new.api_token),
+    ]
+    .into_iter()
+    .filter_map(|(key, changed)| changed.then_some(key))
+    .collect()
+}
+
+async fn put_config(State(state): State<ServerState>, Json(body): Json<ConfigUpdate>) -> Response {
     // Held to the end: two changes at once would both start from the same
-    // settings, and the second save would undo the first.
-    let config_path = state.config_file.lock();
+    // settings, and the second save would undo the first. Waiting for it takes
+    // no thread, so a data folder that hangs costs one and not one per request.
+    let config_path = state.config_file.clone().lock_owned().await;
+    // Goes on when the client leaves: file and memory must say the same.
+    let work = tokio::task::spawn_blocking(move || change_config(&state, &config_path, body));
+    work.await.unwrap_or_else(|e| {
+        tracing::error!("Changing the settings failed: {}", e);
+        save_failed()
+    })
+}
+
+fn save_failed() -> Response {
+    let body = serde_json::json!({"error": "config_save_failed"});
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
+fn change_config(state: &ServerState, config_path: &std::path::Path, body: ConfigUpdate) -> Response {
+    use crate::config_file::SaveError;
+    let refused = |status: StatusCode, body: serde_json::Value| (status, Json(body)).into_response();
     let current = state.config.lock().clone();
-    let patched = match apply_config_patch(&current, body) {
+    let (base, errors) = patch_checked(&current, &body, &state.running);
+    if let Some(first) = errors.first() {
+        let text = format!("Config validation: {}", first.text);
+        return refused(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"error": text, "errors": errors}));
+    }
+    let confirmed = body.confirm_lockout == Some(true);
+    let patched = match apply_config_patch(&base, body) {
         Ok(c) => c,
         Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({"error": format!("Config validation: {}", e)})),
-            )
-                .into_response();
+            let text = format!("Config validation: {}", e);
+            return refused(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"error": text}));
+        }
+    };
+    let lockout = lockout(&current, &patched);
+    if !lockout.is_empty() && !confirmed {
+        return refused(StatusCode::CONFLICT, serde_json::json!({"error": "confirm_needed", "lockout": lockout}));
+    }
+
+    let saved = match crate::config_file::save(config_path, &current, &patched) {
+        Ok(c) => c,
+        Err(SaveError::Changed(why)) => {
+            tracing::warn!("{} was changed and the settings do not go with it: {}", config_path.display(), why);
+            let body = serde_json::json!({"error": "config_file_changed", "detail": why});
+            return refused(StatusCode::CONFLICT, body);
+        }
+        Err(SaveError::Backup(e)) => {
+            tracing::error!("No backup of {}, so nothing was saved: {}", config_path.display(), e);
+            let body = serde_json::json!({"error": "config_backup_failed"});
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, body);
+        }
+        Err(SaveError::Write(e)) => {
+            tracing::error!("Failed to save config to {}: {}", config_path.display(), e);
+            return save_failed();
         }
     };
 
-    if let Err(e) = patched.save_to(&config_path) {
-        tracing::error!("Failed to save config to {}: {}", config_path.display(), e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "config_save_failed"})),
-        )
-            .into_response();
-    }
-
-    let detail = AuditDetail(config_changes(&current, &patched));
-    state.service_handle.air_guard.configure(&patched.air_guard);
-    *state.config.lock() = patched;
+    let changes = parking_lot::Mutex::new(config_changes(&current, &saved));
+    let detail = AuditDetail(Arc::new(SavedSettings(changes)));
+    state.service_handle.air_guard.configure(&saved.air_guard);
+    *state.config.lock() = saved;
     // What was refused is no longer what is configured.
     state.service_handle.clear_start_error(StartBlock::Settings);
-    (
-        axum::Extension(detail),
-        Json(serde_json::json!({"success": true})),
-    )
-        .into_response()
+    (axum::Extension(detail), Json(serde_json::json!({"success": true}))).into_response()
 }
 
 async fn get_toolchain_status(State(state): State<ServerState>) -> Json<ToolchainStatus> {
@@ -5493,6 +5848,38 @@ mod tests {
         )
         .is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The listener of this process is no other program, on whichever of its
+    /// addresses the port is asked for.
+    #[test]
+    fn the_own_port_is_not_taken() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let running = |bind: &str, port| Running {
+            port,
+            bind_address: bind.into(),
+            server: Default::default(),
+            logging: Default::default(),
+        };
+        for (now, next) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("localhost", "127.0.0.1"),
+        ] {
+            assert_eq!(listen_problem(next, now != next, Some(port), &running(now, port)), None, "{now} -> {next}");
+        }
+        assert_eq!(listen_problem("127.0.0.1", false, Some(port), &running("127.0.0.1", 1)), Some("port_taken"));
+
+        // `0.0.0.0` has no v6 address there, so this is another program.
+        #[cfg(windows)]
+        {
+            let held = std::net::TcpListener::bind("[::1]:0").unwrap();
+            let port = held.local_addr().unwrap().port();
+            assert_eq!(listen_problem("::1", true, Some(port), &running("0.0.0.0", port)), Some("port_taken"));
+            assert_eq!(listen_problem("::1", true, Some(port), &running("::", port)), None);
+        }
     }
 
     #[test]

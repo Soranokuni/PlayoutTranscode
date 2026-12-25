@@ -27,7 +27,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/jobs/retry-failed` | POST | — | `{"submitted": n, "source_missing": n, "errors": n}` |
 | `/api/recycle-bin` | GET | optional `?limit=&offset=` | `AssetResponse[]`, latest deletion first. Whole list without the parameters; the total is always in `X-Total-Count` |
 | `/api/config` | GET | — | `ConfigPayload` (§4) |
-| `/api/config` | PUT | partial `ConfigPayload` sections | `{"success": true}`; `422` validation error; `500` save failure |
+| `/api/config` | PUT | partial `ConfigPayload` sections | `{"success": true}`; `422` validation error; `409` (§6i); `500` save failure |
 | `/api/toolchain` | GET | — | `ToolchainStatus` (§6) |
 | `/api/events` | GET | — | SSE stream (§7) |
 | `/api/stats` | GET | — | `{"pending","active","completed","failed","total": int}` |
@@ -286,8 +286,8 @@ A `<video>` cannot send the token, and the token must not be in an address. So i
 | `GET`, `HEAD /api/v2/play/<ticket>` | Without the token. 200, or 206 for one range (`a-b`, `a-`, `-n`); several ranges get the whole file; 416. 404 `ticket_not_found`: unknown, expired, or the asset is purged. 429 `too_many_failed_attempts` after 30 wrong tickets from one address in a minute, which the right one passes and which has nothing to do with wrong tokens. 503 `too_many_players`. The last two with `Retry-After` |
 
 - A ticket is for one asset and for reading. It ends 10 minutes after its last use and at most 4 hours after it was
-  given; `expires_at` is the first of these if it is never used. It also ends with a restart of the service, with
-  another `api_token`, and when 32 newer or more recently used ones exist. The page then asks for a new one.
+  given; `expires_at` is the first of these if it is never used. It also ends with a restart of the service, which is
+  also when another `api_token` begins to hold, and when 32 newer or more recently used ones exist. The page then asks for a new one.
 - An open response that nobody reads, as of a `<video>` that is paused, ends with its ticket too.
 - An asset in the recycle bin plays. A file that plays can be renamed, binned and purged. When the last asset of a
   file is purged, the responses that play it break off first, so that its room on the disk is free.
@@ -322,6 +322,45 @@ Every HTML answer has a `Content-Security-Policy` that allows only what comes fr
 styles, and `blob:` for pictures and media, excepted) and no frames around it, `X-Content-Type-Options: nosniff` and
 `Referrer-Policy: no-referrer`. To end the wait for a folder that is away (`waiting_for_folder`), use
 `POST /api/service/stop`: the ingest then does not start by itself when the folder is back.
+
+## 6i. Changing the settings (4.0.0, additive)
+
+`PUT /api/config` writes only the keys that change. Comments, order, unknown keys and line endings of `config.toml`
+stay, and so does what somebody edited in it meanwhile, which is in force after the call. Before that the old file
+is copied to `config.<yyyymmdd-hhmmss>.bak.toml` beside it, with the same access rights; the newest five are kept.
+If nothing changes, nothing is written. A file that is not there is written whole.
+A policy that is not in the file and is sent as `GET` showed it is no change. If one of its keys changes, the whole
+section is written, and so is a new `profile_*`. `toolchain_policy.ffmpeg_path`, `ffprobe_path` and `download_sha256`
+are never written into a file that is there.
+
+New optional fields. All that is not sent stays as it is.
+
+| Section | Fields |
+|---|---|
+| `server` | `web_port`, `bind_address`, `allowed_origins`, `allowed_hosts`, `api_token` |
+| `logging` | `level`, `retain_days` |
+| `ingestion` | `include_extensions`, `exclude_extensions` (`.MXF` and `*.mxf` become `mxf`), `upload_max_gb` |
+
+- `server` and `logging` hold from the next start of the Windows service, all of it together. Until then the old token,
+  port and names are the ones that work.
+- `bind_address` is an IP address. A v6 one may have brackets and is saved without them; one with a scope
+  (`fe80::1%5`) or a name is refused.
+- `api_token` is only written: no answer, log or audit line has it. `""` removes it, with a loopback address only.
+- `GET /api/config` also has these fields (not the token), `server.restart_needed` (something in `server` or
+  `logging` is saved and not in force) and `server.running` `{ "web_port", "bind_address" }`, where the service
+  listens now.
+
+| Refusal | When |
+|---|---|
+| 422 `{ "error", "errors": [{ "key": "server.web_port", "code" }] }` | A new field is wrong. All of them are listed. Codes: `bad_port`, `port_taken`, `address_not_here`, `token_needed`, `token_too_short`, `token_bad_characters`, `bad_host`, `bad_origin`, `bad_level`, `bad_extension`, `bad_size` |
+| 422 `{ "error" }` | Any other setting is wrong |
+| 409 `{ "error": "confirm_needed", "lockout": ["web_port", "api_token"] }` | `web_port`, `bind_address`, `allowed_hosts` or `api_token` would change, after which the page may not be found. Send it again with `"confirm_lockout": true` at the top of the body |
+| 409 `{ "error": "config_file_changed", "detail" }` | `config.toml` cannot be read any more, or what is in it now does not go with the change, or the change cannot be written without changing something else |
+| 500 `{ "error": "config_backup_failed" }` | No copy, so no change |
+| 500 `{ "error": "config_save_failed" }` | As before |
+
+After each of them the file and the settings are as they were. A client that leaves, or gets the `504` after 30 s,
+does not stop the change: the audit log then has a second line, with what was saved.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

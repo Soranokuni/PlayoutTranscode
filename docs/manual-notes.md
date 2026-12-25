@@ -17,8 +17,8 @@ written from this list.
   move, settings), not only deletions: when, from which computer, and what was set. It is written
   whatever `logging.level` says.
 - The ffmpeg and ffprobe paths can be changed only in `config.toml` on the service's PC. Stop the
-  service, edit the file, start the service. A change made by hand while it runs is lost if somebody
-  saves settings from the web UI.
+  service, edit the file, start the service. A change made by hand while it runs stays, and is in
+  force after the next change saved in the web UI.
 - When the ingest cannot start with the service (a folder that is missing, or inside the program's
   own folder, or FFmpeg not there), an orange line at the top of the web UI and an error in the log
   say why and what to change. It used to stay stopped without a word.
@@ -95,3 +95,18 @@ written from this list.
   **Settings**; what used to be the tabs Configuration, Database and Logs is under Settings.
 - Start and stop of the ingest, the version, the folders in use and the ffmpeg download moved from the top line to
   Settings, Service. A click on the state at the top right opens it.
+- **Library.** Clips as cards or as a list. Pick one to play it, cut it on the film with the mouse, the
+  arrow keys, or I and O, rename it, make sub-clips, and see what the check found, with marks on the
+  film. A cut goes to Aether only with **Save**. Deleting goes to the bin and says first whether Aether
+  has the clip in a rundown. Emptying the bin deletes only what was listed, and never a clip that
+  somebody took back meanwhile.
+- **Uploads.** Files can be dropped on the page, also from another PC. They go on by themselves after a
+  lost connection. After the page was closed, pick the same file again and it goes on from there.
+- **Queue.** Drag a waiting file by its handle, or focus the handle and use the arrow keys. **Now**
+  lets a file start next, also during a pause.
+- **Settings.** Port, address, API key, names, log level, accepted file types and the upload limit are
+  on the page too. What could lock you out asks first and says the new address. These hold after a
+  restart of the Windows service, and a line at the top says so until then. A new API key is shown
+  only until it is saved: copy it into Aether first.
+- Every change of the settings keeps a copy of the old file next to `config.toml`
+  (`config.<date>-<time>.bak.toml`, the last five). Comments in the file stay.

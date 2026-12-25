@@ -590,19 +590,19 @@ async fn nothing_outside_the_media_folder_can_be_played() {
 }
 
 #[tokio::test]
-async fn another_token_ends_every_ticket() {
+async fn another_token_ends_every_ticket_at_the_next_start() {
     use tower::ServiceExt;
     let s = spawn_test_server().await;
     let (uuid, _) = media(&s, "a.mp4", b"abc").await;
     let deps = deps_for(&s, |c| c.server.api_token = TOKEN.into());
     let config = deps.config.clone();
     let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps);
-    let send = |method: &str, path: String| {
+    let send = |router: &axum::Router, token: &str, method: &str, path: String| {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{}", s.port))
-            .header("x-api-token", TOKEN)
+            .header("x-api-token", token)
             .body(axum::body::Body::empty())
             .unwrap();
         let router = router.clone();
@@ -613,12 +613,22 @@ async fn another_token_ends_every_ticket() {
             (status, serde_json::from_slice::<Value>(&body).unwrap_or_default())
         }
     };
-    let (status, v) = send("POST", format!("/api/v2/assets/{uuid}/play")).await;
+    let play = format!("/api/v2/assets/{uuid}/play");
+    let (status, v) = send(&router, TOKEN, "POST", play.clone()).await;
     assert_eq!(status, 201);
     let url = v["url"].as_str().unwrap().to_string();
-    assert_eq!(send("GET", url.clone()).await.0, 200);
-    config.lock().server.api_token = "another-token-abcdefghijklmnopqrstuvwxyz01".into();
-    assert_eq!(send("GET", url).await.0, 404);
+    assert_eq!(send(&router, TOKEN, "GET", url.clone()).await.0, 200);
+    // Saved only: until the restart the old token is the one that holds, for the
+    // tickets as for everything else.
+    let another = "another-token-abcdefghijklmnopqrstuvwxyz01";
+    config.lock().server.api_token = another.into();
+    assert_eq!(send(&router, TOKEN, "GET", url.clone()).await.0, 200);
+    assert_eq!(send(&router, another, "POST", play.clone()).await.0, 401);
+
+    let deps = deps_for(&s, |c| c.server.api_token = another.into());
+    let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps);
+    assert_eq!(send(&router, another, "GET", url).await.0, 404);
+    assert_eq!(send(&router, another, "POST", play).await.0, 201);
 }
 
 #[tokio::test]
