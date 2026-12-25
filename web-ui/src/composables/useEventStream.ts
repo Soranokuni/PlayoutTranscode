@@ -1,3 +1,4 @@
+import { call } from '../api/call'
 import { ref, shallowRef, computed, inject, onMounted, onUnmounted, type InjectionKey } from 'vue'
 import {
   apiFetch,
@@ -218,6 +219,18 @@ export interface InputFolder {
   content_type?: string | null
   folder?: string | null
   priority?: 'low' | 'normal' | 'high' | null
+}
+
+/** Why the service did not take the settings. */
+export interface ConfigRefusal {
+  errors: { key: string; code: string }[]
+  /** Changes that could keep whoever makes them out of the page. */
+  lockout: string[]
+}
+export class ConfigRefused extends Error {
+  constructor(message: string, public data: Partial<ConfigRefusal> = {}) {
+    super(message)
+  }
 }
 
 export interface ConfigPayload {
@@ -668,7 +681,8 @@ export function useEventStream() {
 
   async function putConfig(body: Partial<ConfigPayload>) {
     // PUT /config requires X-Confirm-Destructive (T1-5).
-    await apiPut('/config', body, true)
+    const r = await call<ConfigRefusal>('/api/config', { method: 'PUT', body, confirmed: true })
+    if (!r.ok) throw new ConfigRefused(r.error, r.data)
     await fetchConfig()
     // The top bar reads folders and concurrency from `/watchfolder`, which
     // otherwise only refreshed on the 60 s static poll.

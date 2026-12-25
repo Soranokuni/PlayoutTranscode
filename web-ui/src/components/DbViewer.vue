@@ -152,7 +152,7 @@
               <td>{{ j.profile }}</td>
               <td class="nowrap">
                 <span :class="['chip', JOB_TONE[j.state]]">{{ jobState(j.state) }}</span>
-                <span class="small num"> {{ Math.round(j.progress) }}%</span>
+                <span class="small num">&nbsp;{{ Math.round(j.progress) }}%</span>
               </td>
               <td>
                 {{ named('phase', j.phase) }}

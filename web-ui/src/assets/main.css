@@ -111,6 +111,9 @@ input[type='range'] {
   font-size: var(--fs-xs);
   line-height: var(--lh-body);
 }
+.field-error {
+  color: color-mix(in srgb, var(--status-error) 62%, var(--text-primary));
+}
 /* What can be typed in has to be seen as such. */
 .input,
 .select {

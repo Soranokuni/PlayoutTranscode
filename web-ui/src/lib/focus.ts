@@ -1,3 +1,5 @@
+import { nextTick } from 'vue'
+
 const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [href], [tabindex]:not([tabindex="-1"])'
 
@@ -16,6 +18,20 @@ export function keepFocusInside(e: KeyboardEvent, panel: HTMLElement) {
     e.preventDefault()
     first.focus()
   }
+}
+
+/**
+ * For a button that goes away or grey with the work it does: the focus comes
+ * back to it, or to what is near, and not to the top of the page.
+ */
+export async function stayNear(work: () => unknown, near: () => HTMLElement | null | undefined) {
+  const from = document.activeElement
+  await work()
+  await nextTick()
+  await nextTick()
+  if (document.activeElement && document.activeElement !== document.body) return
+  if (from instanceof HTMLElement && from !== document.body && usable(from)) from.focus()
+  else near()?.focus({ preventScroll: true })
 }
 
 /** Where the focus goes when the control that had it is off the page. */

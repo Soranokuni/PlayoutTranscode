@@ -3,7 +3,7 @@
     <div v-for="n in notices" :key="n.id" :class="['notice', n.tone]" :role="n.tone === 'bad' ? 'alert' : 'status'">
       <AppIcon :name="n.busy ? 'processing' : 'alert'" :class="{ spin: n.busy }" />
       <span>{{ n.text }}</span>
-      <button v-if="n.action" class="btn btn--sm" :disabled="n.action.off" @click="n.action.run()">
+      <button v-if="n.action" class="btn btn--sm" :disabled="n.action.off" @click="press(n.action.run)">
         {{ n.action.label }}
       </button>
     </div>
@@ -16,6 +16,8 @@ import { computed } from 'vue'
 import AppIcon from './ui/AppIcon.vue'
 import { t } from '../i18n'
 import { when } from '../lib/format'
+import { stayNear } from '../lib/focus'
+import { go, page, section } from '../lib/route'
 import { useActions } from '../composables/useActions'
 import { useStream } from '../composables/useEventStream'
 
@@ -27,9 +29,10 @@ interface Notice {
   action?: { label: string; run: () => unknown; off: boolean }
 }
 
-const { serviceStatus, linkState, toolchain, toolchainKnown, downloading } = useStream()
+const { serviceStatus, config, linkState, toolchain, toolchainKnown, downloading } = useStream()
 const { serviceBusy, queueBusy, waitingCount, start, askRestart, fullSpeed, pauseQueue, stopWaiting, downloadFfmpeg } = useActions()
 
+const press = (run: () => unknown) => stayNear(run, () => document.querySelector<HTMLElement>('main'))
 const notices = computed<Notice[]>(() => {
   const out: Notice[] = []
   const s = serviceStatus.value
@@ -67,6 +70,15 @@ const notices = computed<Notice[]>(() => {
       tone: 'warn',
       text: t('notice.restart'),
       action: { label: t('notice.restartNow'), run: askRestart, off: serviceBusy.value },
+    })
+  }
+
+  if (config.value?.server?.restart_needed) {
+    out.push({
+      id: 'server',
+      tone: 'warn',
+      text: t('notice.serverRestart'),
+      action: { label: t('notice.see'), run: () => go('settings', 'service'), off: page.value === 'settings' && section.value === 'service' },
     })
   }
 
