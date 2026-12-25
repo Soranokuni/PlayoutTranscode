@@ -373,7 +373,8 @@ from the middle of each tenth of the **source** of a job that is processed now, 
 - One try for each `attempt`: a source it cannot be made from is not read again for it. One at a time over the whole
   service; a job whose turn did not come within the 20 s can be asked for again.
 - None before the probe is done (`duration_ms` is 0), under 2 s, while Aether is on air or was when contact was lost,
-  in the `light` profile and with `[performance] previews = "off"`. Going on air and the end of the job stop one that
+  in the `light` profile and with `[performance] previews = "off"`. With `[air_guard]` off nothing counts as on air, as for
+  the previews. Going on air and the end of the job stop one that
   is being made.
 
 ## 6k. Notifications (4.0.0, additive)
