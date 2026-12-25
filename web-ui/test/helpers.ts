@@ -48,6 +48,8 @@ export const job = (n: number, state: string, over = {}) => ({
 })
 
 export const routes: Routes = {}
+/** How long the service takes for each answer, in milliseconds. */
+export const net = { delay: 0 }
 let app: VueApp | null = null
 
 export async function mountApp(over: Routes = {}) {
@@ -69,6 +71,7 @@ export async function mountApp(over: Routes = {}) {
     const url = new URL(input, 'http://localhost')
     const method = init.method ?? 'GET'
     calls.push({ method, path: url.pathname + url.search, headers: new Headers(init.headers), body: String(init.body ?? '') })
+    if (net.delay) await new Promise((r) => setTimeout(r, net.delay))
     const route = routes[`${method} ${url.pathname}`]
     if (route === undefined) return new Response('{"error":"no such route"}', { status: 404 })
     const r: Reply = typeof route === 'function' ? await route(init, url) : { body: route }
@@ -100,6 +103,7 @@ afterEach(() => {
   app = null
   document.body.innerHTML = ''
   calls.length = 0
+  net.delay = 0
   FakeEvents.all.length = 0
   for (const k of Object.keys(routes)) delete routes[k]
   location.hash = ''

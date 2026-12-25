@@ -24,7 +24,6 @@ import { onMounted, ref } from 'vue'
 import { t } from '../i18n'
 import { useStream } from '../composables/useEventStream'
 
-const emit = defineEmits<{ accepted: [] }>()
 const { applyApiToken } = useStream()
 const input = ref<HTMLInputElement | null>(null)
 const value = ref('')
@@ -37,10 +36,7 @@ async function connect() {
   checking.value = true
   try {
     const r = await applyApiToken(value.value)
-    if (r === 'ok') {
-      value.value = ''
-      emit('accepted')
-    }
+    if (r === 'ok') value.value = ''
     // What was typed stays: it is usually a paste that lost a character.
     else if (typeof r === 'number') error.value = t('token.status', { status: r })
     else error.value = t(r === 'rejected' ? 'token.rejected' : 'token.unreachable')

@@ -76,3 +76,20 @@ it('keeps what was typed during a save, and what a refused save had', async () =
   expect(form.saveError.value).toContain('crf: too big')
   expect(form.form.value.crf_b).toBe(40)
 })
+
+it('builds on what was saved, though the settings could not be read back', async () => {
+  const { form, putConfig } = setup()
+  const sent = () => (putConfig.mock.calls as unknown[][]).at(-1)![0] as ReturnType<typeof toPayload>
+  putConfig.mockImplementation(async () => {})
+  form.form.value.crf_a = 30
+  form.form.value.hd_maxrate = '25M'
+  await form.save()
+  expect(form.dirty.value).toBe(false)
+  form.form.value.crf_b = 40
+  form.discard()
+  expect(form.form.value).toMatchObject({ crf_a: 30, crf_b: 21, hd_maxrate: '25M' })
+  // B got the 25M too, so it has to hear about the way back.
+  form.form.value.hd_maxrate = '20M'
+  await form.save()
+  expect(sent().profile_b).toMatchObject({ maxrate: '20M' })
+})

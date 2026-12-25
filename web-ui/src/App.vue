@@ -2,7 +2,7 @@
   <TopBar :page="page" :pages="pages" @go="go($event as PageId)" @status="go('settings', 'service')" />
   <NoticeBars v-if="!authRequired" />
   <main :class="{ padded: page !== 'settings' || gate !== 'open' }">
-    <TokenGate v-if="gate === 'token'" @accepted="load" />
+    <TokenGate v-if="gate === 'token'" />
     <p v-else-if="gate === 'loading'" class="empty">{{ t('first.loading') }}</p>
     <FirstRun v-else-if="gate === 'first'" @done="firstRun = false" />
     <HomePage v-else-if="page === 'home'" />
@@ -22,7 +22,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, provide, ref, watchEffect } from 'vue'
+import { computed, onMounted, onUnmounted, provide, ref, watch, watchEffect } from 'vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import FirstRun from './components/FirstRun.vue'
 import NoticeBars from './components/NoticeBars.vue'
@@ -65,6 +65,12 @@ async function load() {
   else if (!authRequired.value && !config.value) again = window.setTimeout(load, 3000)
   if (cfg || config.value) loaded.value = true
 }
+
+// Not an event of the form that asks for the key: it is off the page by the
+// time the first answers with the new key are here.
+watch(authRequired, (asked) => {
+  if (!asked) void load()
+})
 
 const answering = ref(false)
 async function answer() {

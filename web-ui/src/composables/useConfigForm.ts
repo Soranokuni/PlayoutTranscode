@@ -68,14 +68,12 @@ export type ConfigValues = ReturnType<typeof toForm>
  * So a profile that is off is not mentioned, and the audio policy, which the
  * service replaces as a whole, goes back as it was loaded with the edits on top.
  */
-export function toPayload(form: ConfigValues, loaded: ConfigPayload | null) {
+export function toPayload(form: ConfigValues, loaded: ConfigPayload | null, saved = toForm(loaded)) {
   const optional = (n: number | '' | undefined) => (typeof n === 'number' ? n : undefined)
   // One rate on the page for A and B. B is left alone unless it was edited, so
   // a B with its own rate in config.toml keeps it.
   const hdEdited =
-    !loaded ||
-    form.hd_maxrate !== loaded.profiles.a.maxrate ||
-    form.hd_bufsize !== loaded.profiles.a.bufsize
+    !loaded || form.hd_maxrate !== saved.hd_maxrate || form.hd_bufsize !== saved.hd_bufsize
   const hd = { maxrate: form.hd_maxrate, bufsize: form.hd_bufsize }
   return {
     paths: {
@@ -131,6 +129,8 @@ export function toPayload(form: ConfigValues, loaded: ConfigPayload | null) {
 export function createConfigForm(stream: Pick<EventStream, 'config' | 'fetchConfig' | 'putConfig'>) {
   const { config } = stream
   const form = ref<ConfigValues>(toForm(null))
+  /** What the service has, as far as anybody here knows: read from it, or
+   *  accepted by it when it could not be read afterwards. */
   const clean = ref(JSON.stringify(form.value))
   const saving = ref(false)
   const saveError = ref('')
@@ -138,14 +138,16 @@ export function createConfigForm(stream: Pick<EventStream, 'config' | 'fetchConf
   const cores = computed(() => config.value?.system?.available_logical_cores ?? 0)
 
   function discard() {
-    form.value = toForm(config.value)
-    clean.value = JSON.stringify(form.value)
+    form.value = JSON.parse(clean.value)
     saveError.value = ''
   }
 
   // A refresh of the settings never overwrites what somebody is typing.
   watch(config, (cfg) => {
-    if (cfg && !dirty.value) discard()
+    if (!cfg) return
+    const typing = dirty.value
+    clean.value = JSON.stringify(toForm(cfg))
+    if (!typing) discard()
   }, { immediate: true, flush: 'sync' })
 
   async function save(): Promise<boolean> {
@@ -155,11 +157,11 @@ export function createConfigForm(stream: Pick<EventStream, 'config' | 'fetchConf
     const sent = JSON.stringify(form.value)
     const before = config.value
     try {
-      await stream.putConfig(toPayload(form.value, config.value) as unknown as Partial<ConfigPayload>)
+      await stream.putConfig(toPayload(form.value, config.value, JSON.parse(clean.value)) as unknown as Partial<ConfigPayload>)
       // Anything typed while it was on its way is still not saved. Otherwise
       // the form takes what the service made of it, if it could be read.
-      if (JSON.stringify(form.value) === sent && config.value !== before) discard()
-      else clean.value = sent
+      if (config.value === before) clean.value = sent
+      else if (JSON.stringify(form.value) === sent) discard()
       toast('success', t('settings.saved'))
       return true
     } catch (e) {
