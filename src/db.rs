@@ -3619,6 +3619,7 @@ impl DurableJobRow {
             current_time_ms: self.current_time_ms,
             duration_ms: self.duration_ms,
             waiting_for_slot: false,
+            look_again: false,
             work_started_at: self.work_started_at,
             priority: Default::default(),
         }

@@ -837,29 +837,3 @@ async fn a_ticket_is_in_no_log_line() {
     let lines: Vec<&str> = text.lines().filter(|l| l.contains(&value)).collect();
     assert!(lines.is_empty(), "{lines:#?}");
 }
-
-/// Same bytes, same settings, same answer: unless a person asks for another look.
-#[tokio::test]
-async fn a_retry_overrules_the_verdict_on_the_file() {
-    for path in ["/api/jobs/{id}/retry", "/api/jobs/retry-failed"] {
-        let s = server(|_| {}).await;
-        let (uuid, file) = (id(), s.watch_dir.join("a.mxf"));
-        std::fs::write(&file, b"no media").unwrap();
-        db::insert_processing(&s.pool, &uuid, 1, None, &file.to_string_lossy(), "a").await.unwrap();
-        sqlx::query("UPDATE media_assets SET status = 'error', qc_verdict_key = 'k' WHERE uuid = ?1")
-            .bind(&uuid)
-            .execute(&*s.pool)
-            .await
-            .unwrap();
-        let mut job = JobRecord::new(&file.to_string_lossy(), "a");
-        job.uuid = Some(uuid.clone());
-        let id = job.id.clone();
-        s.jobs.push(job);
-        s.jobs.transition(&id, JobPhase::Probing, None, |_| {}).unwrap();
-        s.jobs.transition(&id, JobPhase::Failed, None, |_| {}).unwrap();
-        let held = || async { db::find_by_uuid(&s.pool, &uuid).await.unwrap().unwrap().qc_verdict_key };
-        assert_eq!(held().await.as_deref(), Some("k"));
-        s.confirmed(Method::POST, &path.replace("{id}", &id), json!({})).await;
-        assert!(!db::is_retry_suppressed(held().await.as_deref()), "{path}");
-    }
-}

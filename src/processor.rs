@@ -1110,8 +1110,15 @@ fn process_file_inner(
         let msg = message.to_string();
         let cat = category.map(|c| c.to_string());
         let stage = phase.as_str().to_string();
+        let uuid = asset_uuid.map(|u| u.to_string());
         let apply = move |job: &mut jobs::JobRecord| {
+            // A skip points at the asset that already holds this content, so
+            // the UI can link straight to it.
+            if uuid.is_some() {
+                job.uuid = uuid;
+            }
             job.waiting_for_slot = false;
+            job.look_again = false;
             job.error = Some(msg);
             job.error_category = cat;
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1124,11 +1131,6 @@ fn process_file_inner(
             }
             None => {
                 let mut job = jobs::JobRecord::new(&input_path.to_string_lossy(), "pending");
-                if let Some(u) = asset_uuid {
-                    // A skip points at the asset that already holds this
-                    // content, so the UI can link straight to it.
-                    job.uuid = Some(u.to_string());
-                }
                 let id = job.id.clone();
                 let _ = job.transition_to(phase, Some(stage));
                 apply(&mut job);
@@ -1441,6 +1443,12 @@ fn process_file_inner(
                 &verdict_key,
                 &our_hash,
             )) {
+                // The people's override. Not by clearing the verdict in the
+                // registry: a copy of the file can hold another row than the
+                // one its job knows of.
+                Ok(Some(failed)) if existing_job.as_ref().is_some_and(|j| j.look_again) => {
+                    tracing::info!("Asset {} failed on the same bytes; looked at again, as asked", failed.uuid);
+                }
                 Ok(Some(failed)) => {
                     let reason = reproducible_qc_reason(&failed.warnings);
                     // Converge the legacy rows onto the precise test, so a later
@@ -1592,6 +1600,7 @@ fn process_file_inner(
                 Some("Probing".to_string()),
                 |j| {
                     j.waiting_for_slot = false;
+                    j.look_again = false;
                     j.priority = Default::default();
                     j.uuid = Some(uuid);
                     j.fingerprint = Some(fingerprint);
@@ -5100,6 +5109,60 @@ mod tests {
         assert_eq!(after.error_category.as_deref(), Some("fingerprint_failure"));
         assert_eq!(after.attempt, 2, "the attempt count was reset");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Same bytes, same settings, same answer: unless a person asks. Whatever
+    /// rows hold the old answer, and whichever of them the job knows of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_by_a_person_gets_past_every_old_verdict() {
+        let (queue, pool, cfg, root) = adoption_fixture("again").await;
+        let src = Path::new(&cfg.paths.watch_folder).join("copy.mov");
+        std::fs::write(&src, b"not media").unwrap();
+        let hash = fingerprint::compute_full_sha256(&src).unwrap();
+        let bytes = fingerprint::compute_sampled_fingerprint(&src).unwrap();
+        let key = qc_verdict_key(&hash, &cfg);
+        for (uuid, key, why) in [
+            ("known", Some(key.as_str()), "source_probe_failed"),
+            ("other", Some(key.as_str()), "source_probe_failed"),
+            ("legacy", None, "duration_delta_exceeded"),
+        ] {
+            db::insert_processing(&pool, uuid, bytes, Some(&hash), "D:/target/x.mp4", uuid).await.unwrap();
+            // Published and then failed: these rows are not cleaned up.
+            sqlx::query("UPDATE media_assets SET status = 'error', mezzanine_ok = 0, duration_ms = 1000, qc_verdict_key = ?2, warnings = ?3 WHERE uuid = ?1")
+                .bind(uuid).bind(key).bind(format!("[\"{why}\"]"))
+                .execute(&pool).await.unwrap();
+        }
+        let none = bootstrap::ToolPaths { ffmpeg: Default::default(), ffprobe: Default::default() };
+        let run = |job: jobs::JobRecord| {
+            tokio::task::block_in_place(|| {
+                process_file_sync(&queue, &none, Path::new(&cfg.paths.target_folder), &src, &cfg, &pool, Default::default(), Some(job))
+            });
+        };
+        let job = jobs::JobRecord::new(&src.to_string_lossy(), "pending");
+        let id = job.id.clone();
+        queue.push(job.clone());
+
+        // Offered by the watcher: skipped, and it says because of which one.
+        run(job);
+        let skipped = queue.get(&id).unwrap();
+        assert_eq!(skipped.phase, jobs::JobPhase::Skipped);
+        assert!(["known", "other"].contains(&skipped.uuid.as_deref().unwrap()));
+
+        for knows in [skipped.uuid.clone(), None, Some("a row that is gone".into())] {
+            queue.update_local(&id, |j| j.uuid = knows);
+            let again = queue.requeue_for_retry(&id, "retry").unwrap();
+            assert!(again.look_again);
+            run(again);
+            let after = queue.get(&id).unwrap();
+            assert_eq!(after.phase, jobs::JobPhase::Failed, "looked at, and it is still no video");
+            assert!(!after.look_again, "for one run");
+        }
+        // Not asked, the old answer is still good.
+        let copy = jobs::JobRecord::new(&src.to_string_lossy(), "pending");
+        queue.push(copy.clone());
+        run(copy.clone());
+        assert_eq!(queue.get(&copy.id).unwrap().phase, jobs::JobPhase::Skipped);
         let _ = std::fs::remove_dir_all(&root);
     }
 

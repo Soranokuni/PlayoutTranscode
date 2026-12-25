@@ -3542,15 +3542,6 @@ struct RetryJobBody {
     input_path: Option<String>,
 }
 
-/// Somebody asks for it, so what the same bytes came to before does not count.
-/// Without this the job was skipped at once, and looked as if all were well.
-async fn look_again(state: &ServerState, job: &crate::jobs::JobRecord) {
-    let Some(uuid) = job.uuid.as_deref() else { return };
-    if let Err(e) = db::clear_qc_verdict(&state.pool, uuid).await {
-        tracing::warn!("Could not clear the verdict on {}: {}", uuid, e);
-    }
-}
-
 async fn post_retry_job(
     State(state): State<ServerState>,
     AssetId(id): AssetId,
@@ -3614,7 +3605,6 @@ async fn post_retry_job(
     if let Err(e) = state.jobs.requeue_for_retry(&id, "Re-queued (manual retry)") {
         return retry_refused(e);
     }
-    look_again(&state, &job).await;
     // A retry is the answer to a held cancel: forget it, or the processor
     // would hold the file again.
     if let Err(e) = db::clear_cancelled_source(&state.pool, &job.input_path).await {
@@ -3883,7 +3873,6 @@ async fn post_retry_all_failed(State(state): State<ServerState>) -> impl IntoRes
         {
             continue;
         }
-        look_again(&state, job).await;
         match state.service_handle.submit_retry(path, Some(job.id.clone())) {
             Ok(_) => submitted += 1,
             Err(e) => {

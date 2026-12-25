@@ -261,6 +261,10 @@ pub struct JobRecord {
     /// [`JobQueue::push_waiting`]. Never persisted or serialised.
     #[serde(skip)]
     pub waiting_for_slot: bool,
+    /// A person asked for another try, so what the same bytes came to before
+    /// does not count. For one run; never persisted or serialised.
+    #[serde(skip)]
+    pub look_again: bool,
     /// When the job last stopped waiting. `started_at` is of its first run ever,
     /// and a retry can come a day later. For `overview.rs`, never serialised.
     #[serde(skip)]
@@ -305,6 +309,7 @@ impl JobRecord {
             current_time_ms: 0,
             duration_ms: 0,
             waiting_for_slot: false,
+            look_again: false,
             work_started_at: None,
             priority: Priority::default(),
         }
@@ -769,6 +774,7 @@ impl JobQueue {
         job.stderr_log = None;
         job.finished_at = None;
         job.cancel_requested = false;
+        job.look_again = true;
         job.progress = 0.0;
         // A fresh budget of automatic attempts (handoff #8). Incrementing
         // here while the processor counted each run from 1 is what showed
@@ -815,6 +821,7 @@ impl JobQueue {
         // Whoever asked for the retry gets the answer.
         let _ = self.transition_quietly(id, JobPhase::Failed, Some("Failed".into()), |j| {
             j.error = Some(reason);
+            j.look_again = false;
         });
     }
 
