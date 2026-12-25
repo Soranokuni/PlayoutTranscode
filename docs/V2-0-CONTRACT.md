@@ -137,8 +137,41 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
 | `parent_uuid` | `string`, only on a sub-clip: the full-length asset it was cut from. Absent on a full-length asset. A sub-clip shares its parent's `current_path`. Additive. |
 | `qc_report` | `{ passed, blocking_errors, warnings_count, findings: [{ severity, code, message, measured?, expected? }] }`, the QC verdict behind `mezzanine_ok`. A sub-clip carries its parent's. Written in the same transaction as the publish, so a newly `ready` asset always has it; absent on older rows until they are filled from their sidecars at startup. Additive. |
 | `loudness` | `{ integrated_lufs, true_peak_dbtp, lra_lu, mode }`. Absent when no loudness pass ran. Additive. |
-| `analysis` | `{ black, silence, freeze }`, each a list of `[in_ms, out_ms]` from the start of the file (black from 0.5 s, silence below -60 dB from 1 s, freeze from 2 s; at most 500 of each). Absent when the file was not looked at, which is not the same as nothing found. A source without audio is silent from start to end. A sub-clip carries its parent's, for the whole file. More keys may follow. Also in the sidecar, under the same name. Additive. |
+| `analysis` | Previews and findings, see §5a. Every key is absent when there is nothing to say, and `analysis` itself when all are. Additive. |
 | `status` | `processing` → `ready` \| `error` \| `missing` (see §9) |
+
+## 5a. `analysis` (4.0.0, additive)
+
+```json
+{ "thumb": "/api/v2/assets/<uuid>/thumb?v=12000",
+  "filmstrip": "/api/v2/assets/<uuid>/filmstrip?v=1", "waveform": "/api/v2/assets/<uuid>/waveform?v=1",
+  "black": [[0, 1040]], "silence": [], "freeze": [],
+  "suggested_in_ms": 1040, "suggested_out_ms": 1799000 }
+```
+
+- `black`, `silence`, `freeze`: lists of `[in_ms, out_ms]` from the start of the file (black from 0.5 s,
+  silence below -60 dB from 1 s, freeze from 2 s; at most 500 of each). Absent when nobody looked, which is
+  not the same as an empty list. A source without audio is silent from start to end. A sub-clip carries its
+  parent's, for the whole file. These three are also in the sidecar, under `analysis`.
+- `suggested_in_ms`, `suggested_out_ms`: the file without black and silent ends. Both or neither, inside the
+  bounds of a trim, on a frame. Not on a sub-clip. A suggestion: the service never applies it.
+- `thumb`, `filmstrip`, `waveform`: addresses on this API, to be used as they are. They need the token like
+  every GET (an `<img>` alone does not send it). The number at the end changes with the content, so an answer
+  may be kept. 404 when the file is not there. They come seconds after `ready`, with an `assets_changed` event.
+- `thumb`: a JPEG of at most 480x270 from inside the asset's own trim. A new trim that leaves it out makes a
+  new one.
+- `filmstrip`: a JPEG of 160x90 tiles in one row, N = width / 160, at most 60. Tile i shows the moment
+  (i + 0.5) x duration / N, up to a second off. The whole file, also for a sub-clip.
+- `waveform`: `{ "version": 1, "duration_ms", "step_ms", "floor_db": -72, "peaks": [0..255],
+  "loudness_step_ms", "loudness": [LUFS or null] }`. Peak i covers `step_ms` from i x `step_ms`; 0 is
+  -72 dBFS or less, 255 is 0 dBFS; at most 4000. `loudness` is short-term (3 s). Absent for a file without
+  sound.
+
+The files are in `<data>/previews/`, not beside the media, because CasparCG's scanner reads whatever it finds
+there. They can be deleted at any time and are made again. `[performance] previews` is `auto` (on in Normal
+and Full, off in Light), `on` or `off`. New files get theirs also while Aether is on air, unless it says it is
+short of time; old files are caught up with only when nothing is on air, paused, or being ingested, and never
+in Light. Health has `previews: { active, backlog }`.
 
 ## 6. ToolchainStatus (`src/bootstrap.rs:18-26`)
 

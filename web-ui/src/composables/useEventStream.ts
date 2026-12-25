@@ -194,6 +194,8 @@ export interface ConfigPayload {
     profile: 'light' | 'normal' | 'full'
     /** Black, silence and freeze; `auto` is as the profile has it. */
     analysis: 'auto' | 'on' | 'off'
+    /** Thumbnail, filmstrip and waveform; `auto` is off only in `light`. */
+    previews?: 'auto' | 'on' | 'off'
   }
   system?: { available_logical_cores?: number }
   initialized: boolean

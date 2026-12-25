@@ -293,13 +293,28 @@ pub const INTERRUPTED: &str = "interrupted";
 /// zombie on Linux and a leaked handle on Windows -- and the error kind says
 /// which (`TimedOut` / `Interrupted`).
 pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    let (status, stdout, stderr) = read_with_timeout(cmd, timeout, |mut pipe| {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })?;
+    Ok(Output { status, stdout: stdout.unwrap_or_default(), stderr })
+}
+
+/// [`output_with_timeout`] for output that is worked through as it comes, on a
+/// thread of its own, instead of being kept. `None` if `read` panicked.
+pub fn read_with_timeout<T: Send + 'static>(
+    cmd: &mut Command,
+    timeout: Duration,
+    read: impl FnOnce(std::process::ChildStdout) -> T + Send + 'static,
+) -> std::io::Result<(std::process::ExitStatus, Option<T>, Vec<u8>)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     adopt(&child);
 
-    let stdout = child.stdout.take().map(drain);
+    let stdout = child.stdout.take().map(|pipe| std::thread::spawn(move || read(pipe)));
     let stderr = child.stderr.take().map(drain);
 
     let started = Instant::now();
@@ -329,11 +344,11 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Res
         std::thread::sleep(pause.clamp(Duration::from_millis(5), Duration::from_millis(100)));
     };
 
-    Ok(Output {
+    Ok((
         status,
-        stdout: stdout.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
-        stderr: stderr.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
-    })
+        stdout.and_then(|h| h.join().ok()),
+        stderr.map(|h| h.join().unwrap_or_default()).unwrap_or_default(),
+    ))
 }
 
 fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {

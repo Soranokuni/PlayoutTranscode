@@ -24,6 +24,34 @@ pub struct Analysis {
     pub freeze: Vec<Span>,
 }
 
+impl Analysis {
+    /// Where the programme starts and ends, when the file has black and silence
+    /// before or after it. Both have to be there: a picture without sound and
+    /// sound over black can be meant. On whole frames, and never cutting one
+    /// that has something. `None` when there is nothing to cut.
+    pub fn suggested_trim(&self, duration_ms: i64, fps_num: i64, fps_den: i64) -> Option<(i64, i64)> {
+        // A first or last frame may be missing from what the detectors say.
+        const NEAR_MS: i64 = 100;
+        let head = |spans: &[Span]| {
+            spans.iter().filter(|s| s[0] <= NEAR_MS).map(|s| s[1]).max().unwrap_or(0)
+        };
+        let tail = |spans: &[Span]| {
+            let last = spans.iter().filter(|s| s[1] >= duration_ms - NEAR_MS);
+            last.map(|s| s[0]).min().unwrap_or(duration_ms)
+        };
+        let from = head(&self.black).min(head(&self.silence));
+        let to = tail(&self.black).max(tail(&self.silence));
+        if fps_num <= 0 || fps_den <= 0 || (from <= 0 && to >= duration_ms) || to - from < 1_000 {
+            return None;
+        }
+        // The start of a frame, in milliseconds, is rounded like the trims are.
+        let frame_ms = |frame: i64| (frame * 1000 * fps_den + fps_num / 2) / fps_num;
+        let first = (0..).map(|i| from * fps_num / (1000 * fps_den) + 1 - i).find(|f| frame_ms(*f) <= from)?;
+        let last = (0..).map(|i| to * fps_num / (1000 * fps_den) + i).find(|f| frame_ms(*f) >= to)?;
+        Some((frame_ms(first).max(0), frame_ms(last).min(duration_ms)))
+    }
+}
+
 /// Put the detectors into the arguments of an encode. The answer reads its log.
 pub fn add_detectors(args: &mut [String]) -> Reader {
     let mut add = |flag: &str, put: &dyn Fn(&str) -> Option<String>| {
@@ -119,6 +147,25 @@ fn push(spans: &mut Vec<Span>, from: f64, to: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trim_is_suggested_only_where_it_is_black_and_silent() {
+        let suggest = |black: &[Span], silence: &[Span], fps: (i64, i64)| {
+            Analysis { black: black.to_vec(), silence: silence.to_vec(), freeze: vec![] }
+                .suggested_trim(60_000, fps.0, fps.1)
+        };
+        let pal = (25, 1);
+        assert_eq!(suggest(&[[0, 2_000], [58_000, 60_000]], &[[0, 1_515], [57_000, 60_000]], pal), Some((1_480, 58_000)));
+        assert_eq!(suggest(&[[0, 2_000]], &[[0, 3_000]], pal), Some((2_000, 60_000)));
+        assert_eq!(suggest(&[[57_990, 60_000]], &[[57_000, 59_950]], pal), Some((0, 58_000)), "no frame is lost");
+        assert_eq!(suggest(&[[0, 2_000]], &[], pal), None, "sound over black");
+        assert_eq!(suggest(&[], &[[0, 2_000]], pal), None, "picture without sound");
+        assert_eq!(suggest(&[[20_000, 25_000]], &[[20_000, 25_000]], pal), None, "in the middle");
+        assert_eq!(suggest(&[[0, 60_000]], &[[0, 60_000]], pal), None, "nothing else in the file");
+        assert_eq!(suggest(&[[0, 2_000]], &[[0, 2_000]], (0, 0)), None);
+        let (from, to) = suggest(&[[0, 2_002]], &[[0, 2_002]], (30_000, 1_001)).unwrap();
+        assert_eq!((from, to), (2_002, 60_000));
+    }
 
     #[test]
     fn the_log_of_the_detectors_becomes_spans_inside_the_file() {

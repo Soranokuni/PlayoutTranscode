@@ -19,5 +19,12 @@
   "keyframe_safe_start_ms": 0,
   "warnings": [],
   "keyframe_offsets": [0, 2000, 4000, 6000, 8000],
-  "analysis": { "black": [[0, 1200]], "silence": [[0, 1500], [9000, 10000]], "freeze": [] }
+  "analysis": {
+    "thumb": "/api/v2/assets/b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/thumb?v=3200",
+    "filmstrip": "/api/v2/assets/b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/filmstrip?v=1",
+    "waveform": "/api/v2/assets/b1a2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/waveform?v=1",
+    "suggested_in_ms": 1200,
+    "suggested_out_ms": 10000,
+    "black": [[0, 1200]], "silence": [[0, 1500], [9000, 10000]], "freeze": []
+  }
 }

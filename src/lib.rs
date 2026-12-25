@@ -24,6 +24,7 @@ pub mod jobs;
 pub mod logging;
 pub mod media_root;
 pub mod paths;
+pub mod previews;
 pub mod probe;
 pub mod processor;
 pub mod profiles;

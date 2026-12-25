@@ -248,6 +248,9 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/queue/resume", post(post_resume_queue))
         .route("/assets", get(list_assets))
         .route("/assets/{uuid}", get(get_asset))
+        .route("/assets/{uuid}/thumb", get(get_thumb))
+        .route("/assets/{uuid}/filmstrip", get(get_filmstrip))
+        .route("/assets/{uuid}/waveform", get(get_waveform))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
         .route("/assets/{uuid}/restore", post(post_restore_asset))
         .route("/assets/{uuid}/purge", delete(delete_purge_asset))
@@ -1737,6 +1740,7 @@ async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
+        "previews": state.service_handle.previews.status(),
         "uptime_ms": uptime_ms,
     }))
 }
@@ -1754,6 +1758,7 @@ async fn health_v2(State(state): State<ServerState>) -> impl IntoResponse {
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
+        "previews": state.service_handle.previews.status(),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -2134,6 +2139,8 @@ async fn get_config(State(state): State<ServerState>) -> Json<serde_json::Value>
             "analysis": config.performance.analysis,
             // Read-only: what "auto" comes to.
             "analysis_active": config.performance.finds_black_silence_freeze(),
+            "previews": config.performance.previews,
+            "previews_active": config.performance.makes_previews(),
         },
     }))
 }
@@ -2180,6 +2187,7 @@ struct PerformanceConfigUpdate {
     profile: Option<crate::config::PerformanceProfile>,
     #[serde(default)]
     analysis: Option<crate::config::Switch>,
+    previews: Option<crate::config::Switch>,
 }
 
 #[derive(Deserialize)]
@@ -2390,6 +2398,9 @@ fn apply_config_patch(current: &AppConfig, body: ConfigUpdate) -> Result<AppConf
         }
         if let Some(v) = p.analysis {
             config.performance.analysis = v;
+        }
+        if let Some(v) = p.previews {
+            config.performance.previews = v;
         }
     }
 
@@ -2694,6 +2705,7 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
         "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
         "air_guard": state.service_handle.air_guard.status(),
         "queue": queue_status(&state),
+        "previews": state.service_handle.previews.status(),
     }))
 }
 
@@ -3399,6 +3411,74 @@ async fn list_assets(
                 .into_response()
         }
     }
+}
+
+async fn get_thumb(state: State<ServerState>, id: AssetId, uri: axum::http::Uri) -> Response {
+    preview(state, id, uri, crate::previews::Kind::Thumb).await
+}
+
+async fn get_filmstrip(state: State<ServerState>, id: AssetId, uri: axum::http::Uri) -> Response {
+    preview(state, id, uri, crate::previews::Kind::Filmstrip).await
+}
+
+async fn get_waveform(state: State<ServerState>, id: AssetId, uri: axum::http::Uri) -> Response {
+    preview(state, id, uri, crate::previews::Kind::Waveform).await
+}
+
+/// A file of `previews.rs`, also for an asset in the recycle bin. With the
+/// address from the asset a client may keep it: another picture has another one.
+async fn preview(
+    State(state): State<ServerState>,
+    AssetId(uuid): AssetId,
+    uri: axum::http::Uri,
+    kind: crate::previews::Kind,
+) -> Response {
+    use crate::previews::{self, Kind};
+    let asset = match db::find_by_uuid_raw(&state.pool, &uuid).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("DB error on a preview: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+                .into_response();
+        }
+    };
+    let file = asset.and_then(|a| {
+        let shared = previews::shared_of(&a).unwrap_or_default();
+        let there = match kind {
+            Kind::Thumb => previews::valid_thumb(&a).is_some(),
+            Kind::Filmstrip => shared.filmstrip,
+            Kind::Waveform => shared.waveform,
+        };
+        let dir = previews::dir_of(&state.pool).filter(|_| there)?;
+        Some(previews::file_of(&dir, kind, &a.uuid, &a.current_path))
+    });
+    let bytes = match file {
+        Some(f) => tokio::fs::read(f).await.ok(),
+        None => None,
+    };
+    let Some(bytes) = bytes else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "no preview"})),
+        )
+            .into_response();
+    };
+    let keep = if uri.query().is_some_and(|q| q.contains("v=")) {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind.content_type()),
+            (header::CACHE_CONTROL, keep),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn get_asset(

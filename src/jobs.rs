@@ -423,6 +423,9 @@ pub struct JobQueue {
     jobs: Arc<RwLock<Vec<JobRecord>>>,
     event_tx: broadcast::Sender<Arc<SseFrame>>,
     persist: Option<Arc<Persistence>>,
+    /// An asset was published or changed. For the previews, which must not
+    /// count as somebody watching the event stream.
+    library_changed: Arc<tokio::sync::Notify>,
 }
 
 impl JobQueue {
@@ -440,6 +443,7 @@ impl JobQueue {
             jobs: Arc::new(RwLock::new(Vec::new())),
             event_tx,
             persist,
+            library_changed: Arc::default(),
         }
     }
 
@@ -964,6 +968,12 @@ impl JobQueue {
         }
     }
 
+    /// Returns when an asset was published or changed since the last call. For
+    /// one caller only.
+    pub async fn library_change(&self) {
+        self.library_changed.notified().await;
+    }
+
     /// Is anyone subscribed to the SSE stream right now?
     ///
     /// Lets a caller skip building a payload nobody will read -- the progress
@@ -1011,6 +1021,9 @@ impl JobQueue {
     /// the subscribers share one `Arc` instead of each doing a round trip
     /// through JSON.
     pub fn broadcast(&self, event_type: &str, payload: &str) {
+        if matches!(event_type, "completed" | "assets_changed") {
+            self.library_changed.notify_one();
+        }
         if !self.has_subscribers() {
             return;
         }

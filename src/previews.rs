@@ -1,0 +1,1218 @@
+//! Thumbnail, filmstrip and waveform of a published file (`analysis` on the
+//! asset).
+//!
+//! Made after the publish, so `ready` never waits for them, and from the
+//! published file, so they show what goes on air. They are kept in the data
+//! folder and not beside the media: CasparCG's scanner reads every file it finds
+//! in there, whatever its extension.
+//!
+//! The filmstrip and the waveform belong to the file, and a sub-clip shares
+//! them with its parent. The thumbnail belongs to the row, from inside its trim.
+//! Whether a thumbnail still fits the trim is worked out from the row, so a new
+//! trim needs no message here. Nothing in this module can change an asset, a
+//! trim or a status, and everything it makes can be thrown away and made again.
+
+use crate::bootstrap::ToolPaths;
+use crate::db::{self, MediaAsset};
+use crate::jobs::JobQueue;
+use crate::service_handle::ServiceHandle;
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const TILE_W: usize = 160;
+const TILE_H: usize = 90;
+const MAX_TILES: i64 = 60;
+/// Up to here every picture is decoded; above, only the keyframes that are shown.
+const SHORT_MS: i64 = 40_000;
+const SHORT_TILES: i64 = 20;
+
+/// The small picture a thumbnail is judged by.
+const LOOK_W: usize = 64;
+const LOOK_H: usize = 36;
+/// How long the picture has to hold still in brightness around a thumbnail.
+const LOOK_MS: i64 = 1_200;
+const LOOK_STEP_MS: i64 = 200;
+
+const RATE: usize = 48_000;
+const MAX_POINTS: i64 = 4_000;
+/// Level of byte 0, as in Aether's `audioPeaks.ts`. 255 is 0 dBFS.
+const FLOOR_DB: f64 = -72.0;
+
+/// Never fill the volume the registry lives on.
+const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// After trouble that is not the file's: until the next file, and until the same
+/// one again.
+const PAUSE: Duration = Duration::from_secs(30);
+const LATER: Duration = Duration::from_secs(300);
+
+/// How fast a waveform may read an old file, in times real time. About 40 MB/s
+/// at the usual bitrate, on a disk that CasparCG may be playing from.
+const BACKLOG_READ_RATE: &str = "20";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+#[cfg(windows)]
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Thumb,
+    Filmstrip,
+    Waveform,
+}
+
+impl Kind {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Kind::Waveform => "application/json",
+            _ => "image/jpeg",
+        }
+    }
+}
+
+/// What there is of a file, for every row that plays it. In `previews_json`,
+/// which stays empty until both were made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shared {
+    pub filmstrip: bool,
+    pub waveform: bool,
+}
+
+/// `<data>/previews`, beside the registry. `None` for one in memory.
+pub fn dir_of(pool: &SqlitePool) -> Option<PathBuf> {
+    let options = pool.connect_options();
+    let file = options.get_filename();
+    let dir = file.parent()?;
+    file.is_file().then(|| dir.join("previews"))
+}
+
+/// Where the preview of a row is, whether it is there or not.
+pub fn file_of(dir: &Path, kind: Kind, uuid: &str, current_path: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let of_the_file = || {
+        let hash = format!("{:x}", Sha256::digest(current_path.as_bytes()));
+        hash[..32].to_string()
+    };
+    dir.join(match kind {
+        Kind::Thumb => format!("{uuid}.thumb.jpg"),
+        Kind::Filmstrip => format!("{}.film.jpg", of_the_file()),
+        Kind::Waveform => format!("{}.wave.json", of_the_file()),
+    })
+}
+
+/// The end of the part that plays. 0 meant "to the end" in old rows.
+fn out_ms(a: &MediaAsset) -> i64 {
+    if a.trim_out_ms > 0 { a.trim_out_ms } else { a.duration_ms }
+}
+
+/// Where the thumbnail of a row is from, if it is inside its trim.
+pub fn valid_thumb(a: &MediaAsset) -> Option<i64> {
+    a.thumb_ms.filter(|ms| (a.trim_in_ms..out_ms(a)).contains(ms))
+}
+
+pub fn shared_of(a: &MediaAsset) -> Option<Shared> {
+    serde_json::from_str(a.previews_json.as_deref()?).ok()
+}
+
+/// Remove what belonged to a row that is gone. `last` when no other row plays
+/// its file: then nothing here reads that file any more when this returns, so
+/// that it can be deleted.
+pub async fn forget(pool: &SqlitePool, uuid: &str, current_path: &str, last: bool) {
+    if last {
+        let_go(current_path).await;
+    }
+    let Some(dir) = dir_of(pool) else { return };
+    let kinds: &[Kind] = if last {
+        &[Kind::Thumb, Kind::Filmstrip, Kind::Waveform]
+    } else {
+        &[Kind::Thumb]
+    };
+    let files: Vec<PathBuf> = kinds.iter().map(|k| file_of(&dir, *k, uuid, current_path)).collect();
+    let _ = tokio::task::spawn_blocking(move || files.iter().for_each(|f| remove(f))).await;
+}
+
+/// The published files that are being read here. Windows does not delete a file
+/// that FFmpeg has open.
+static READING: parking_lot::Mutex<Vec<(String, Arc<AtomicBool>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Held while a file is read. The flag tells the reader to stop.
+struct Reading(Arc<AtomicBool>);
+
+impl Reading {
+    fn of(path: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        READING.lock().push((path.to_string(), stop.clone()));
+        Self(stop)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.lock().retain(|(_, stop)| !Arc::ptr_eq(stop, &self.0));
+    }
+}
+
+/// Stop reading a file, and wait until that is so.
+async fn let_go(path: &str) {
+    // A child is looked at ten times a second and killed at once.
+    for _ in 0..100 {
+        let mut free = true;
+        for (_, stop) in READING.lock().iter().filter(|(p, _)| p == path) {
+            stop.store(true, Ordering::SeqCst);
+            free = false;
+        }
+        if free {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tracing::warn!("Previews: {} is still being read", path);
+}
+
+fn remove(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("Could not remove {}: {}", path.display(), e);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// When
+// ---------------------------------------------------------------------------
+
+/// What decides whether a preview may be made now.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Situation {
+    pub paused: bool,
+    /// Aether is on air here, or was when it was last heard.
+    pub on_air: bool,
+    /// ... and says that playout is short of time.
+    pub tight: bool,
+    /// An ingest runs or is about to.
+    pub busy: bool,
+    pub light: bool,
+}
+
+/// `due`: a file that was just ingested or cut, which somebody is waiting to
+/// see. Anything else is catching up, and gives way to everything.
+pub fn may_run(due: bool, s: Situation) -> bool {
+    if s.paused {
+        return false;
+    }
+    if due {
+        !(s.on_air && s.tight)
+    } else {
+        !(s.on_air || s.busy || s.light)
+    }
+}
+
+/// For the status of the service.
+#[derive(Debug, Default)]
+pub struct Progress {
+    active: AtomicBool,
+    backlog: AtomicUsize,
+}
+
+impl Progress {
+    pub fn status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "active": self.active.load(Ordering::SeqCst),
+            "backlog": self.backlog.load(Ordering::SeqCst),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Worker {
+    pub handle: ServiceHandle,
+    pub generation: u64,
+    pub jobs: JobQueue,
+    pub pool: Arc<SqlitePool>,
+    pub tools: ToolPaths,
+    pub light: bool,
+}
+
+impl Worker {
+    fn situation(&self) -> Situation {
+        let guard = &self.handle.air_guard;
+        Situation {
+            paused: self.handle.slots.paused_since().is_some(),
+            on_air: guard.mode() == crate::air_guard::Mode::Guarded,
+            tight: guard.playout_is_tight(),
+            busy: !self.handle.slots.idle(),
+            light: self.light,
+        }
+    }
+
+    /// Runs beside the ingest for as long as its run lasts, one file at a time.
+    pub async fn run(self) {
+        let Some(dir) = dir_of(&self.pool) else { return };
+        if let Err(e) = tidy(&self.pool, &dir).await {
+            tracing::warn!("Previews: the folder could not be checked: {}", e);
+        }
+        // Rows to come back to later, for a reason that is not in the file.
+        let mut later: HashMap<String, Instant> = HashMap::new();
+        let mut said = String::new();
+        let mut unannounced = false;
+        let mut announced = Instant::now();
+        loop {
+            let mut todo = match db::preview_candidates(&self.pool).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("Previews: could not read the registry: {}", e);
+                    Vec::new()
+                }
+            };
+            later.retain(|_, until| *until > Instant::now());
+            let waiting = todo.len();
+            todo.retain(|c| !later.contains_key(&c.uuid));
+            let backlog = todo.iter().filter(|c| !c.due).count();
+            self.handle.previews.backlog.store(backlog, Ordering::SeqCst);
+
+            // Old files are told in groups: each one would make every open
+            // library read its whole list again.
+            if unannounced && (backlog == 0 || announced.elapsed() > Duration::from_secs(30)) {
+                self.announce(None);
+                unannounced = false;
+                announced = Instant::now();
+            }
+
+            let now = self.situation();
+            let Some(next) = todo.into_iter().find(|c| may_run(c.due, now)) else {
+                if waiting == 0 {
+                    self.jobs.library_change().await;
+                } else {
+                    // What is in the way ends without telling.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), self.jobs.library_change()).await;
+                }
+                continue;
+            };
+
+            self.handle.previews.active.store(true, Ordering::SeqCst);
+            let made = self.make_one(&dir, &next).await;
+            self.handle.previews.active.store(false, Ordering::SeqCst);
+            match made {
+                Ok(()) if next.due => self.announce(Some(&next.uuid)),
+                Ok(()) => unannounced = true,
+                Err(Failure::Interrupted) => {}
+                Err(Failure::NotNow(why)) => {
+                    // A share that is away, or a full disk, is the same for the
+                    // next file: no reason to run through all of them.
+                    if why != said {
+                        tracing::warn!("Previews: {}", why);
+                    }
+                    said = why;
+                    later.insert(next.uuid, Instant::now() + LATER);
+                    let _ = tokio::time::timeout(PAUSE, self.jobs.library_change()).await;
+                }
+                Err(Failure::Bad(why)) => {
+                    tracing::warn!(uuid = %next.uuid, "No preview: {}", why);
+                    // After three of them the row is no candidate, until its
+                    // trim or its file is another one.
+                    if db::count_failed_preview(&self.pool, &next.uuid).await.is_err() {
+                        later.insert(next.uuid, Instant::now() + LATER);
+                    }
+                }
+            }
+        }
+    }
+
+    fn announce(&self, uuid: Option<&str>) {
+        self.jobs
+            .broadcast("assets_changed", &serde_json::json!({ "uuid": uuid }).to_string());
+    }
+
+    async fn make_one(&self, dir: &Path, next: &db::PreviewCandidate) -> Result<(), Failure> {
+        let no_answer = |e: sqlx::Error| Failure::NotNow(format!("the registry did not answer: {e}"));
+        let row = || async { db::find_by_uuid(&self.pool, &next.uuid).await.map_err(no_answer) };
+        let Some(asset) = row().await? else { return Ok(()) };
+        let reading = Reading::of(&asset.current_path);
+        // Once more: who deletes the row first and then waits for the readers
+        // has either been seen here or sees this one.
+        let Some(asset) = row().await?.filter(|a| a.current_path == asset.current_path) else {
+            return Ok(());
+        };
+
+        // The one that is seen first. A failure of one is no failure of the other.
+        let mut trouble = None;
+        if valid_thumb(&asset).is_none() {
+            match self.work(dir, next.due, &reading, &asset, |m, a| m.thumb(a)).await {
+                Ok(ms) => {
+                    if db::save_thumb(&self.pool, &next.uuid, ms).await.map_err(no_answer)? == 0 {
+                        self.gone(dir, &asset, &[Kind::Thumb]).await;
+                    }
+                }
+                Err(Failure::Bad(why)) => trouble = Some(Failure::Bad(why)),
+                Err(e) => return Err(e),
+            }
+        }
+        if asset.previews_json.is_none() {
+            // At the last try with what there is, or it would never be shown.
+            let last = next.tries >= 2;
+            let shared = self.work(dir, next.due, &reading, &asset, move |m, a| m.shared(a, last)).await?;
+            let json = serde_json::to_string(&shared).unwrap_or_default();
+            if db::save_shared_previews(&self.pool, &asset.current_path, &json).await.map_err(no_answer)? == 0 {
+                self.gone(dir, &asset, &[Kind::Filmstrip, Kind::Waveform]).await;
+            }
+        }
+        trouble.map_or(Ok(()), Err)
+    }
+
+    /// On a thread of its own, and only as long as it may run.
+    async fn work<T: Send + 'static>(
+        &self,
+        dir: &Path,
+        due: bool,
+        reading: &Reading,
+        asset: &MediaAsset,
+        make: impl FnOnce(&Maker, &MediaAsset) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let (worker, dir, a, let_go) = (self.clone(), dir.to_path_buf(), asset.clone(), reading.0.clone());
+        tokio::task::spawn_blocking(move || {
+            let stop = worker.clone();
+            let _scope = crate::child::interrupt_scope(Arc::new(move || {
+                let_go.load(Ordering::SeqCst)
+                    || !stop.handle.is_current_run(stop.generation)
+                    || !may_run(due, stop.situation())
+            }));
+            let maker = Maker { tools: &worker.tools, dir: &dir, gently: !due };
+            maker.ready_for(&a)?;
+            make(&maker, &a)
+        })
+        .await
+        .unwrap_or_else(|e| Err(Failure::Bad(format!("it panicked: {e}"))))
+    }
+
+    /// A row that was deleted meanwhile has nobody to delete these.
+    async fn gone(&self, dir: &Path, asset: &MediaAsset, kinds: &[Kind]) {
+        let files: Vec<PathBuf> = kinds.iter().map(|k| file_of(dir, *k, &asset.uuid, &asset.current_path)).collect();
+        let _ = tokio::task::spawn_blocking(move || files.iter().for_each(|f| remove(f))).await;
+    }
+}
+
+/// Bring the folder and the registry in line, once per start: what no row owns
+/// goes, and what a row says it has but is not there is made again.
+async fn tidy(pool: &SqlitePool, dir: &Path) -> Result<(), sqlx::Error> {
+    // Nobody waits any more for what an earlier run did not make, or was not
+    // asked to make: from here on that is catching up.
+    db::nobody_waits_for_previews(pool).await?;
+    let rows = db::preview_owners(pool).await?;
+    let dir = dir.to_path_buf();
+    let work = tokio::task::spawn_blocking(move || clean_folder(&dir, &rows)).await;
+    let (lost_thumbs, lost_shared) = work.unwrap_or_default();
+    for uuid in lost_thumbs {
+        db::clear_thumb(pool, &uuid).await?;
+    }
+    for path in lost_shared {
+        db::clear_shared_previews(pool, &path).await?;
+    }
+    Ok(())
+}
+
+/// Removes what no row owns. Returns the rows without the thumbnail, and the
+/// files without the shared previews, that they are said to have.
+fn clean_folder(dir: &Path, rows: &[db::PreviewOwner]) -> (Vec<String>, HashSet<String>) {
+    let mut lost_thumbs = Vec::new();
+    let mut lost_shared = HashSet::new();
+    {
+        let there: HashSet<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        let mut owned = HashSet::new();
+        for row in rows {
+            let file = |kind| file_of(dir, kind, &row.uuid, &row.current_path);
+            let (thumb, film, wave) = (file(Kind::Thumb), file(Kind::Filmstrip), file(Kind::Waveform));
+            if row.thumb_ms.is_some() && !there.contains(&thumb) {
+                lost_thumbs.push(row.uuid.clone());
+            }
+            let has: Shared = row
+                .previews_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            if (has.filmstrip && !there.contains(&film)) || (has.waveform && !there.contains(&wave)) {
+                lost_shared.insert(row.current_path.clone());
+            }
+            owned.extend([thumb, film, wave]);
+        }
+        for file in there.difference(&owned) {
+            // Only what this module makes, should anybody keep a file here.
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            if [".thumb.jpg", ".film.jpg", ".wave.json", ".tmp"].iter().any(|end| name.ends_with(end)) {
+                remove(file);
+            }
+        }
+    }
+    (lost_thumbs, lost_shared)
+}
+
+// ---------------------------------------------------------------------------
+// What
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum Failure {
+    /// The run ended or something more important came. Not a try.
+    Interrupted,
+    /// Says nothing about the file.
+    NotNow(String),
+    Bad(String),
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::Interrupted => Failure::Interrupted,
+            _ => Failure::NotNow(e.to_string()),
+        }
+    }
+}
+
+struct Maker<'a> {
+    tools: &'a ToolPaths,
+    dir: &'a Path,
+    /// For catching up: lowest priority, and a limit on the reading.
+    gently: bool,
+}
+
+impl Maker<'_> {
+    fn ready_for(&self, a: &MediaAsset) -> Result<(), Failure> {
+        std::fs::create_dir_all(self.dir)?;
+        crate::processor::check_disk_space(self.dir, MIN_FREE_BYTES).map_err(Failure::NotNow)?;
+        // A share that is away, or a file that is.
+        if !Path::new(&a.current_path).is_file() {
+            return Err(Failure::NotNow(format!("{} is not there", a.current_path)));
+        }
+        Ok(())
+    }
+
+    /// The filmstrip and the waveform. What is there from an earlier try, or
+    /// from another row of the file, is not made again.
+    fn shared(&self, a: &MediaAsset, last_try: bool) -> Result<Shared, Failure> {
+        let film = file_of(self.dir, Kind::Filmstrip, &a.uuid, &a.current_path);
+        let wave = file_of(self.dir, Kind::Waveform, &a.uuid, &a.current_path);
+        let made = |r: Result<bool, Failure>| match r {
+            Err(Failure::Bad(why)) if last_try => {
+                tracing::warn!(uuid = %a.uuid, "Previews: {}", why);
+                Ok(false)
+            }
+            other => other,
+        };
+        let filmstrip = made(if film.is_file() { Ok(true) } else { self.filmstrip(a, &film).map(|()| true) })?;
+        let waveform = made(if wave.is_file() { Ok(true) } else { self.waveform(a, &wave) })?;
+        Ok(Shared { filmstrip, waveform })
+    }
+
+    fn ffmpeg<T: Send + 'static>(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        read: impl FnOnce(std::process::ChildStdout) -> T + Send + 'static,
+    ) -> Result<T, Failure> {
+        let mut cmd = Command::new(&self.tools.ffmpeg);
+        cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-y"]).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let class = if self.gently { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+            cmd.creation_flags(CREATE_NO_WINDOW | class);
+        }
+        let (status, result, stderr) = crate::child::read_with_timeout(&mut cmd, timeout, read)?;
+        match result {
+            Some(r) if status.success() => Ok(r),
+            _ => {
+                let text = String::from_utf8_lossy(&stderr);
+                // The first one says why, those after it that it was in vain.
+                let said: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                Err(Failure::Bad(format!("ffmpeg: {}", said[said.len().saturating_sub(4)..].join(" | "))))
+            }
+        }
+    }
+
+    /// Tries a few moments of the part that plays, and takes the first that
+    /// shows something and is not in a fade. If none does, the best of them:
+    /// a clip that is black from end to end has a black thumbnail.
+    fn thumb(&self, a: &MediaAsset) -> Result<i64, Failure> {
+        let file = file_of(self.dir, Kind::Thumb, &a.uuid, &a.current_path);
+        let (tmp, keep) = (file.with_extension("a.tmp"), file.with_extension("b.tmp"));
+        let _tidy = RemoveOnDrop(vec![tmp.clone(), keep.clone()]);
+        let mut best: Option<(f64, i64)> = None;
+        let mut why = None;
+        for from in thumb_moments(a.trim_in_ms, out_ms(a)) {
+            let length = LOOK_MS.min(out_ms(a) - from);
+            let shown = (length / LOOK_STEP_MS).max(1) / 2;
+            let args = thumb_args(&a.current_path, from, length, shown, &tmp);
+            let frames = match self.ffmpeg(&args, Duration::from_secs(60), read_all) {
+                Ok(f) => f,
+                Err(Failure::Bad(e)) => {
+                    why = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(look) = Look::of(&frames).filter(|_| tmp.is_file()) else { continue };
+            if best.is_none_or(|(score, _)| look.score() > score) {
+                std::fs::rename(&tmp, &keep)?;
+                best = Some((look.score(), from + shown * LOOK_STEP_MS));
+            }
+            if look.is_good() {
+                break;
+            }
+        }
+        let (_, ms) = best.ok_or_else(|| {
+            Failure::Bad(why.unwrap_or_else(|| "no picture could be decoded".into()))
+        })?;
+        std::fs::rename(&keep, &file)?;
+        Ok(ms.min(out_ms(a) - 1))
+    }
+
+    fn filmstrip(&self, a: &MediaAsset, file: &Path) -> Result<(), Failure> {
+        let tmp = file.with_extension("tmp");
+        let list = file.with_extension("list.tmp");
+        let _tidy = RemoveOnDrop(vec![tmp.clone(), list.clone()]);
+        let keyframes: Vec<i64> = serde_json::from_str(&a.keyframe_offsets_json).unwrap_or_default();
+        let tiles = tile_count(a.duration_ms);
+        let args = if a.duration_ms <= SHORT_MS || keyframes.is_empty() {
+            short_film_args(&a.current_path, a.duration_ms, tiles, &tmp)
+        } else {
+            std::fs::write(&list, film_list(&a.current_path, &tile_times(a.duration_ms, tiles, &keyframes)))?;
+            long_film_args(&list, tiles, &tmp)
+        };
+        // The same pictures once more in gray, only to count them: a tile that
+        // was not decoded would be a black one.
+        let gray = self.ffmpeg(&args, Duration::from_secs(300), read_all)?;
+        let decoded = gray.len() / (TILE_W * TILE_H);
+        if decoded != tiles as usize || !tmp.is_file() {
+            return Err(Failure::Bad(format!("{decoded} of {tiles} pictures for the filmstrip")));
+        }
+        std::fs::rename(&tmp, file)?;
+        Ok(())
+    }
+
+    /// `false` for a file without sound.
+    fn waveform(&self, a: &MediaAsset, file: &Path) -> Result<bool, Failure> {
+        let mut args: Vec<String> = Vec::new();
+        if self.gently {
+            args.extend(["-readrate", BACKLOG_READ_RATE].map(String::from));
+        }
+        // `?`: no sound is not an error of the file.
+        args.extend(["-vn", "-i", &a.current_path, "-map", "0:a:0?", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from));
+        let duration_ms = a.duration_ms;
+        let timeout = Duration::from_secs(300) + Duration::from_millis(duration_ms.max(0) as u64 / 2);
+        let read = self.ffmpeg(&args, timeout, move |mut pipe| {
+            let mut sound = Sound::new(duration_ms);
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => return sound,
+                    Ok(n) => sound.push(&buf[..n]),
+                }
+            }
+        });
+        let sound = match read {
+            Ok(s) => s,
+            Err(Failure::Bad(e)) if e.contains("does not contain any stream") => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let json = serde_json::to_vec(&sound.finish()).map_err(std::io::Error::from)?;
+        let tmp = file.with_extension("tmp");
+        let _tidy = RemoveOnDrop(vec![tmp.clone()]);
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, file)?;
+        Ok(true)
+    }
+}
+
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|p| remove(p));
+    }
+}
+
+fn read_all(mut pipe: std::process::ChildStdout) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = pipe.read_to_end(&mut buf);
+    buf
+}
+
+fn secs(ms: i64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
+}
+
+/// Where to look for a thumbnail, best guesses first.
+fn thumb_moments(from: i64, to: i64) -> Vec<i64> {
+    let room = (to - from - LOOK_MS).max(0);
+    let mut moments: Vec<i64> = Vec::new();
+    for percent in [25, 40, 55, 70, 12, 85, 33, 62] {
+        let at = from + room * percent / 100;
+        if !moments.contains(&at) {
+            moments.push(at);
+        }
+    }
+    moments
+}
+
+/// Both fields of an interlaced picture as one full picture, without combing.
+/// Progressive pictures pass untouched.
+const NO_COMBING: &str = "estdif=mode=frame:deint=interlaced";
+
+fn thumb_args(path: &str, from: i64, length: i64, shown: i64, jpeg: &Path) -> Vec<String> {
+    let graph = format!(
+        "[0:v:0]{NO_COMBING},fps=1000/{LOOK_STEP_MS},split[a][b];\
+         [a]select=eq(n\\,{shown}),scale=480:270:force_original_aspect_ratio=decrease:out_range=full,setsar=1,format=yuvj420p[j];\
+         [b]scale={LOOK_W}:{LOOK_H}:out_range=full,format=gray[g]"
+    );
+    [
+        "-threads", "2", "-ss", &secs(from), "-t", &secs(length), "-i", path,
+        "-filter_complex", &graph,
+        "-map", "[j]", "-frames:v", "1", "-q:v", "4", "-f", "image2", "-update", "1", &jpeg.to_string_lossy(),
+        "-map", "[g]", "-f", "rawvideo", "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn tile_count(duration_ms: i64) -> i64 {
+    if duration_ms <= SHORT_MS {
+        SHORT_TILES
+    } else {
+        (duration_ms / 2_000).min(MAX_TILES)
+    }
+}
+
+/// The keyframe nearest to the middle of each tile's share of the file.
+fn tile_times(duration_ms: i64, tiles: i64, keyframes: &[i64]) -> Vec<i64> {
+    (0..tiles)
+        .map(|i| {
+            let middle = (2 * i + 1) * duration_ms / (2 * tiles);
+            *keyframes.iter().min_by_key(|k| (*k - middle).abs()).unwrap_or(&0)
+        })
+        .collect()
+}
+
+/// A list for the concat demuxer: one picture at each of `times`.
+fn film_list(path: &str, times: &[i64]) -> String {
+    let quoted = path.replace('\'', r"'\''");
+    times
+        .iter()
+        .map(|t| format!("file '{quoted}'\ninpoint {}\noutpoint {}\n", secs(*t), secs(t + 20)))
+        .collect()
+}
+
+fn film_graph(before: &str, tiles: i64) -> String {
+    format!(
+        "[0:v:0]{NO_COMBING}{before},scale={TILE_W}:{TILE_H}:force_original_aspect_ratio=decrease:out_range=full,\
+         pad={TILE_W}:{TILE_H}:-1:-1,setsar=1,split[a][b];\
+         [a]format=yuvj420p,tile={tiles}x1[s];[b]format=gray[g]"
+    )
+}
+
+fn film_outputs(jpeg: &Path) -> Vec<String> {
+    [
+        "-map", "[s]", "-frames:v", "1", "-q:v", "5", "-f", "image2", "-update", "1", &jpeg.to_string_lossy(),
+        "-map", "[g]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn long_film_args(list: &Path, tiles: i64, jpeg: &Path) -> Vec<String> {
+    let mut args = [
+        "-threads", "1", "-skip_frame", "nokey", "-f", "concat", "-safe", "0", "-i", &list.to_string_lossy(),
+        "-filter_complex", &film_graph("", tiles),
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(film_outputs(jpeg));
+    args
+}
+
+/// Starts half a tile in, so that each tile shows the middle of its share. The
+/// last picture is held, for a file whose length is not a whole number of them.
+fn short_film_args(path: &str, duration_ms: i64, tiles: i64, jpeg: &Path) -> Vec<String> {
+    let every = format!(
+        ",fps={}/{duration_ms}:start_time=0,tpad=stop_mode=clone:stop={tiles},trim=end_frame={tiles}",
+        tiles * 1000
+    );
+    let mut args = [
+        "-threads", "2", "-ss", &secs(duration_ms / (2 * tiles)), "-i", path,
+        "-filter_complex", &film_graph(&every, tiles),
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(film_outputs(jpeg));
+    args
+}
+
+/// What a small gray copy says about a moment.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// 0 to 255.
+    brightness: f64,
+    /// How much the picture differs from one flat colour.
+    detail: f64,
+    /// How much the brightness changes around it, as in a fade.
+    change: f64,
+}
+
+impl Look {
+    fn of(frames: &[u8]) -> Option<Self> {
+        let (pictures, _) = frames.as_chunks::<{ LOOK_W * LOOK_H }>();
+        let mean = |p: &[u8]| p.iter().map(|v| *v as f64).sum::<f64>() / p.len() as f64;
+        let means: Vec<f64> = pictures.iter().map(|p| mean(p)).collect();
+        let shown = pictures.get(pictures.len() / 2)?;
+        let brightness = mean(shown);
+        let variance = shown.iter().map(|v| (*v as f64 - brightness).powi(2)).sum::<f64>() / shown.len() as f64;
+        let (low, high) = means.iter().fold((f64::MAX, f64::MIN), |(l, h), m| (l.min(*m), h.max(*m)));
+        Some(Self { brightness, detail: variance.sqrt(), change: high - low })
+    }
+
+    fn is_good(&self) -> bool {
+        self.brightness >= 24.0 && self.detail >= 8.0 && self.change <= 12.0
+    }
+
+    fn score(&self) -> f64 {
+        self.detail.min(40.0) + self.brightness.min(60.0) - self.change.min(40.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------
+
+/// The waveform file.
+#[derive(Debug, Serialize)]
+struct Wave {
+    version: u32,
+    duration_ms: i64,
+    step_ms: i64,
+    floor_db: f64,
+    /// The peak of the louder channel in each step.
+    peaks: Vec<u8>,
+    loudness_step_ms: i64,
+    /// Short-term loudness (3 s around the middle of each step), in LUFS. `null`
+    /// for silence.
+    loudness: Vec<Option<f64>>,
+}
+
+/// Folds 48 kHz stereo into a [`Wave`] as it arrives; hours of it are never in
+/// memory.
+struct Sound {
+    duration_ms: i64,
+    step_ms: i64,
+    /// Bytes of a sample pair that was cut by the end of a read.
+    rest: Vec<u8>,
+    peak: u32,
+    in_step: usize,
+    peaks: Vec<u8>,
+    channels: [KWeight; 2],
+    energy: f64,
+    in_block: usize,
+    /// Mean square of both channels in each tenth of a second.
+    blocks: Vec<f64>,
+}
+
+const BLOCK_MS: i64 = 100;
+
+impl Sound {
+    fn new(duration_ms: i64) -> Self {
+        Self {
+            duration_ms,
+            step_ms: ((duration_ms + MAX_POINTS - 1) / MAX_POINTS).max(10),
+            rest: Vec::new(),
+            peak: 0,
+            in_step: 0,
+            peaks: Vec::new(),
+            channels: Default::default(),
+            energy: 0.0,
+            in_block: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let mut bytes = bytes;
+        if !self.rest.is_empty() {
+            let missing = (4 - self.rest.len()).min(bytes.len());
+            self.rest.extend_from_slice(&bytes[..missing]);
+            bytes = &bytes[missing..];
+            if self.rest.len() < 4 {
+                return;
+            }
+            let pair = std::mem::take(&mut self.rest);
+            self.pair(&pair);
+        }
+        let (pairs, rest) = bytes.as_chunks::<4>();
+        self.rest = rest.to_vec();
+        pairs.iter().for_each(|p| self.pair(p));
+    }
+
+    fn pair(&mut self, p: &[u8]) {
+        for (channel, b) in p.as_chunks::<2>().0.iter().enumerate() {
+            let v = i16::from_le_bytes(*b);
+            self.peak = self.peak.max(v.unsigned_abs() as u32);
+            let weighted = self.channels[channel].next(v as f64 / 32768.0);
+            self.energy += weighted * weighted;
+        }
+        self.in_step += 1;
+        if self.in_step == self.step_ms as usize * RATE / 1000 {
+            self.end_step();
+        }
+        self.in_block += 1;
+        if self.in_block == BLOCK_MS as usize * RATE / 1000 {
+            self.end_block();
+        }
+    }
+
+    fn end_step(&mut self) {
+        self.peaks.push(peak_byte(self.peak));
+        (self.peak, self.in_step) = (0, 0);
+    }
+
+    fn end_block(&mut self) {
+        self.blocks.push(self.energy / self.in_block as f64);
+        (self.energy, self.in_block) = (0.0, 0);
+    }
+
+    fn finish(mut self) -> Wave {
+        if self.in_step > 0 {
+            self.end_step();
+        }
+        if self.in_block > 0 {
+            self.end_block();
+        }
+        // The track and the picture need not end together.
+        self.peaks.resize(((self.duration_ms + self.step_ms - 1) / self.step_ms).max(0) as usize, 0);
+        let loudness_step_ms = ((self.duration_ms + MAX_POINTS / 2 - 1) / (MAX_POINTS / 2)).max(BLOCK_MS);
+        let points = (self.duration_ms + loudness_step_ms - 1) / loudness_step_ms;
+        let loudness = (0..points)
+            .map(|i| {
+                let first = (i * loudness_step_ms + loudness_step_ms / 2 - 1_500) / BLOCK_MS;
+                let end = (first + 30).clamp(0, self.blocks.len() as i64) as usize;
+                let window = self.blocks.get(first.max(0) as usize..end)?;
+                let mean = window.iter().sum::<f64>() / window.len() as f64;
+                let lufs = -0.691 + 10.0 * mean.log10();
+                // The gate of BS.1770, below which it is no programme.
+                (lufs > -70.0).then(|| (lufs * 10.0).round() / 10.0)
+            })
+            .collect();
+        Wave {
+            version: 1,
+            duration_ms: self.duration_ms,
+            step_ms: self.step_ms,
+            floor_db: FLOOR_DB,
+            peaks: self.peaks,
+            loudness_step_ms,
+            loudness,
+        }
+    }
+}
+
+fn peak_byte(peak: u32) -> u8 {
+    let db = 20.0 * (peak as f64 / 32768.0).log10();
+    ((db - FLOOR_DB) / -FLOOR_DB * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The two filters of ITU-R BS.1770 at 48 kHz.
+#[derive(Default)]
+struct KWeight {
+    shelf: [f64; 2],
+    high_pass: [f64; 2],
+}
+
+impl KWeight {
+    fn next(&mut self, x: f64) -> f64 {
+        fn step(z: &mut [f64; 2], b: [f64; 3], a: [f64; 2], x: f64) -> f64 {
+            let y = b[0] * x + z[0];
+            z[0] = b[1] * x - a[0] * y + z[1];
+            z[1] = b[2] * x - a[1] * y;
+            y
+        }
+        let x = step(
+            &mut self.shelf,
+            [1.53512485958697, -2.69169618940638, 1.19839281085285],
+            [-1.69065929318241, 0.73248077421585],
+            x,
+        );
+        step(&mut self.high_pass, [1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621], x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_files_give_way_to_everything_and_new_ones_only_to_tight_playout() {
+        let calm = Situation::default();
+        assert!(may_run(true, calm) && may_run(false, calm));
+        let check = |s: Situation| (may_run(true, s), may_run(false, s));
+        assert_eq!(check(Situation { on_air: true, ..calm }), (true, false));
+        assert_eq!(check(Situation { on_air: true, tight: true, ..calm }), (false, false));
+        assert_eq!(check(Situation { busy: true, ..calm }), (true, false));
+        assert_eq!(check(Situation { light: true, ..calm }), (true, false));
+        assert_eq!(check(Situation { paused: true, ..calm }), (false, false));
+    }
+
+    /// What a deletion left behind goes, what a row lost is made again, and
+    /// nothing else in the folder is touched.
+    #[tokio::test]
+    async fn the_folder_and_the_registry_are_brought_in_line() {
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(&root.join("jobs.db")).await.unwrap();
+        let dir = dir_of(&pool).expect("beside the registry");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (uuid, path) in [("a", "D:/t/a.mp4"), ("b", "D:/t/b.mp4")] {
+            db::insert_processing(&pool, uuid, 1, None, path, uuid).await.unwrap();
+            db::save_thumb(&pool, uuid, 500).await.unwrap();
+            db::save_shared_previews(&pool, path, r#"{"filmstrip":true,"waveform":false}"#).await.unwrap();
+        }
+        let of_a = [Kind::Thumb, Kind::Filmstrip].map(|k| file_of(&dir, k, "a", "D:/t/a.mp4"));
+        let orphan = file_of(&dir, Kind::Waveform, "x", "D:/t/x.mp4");
+        let (half, other) = (dir.join("a.thumb.a.tmp"), dir.join("notes.txt"));
+        for f in of_a.iter().chain([&orphan, &half, &other]) {
+            std::fs::write(f, b"x").unwrap();
+        }
+
+        tidy(&pool, &dir).await.unwrap();
+        assert!(of_a.iter().all(|f| f.exists()) && other.exists());
+        assert!(!orphan.exists() && !half.exists());
+        let row = |uuid: &'static str| {
+            let pool = pool.clone();
+            async move { db::find_by_uuid(&pool, uuid).await.unwrap().unwrap() }
+        };
+        assert_eq!(row("a").await.thumb_ms, Some(500));
+        assert!(shared_of(&row("a").await).unwrap().filmstrip);
+        assert_eq!((row("b").await.thumb_ms, shared_of(&row("b").await)), (None, None));
+
+        // An unpublished row is not looked at: its path is the source.
+        assert!(db::preview_candidates(&pool).await.unwrap().is_empty());
+
+        // What was published while nobody made previews is catching up later.
+        let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = 1000, preview_due = 1 WHERE uuid = 'b'";
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        assert!(db::preview_candidates(&pool).await.unwrap()[0].due);
+        tidy(&pool, &dir).await.unwrap();
+        assert!(!db::preview_candidates(&pool).await.unwrap()[0].due);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Who deletes a file waits for its reader, and only for that one.
+    #[tokio::test]
+    async fn a_file_that_goes_is_let_go_first() {
+        let (mine, other) = (Reading::of("D:/t/let-go.mp4"), Reading::of("D:/t/let-go-other.mp4"));
+        let stop = mine.0.clone();
+        let reader = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(mine);
+            Instant::now()
+        });
+        let_go("D:/t/let-go.mp4").await;
+        let done = Instant::now();
+        assert!(reader.join().unwrap() <= done);
+        assert!(!other.0.load(Ordering::SeqCst));
+        let_go("D:/t/nobody-reads-this.mp4").await;
+    }
+
+    /// The worker with the real FFmpeg, whose folder is in PLAYOUT_TEST_FFMPEG:
+    /// the CI has none, and this test then checks nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_worker_makes_them_keeps_up_with_changes_and_lets_go() {
+        let Some(bin) = std::env::var_os("PLAYOUT_TEST_FFMPEG").map(PathBuf::from) else {
+            eprintln!("PLAYOUT_TEST_FFMPEG is not set: skipped");
+            return;
+        };
+        let exe = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let tools = ToolPaths { ffmpeg: exe("ffmpeg"), ffprobe: exe("ffprobe") };
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("data").join("jobs.db")).await.unwrap());
+        let dir = dir_of(&pool).unwrap();
+
+        let clip = |name: &str, sound: bool, secs: i64| {
+            let file = root.join(name);
+            let mut cmd = Command::new(&tools.ffmpeg);
+            cmd.args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=s=640x360:r=25:d={secs}")]);
+            if sound {
+                cmd.args(["-f", "lavfi", "-i", &format!("sine=d={secs}")]);
+            }
+            let made = cmd.args(["-c:v", "libx264", "-preset", "ultrafast"]).arg(&file).status().unwrap();
+            assert!(made.success());
+            file.to_string_lossy().into_owned()
+        };
+        let ready = |uuid: &'static str, path: String, ms: i64| {
+            let pool = pool.clone();
+            async move {
+                db::insert_processing(&pool, uuid, 1, None, &path, uuid).await.unwrap();
+                let sql = "UPDATE media_assets SET mezzanine_ok = 1, status = 'ready', duration_ms = ?1, trim_out_ms = ?1,
+                           preview_due = 1 WHERE uuid = ?2";
+                sqlx::query(sql).bind(ms).bind(uuid).execute(&*pool).await.unwrap();
+            }
+        };
+        let row = |uuid: &'static str| {
+            let pool = pool.clone();
+            async move { db::find_by_uuid(&pool, uuid).await.unwrap().unwrap() }
+        };
+
+        let (events, _keep) = tokio::sync::broadcast::channel(64);
+        let jobs = JobQueue::new(events, Some(pool.clone()));
+        let handle = ServiceHandle::new();
+        let generation = handle.run_nothing();
+        ready("sound", clip("sound.mp4", true, 4), 4_000).await;
+        ready("mute", clip("mute.mp4", false, 4), 4_000).await;
+        std::fs::write(root.join("bad.mp4"), b"no media").unwrap();
+        ready("bad", root.join("bad.mp4").to_string_lossy().into_owned(), 4_000).await;
+        let worker = Worker {
+            handle: handle.clone(),
+            generation,
+            jobs: jobs.clone(),
+            pool: pool.clone(),
+            tools: tools.clone(),
+            light: false,
+        };
+        let running = tokio::spawn(worker.clone().run());
+        let nothing_left = || async {
+            for _ in 0..600 {
+                if db::preview_candidates(&pool).await.unwrap().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{:?}", db::preview_candidates(&pool).await);
+        };
+        nothing_left().await;
+        let has = |a: &MediaAsset, kind| file_of(&dir, kind, &a.uuid, &a.current_path).is_file();
+        let sound = row("sound").await;
+        assert_eq!(shared_of(&sound), Some(Shared { filmstrip: true, waveform: true }));
+        assert!(valid_thumb(&sound).is_some());
+        assert!(has(&sound, Kind::Thumb) && has(&sound, Kind::Filmstrip) && has(&sound, Kind::Waveform));
+        let mute = row("mute").await;
+        assert_eq!(shared_of(&mute), Some(Shared { filmstrip: true, waveform: false }), "no sound is no error");
+        assert!(valid_thumb(&mute).is_some());
+        let bad = row("bad").await;
+        assert_eq!((bad.status.as_str(), bad.trim_out_ms, bad.thumb_ms), ("ready", 4_000, None), "only the preview is missing");
+
+        // A new trim wakes it.
+        db::set_trim(&pool, "sound", 2_500, 4_000).await.unwrap();
+        jobs.broadcast("assets_changed", "{}");
+        nothing_left().await;
+        assert!(row("sound").await.thumb_ms.unwrap() >= 2_500);
+
+        // Deleted while it is being read: a file of an hour takes a while.
+        let hour = clip("long.mp4", true, 120);
+        ready("long", hour.clone(), 120_000).await;
+        jobs.broadcast("assets_changed", "{}");
+        while !READING.lock().iter().any(|(p, _)| *p == hour) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let gone = db::purge_single_asset_with_context(&pool, "long", db::PurgeMode::DeleteMediaIfUnreferenced, Some(&root), None);
+        let gone = gone.await.unwrap();
+        assert!(gone.media_removed && gone.cleanup_failures.is_empty(), "{gone:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mine = |k| file_of(&dir, k, "long", &hour);
+        assert!([Kind::Thumb, Kind::Filmstrip, Kind::Waveform].iter().all(|k| !mine(*k).exists()));
+        let half: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tmp")).collect();
+        assert!(half.is_empty(), "{half:?}");
+
+        running.abort();
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_thumbnail_is_looked_for_inside_the_part_that_plays() {
+        let moments = thumb_moments(60_000, 90_000);
+        assert_eq!(moments.len(), 8);
+        assert!(moments.iter().all(|m| *m >= 60_000 && m + LOOK_MS <= 90_000), "{moments:?}");
+        assert_eq!(thumb_moments(5_000, 5_400), [5_000], "shorter than the look itself");
+    }
+
+    #[test]
+    fn black_flat_and_fading_pictures_are_not_good() {
+        let frame = |f: &dyn Fn(usize) -> u8| (0..LOOK_W * LOOK_H).map(f).collect::<Vec<u8>>();
+        let scene = frame(&|i| (60 + i % 90) as u8);
+        let look = |frames: Vec<Vec<u8>>| Look::of(&frames.concat()).unwrap();
+        assert!(look(vec![scene.clone(); 6]).is_good());
+        assert!(!look(vec![frame(&|_| 0); 6]).is_good(), "black");
+        assert!(!look(vec![frame(&|_| 120); 6]).is_good(), "one flat colour");
+        let fade = look((0..6).map(|n| scene.iter().map(|v| (*v as usize * n / 5) as u8).collect()).collect());
+        assert!(!fade.is_good(), "{fade:?}");
+        assert!(look(vec![scene; 6]).score() > fade.score());
+        assert!(Look::of(&[0; 10]).is_none(), "no whole picture");
+    }
+
+    #[test]
+    fn every_tile_shows_the_middle_of_its_share() {
+        let keyframes: Vec<i64> = (0..150).map(|i| i * 2_000).collect();
+        assert_eq!(tile_count(300_000), 60);
+        let times = tile_times(300_000, 60, &keyframes);
+        for (i, t) in times.iter().enumerate() {
+            assert!((t - (i as i64 * 5_000 + 2_500)).abs() <= 1_000, "{i}: {t}");
+        }
+        assert_eq!(tile_count(40_001), 20);
+        assert_eq!(tile_count(7_200_000), MAX_TILES);
+        assert_eq!(tile_count(500), SHORT_TILES);
+        let list = film_list(r"\\nas\it's\a.mp4", &[1_000, 62_040]);
+        assert_eq!(
+            list,
+            "file '\\\\nas\\it'\\''s\\a.mp4'\ninpoint 1.000\noutpoint 1.020\nfile '\\\\nas\\it'\\''s\\a.mp4'\ninpoint 62.040\noutpoint 62.060\n"
+        );
+    }
+
+    fn sine(amplitude: f64, seconds: usize) -> Vec<u8> {
+        (0..RATE * seconds)
+            .flat_map(|n| {
+                let v = amplitude * (n as f64 * 997.0 * std::f64::consts::TAU / RATE as f64).sin();
+                let b = ((v * 32767.0).round() as i16).to_le_bytes();
+                [b[0], b[1], b[0], b[1]]
+            })
+            .collect()
+    }
+
+    /// EBU Tech 3341, case 1: a stereo sine at -23 dBFS is -23 LUFS.
+    #[test]
+    fn the_waveform_has_the_peaks_and_the_loudness_of_the_sound() {
+        let mut sound = Sound::new(20_000);
+        let mut bytes = sine(10f64.powf(-23.0 / 20.0), 10);
+        bytes.extend(vec![0; RATE * 4 * 10]);
+        // Reads end anywhere, also inside a sample.
+        for part in bytes.chunks(4_099) {
+            sound.push(part);
+        }
+        let wave = sound.finish();
+        assert_eq!((wave.step_ms, wave.peaks.len()), (10, 2_000));
+        let expected = ((72.0 - 23.0) / 72.0 * 255.0f64).round() as i32;
+        assert!((wave.peaks[500] as i32 - expected).abs() <= 1, "{}", wave.peaks[500]);
+        assert_eq!(wave.peaks[1_500], 0);
+        assert_eq!((wave.loudness_step_ms, wave.loudness.len()), (100, 200));
+        assert!((wave.loudness[50].unwrap() + 23.0).abs() <= 0.1, "{:?}", wave.loudness[50]);
+        assert_eq!(wave.loudness[150], None);
+    }
+
+    #[test]
+    fn a_long_file_has_no_more_points_than_a_short_one_and_ends_with_the_picture() {
+        let wave = Sound::new(7_200_000).finish();
+        assert_eq!((wave.step_ms, wave.peaks.len()), (1_800, 4_000));
+        assert_eq!(wave.loudness.len(), 2_000);
+        assert!(wave.loudness.iter().all(Option::is_none));
+        assert_eq!((peak_byte(0), peak_byte(32_768), peak_byte(8)), (0, 255, 0));
+    }
+}
