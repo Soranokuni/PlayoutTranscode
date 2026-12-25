@@ -194,3 +194,20 @@ it('puts whoever asked for more troubles on the first new one', async () => {
   expect(trouble()[all]!.contains(document.activeElement)).toBe(true)
   window.innerHeight = 1080
 })
+
+it('lays the progress over the film of the file, asked for once, and stays a plain bar without one', async () => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:film')
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const running = (n: number, over = {}) => job(n, 'Processing', { progress: 40, ...over })
+  await mountApp({
+    'GET /api/jobs': [running(1, { duration_ms: 60_000 }), running(2, { duration_ms: 60_000 }), running(3)],
+    'GET /api/v2/jobs/job-1/film': {},
+  })
+  const bars = () => [...document.querySelectorAll<HTMLElement>('.home [role=progressbar]')]
+  expect(bars().map((b) => b.classList.contains('film'))).toEqual([true, false, false])
+  expect(bars()[0]!.style.backgroundImage).toContain('blob:film')
+  FakeEvents.last.say('job_update', { job: running(2, { duration_ms: 60_000, progress: 50 }) })
+  await settle()
+  // The third has no length yet, so nothing could be drawn.
+  expect(calls.filter((c) => c.path.endsWith('/film')).map((c) => c.path)).toEqual(['/api/v2/jobs/job-1/film', '/api/v2/jobs/job-2/film'])
+})

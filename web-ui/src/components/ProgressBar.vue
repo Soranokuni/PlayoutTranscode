@@ -1,7 +1,8 @@
 <template>
   <div class="meter-row">
     <div
-      :class="['meter', { tall }]"
+      :class="['meter', { tall, film }]"
+      :style="film ? { backgroundImage: `url(${film})` } : undefined"
       role="progressbar"
       :aria-label="label"
       aria-valuemin="0"
@@ -27,6 +28,8 @@ const props = defineProps<{
   durationMs?: number
   currentTimeMs?: number
   tall?: boolean
+  /** Pictures of the file, for the progress to go over. */
+  film?: string | null
 }>()
 
 const shown = computed(() => Math.min(100, Math.max(0, props.percent || 0)))
@@ -70,6 +73,17 @@ const text = computed(() =>
   display: block;
   height: 100%;
   background: var(--accent-primary);
+}
+/* What is done is seen, the rest is in the shade. */
+.meter.film {
+  height: 44px;
+  border-radius: var(--radius-md);
+  background-size: 100% 100%;
+}
+.meter.film i {
+  border-right: 3px solid var(--accent-primary);
+  background: none;
+  box-shadow: 0 0 0 9999px color-mix(in srgb, var(--bg-primary) 68%, transparent);
 }
 .meter i.guess {
   width: 30%;
