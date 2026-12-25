@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { asset, button, calls, config, FakeEvents, job, mountApp, net, routes, settle, status } from './helpers'
+import { asset, button, calls, config, FakeEvents, job, mountApp, net, open, routes, settle, status } from './helpers'
 import { setLang } from '../src/i18n'
 import { setApiToken } from '../src/api/auth'
 
@@ -24,18 +24,19 @@ it('shows markup from a name, a folder or ffmpeg as text, on every page', async 
     expect((window as { __xss?: number }).__xss).toBeUndefined()
   }
   expect(document.body.textContent).toContain(HOSTILE)
+  clean()
+  await open('/queue')
   button(`Ξαναδοκίμασε το «${HOSTILE}»`).click()
   await settle()
   expect(document.querySelector('.toast')?.textContent).toContain(HOSTILE)
+  await open('/library')
   button('Στον κάδο').click()
   await settle()
   expect(document.querySelector('.dialog h2')?.textContent).toContain(HOSTILE)
   clean()
   button('Άκυρο').click()
   for (const section of ['folders', 'quality', 'service', 'look', 'log']) {
-    location.hash = `/settings/${section}`
-    window.dispatchEvent(new Event('hashchange'))
-    await settle()
+    await open(`/settings/${section}`)
     clean()
   }
   expect(document.body.textContent).toContain(HOSTILE)
@@ -48,6 +49,7 @@ it('deletes the clip that was asked about, though the list changed in between', 
     'GET /api/assets/uuid-1': () => ({ status: 404 }),
     'GET /api/assets/uuid-3': asset(3),
   })
+  await open('/library')
   const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 1'))!
   button('Διαγραφή…', row).click()
   await settle()
@@ -69,6 +71,7 @@ it('deletes the clip that was asked about, though the list changed in between', 
 
 it('deletes once on a double click, and says so when the file stays', async () => {
   await mountApp({ 'GET /api/assets': [asset(1)], 'DELETE /api/assets/uuid-1/purge': { media_removed: false } })
+  await open('/library')
   button('Διαγραφή…').click()
   await settle()
   const file = document.querySelector<HTMLInputElement>('.dialog input')!
@@ -83,6 +86,7 @@ it('deletes once on a double click, and says so when the file stays', async () =
 })
 
 it('asks for the key on a 401, says when it is wrong, and opens with the right one', async () => {
+  await open('/library')
   let good = false
   const guarded = (body: unknown) => (init: RequestInit) =>
     new Headers(init.headers).get('X-Api-Token') === 'right-key' ? ((good = true), { body }) : { status: 401 }
@@ -228,6 +232,7 @@ it('keeps the focus in the list when a row goes away', async () => {
     'POST /api/assets/uuid-2/trash': { success: true },
     'GET /api/assets/uuid-2': () => ({ status: 404 }),
   })
+  await open('/queue')
   const cancel = button('Βγάλε το «2.mov» από την ουρά')
   cancel.focus()
   cancel.click()
@@ -235,6 +240,7 @@ it('keeps the focus in the list when a row goes away', async () => {
   await settle()
   expect(document.activeElement).toBe(button('Βγάλε το «3.mov» από την ουρά'))
 
+  await open('/library')
   const row = [...document.querySelectorAll('tbody tr')].find((r) => r.textContent?.includes('clip 2'))!
   const bin = button('Στον κάδο', row)
   bin.focus()

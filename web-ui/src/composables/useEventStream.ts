@@ -57,6 +57,19 @@ export interface ProgressPayload {
   stage: string
 }
 
+/** One line of the report of the quality check. */
+export interface Finding {
+  code: string
+  severity: 'error' | 'warning' | 'info' | string
+  /** In English, as the service words it. */
+  message: string
+  measured?: string
+  expected?: string
+}
+
+/** From and to, in milliseconds of the file. */
+export type Span = [number, number]
+
 export interface AssetRecord {
   uuid: string
   current_path: string
@@ -75,6 +88,8 @@ export interface AssetRecord {
    * servers, which never skipped anything.
    */
   retry_suppressed?: boolean
+  qc_report?: { passed: boolean; findings?: Finding[] }
+  analysis?: { thumb?: string; filmstrip?: string; waveform?: string; black?: Span[]; silence?: Span[]; freeze?: Span[] }
 }
 
 export interface HealthPayload {

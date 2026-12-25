@@ -1,7 +1,7 @@
 <template>
   <div class="meter-row">
     <div
-      class="meter"
+      :class="['meter', { tall }]"
       role="progressbar"
       :aria-label="label"
       aria-valuemin="0"
@@ -26,6 +26,7 @@ const props = defineProps<{
   speed?: string
   durationMs?: number
   currentTimeMs?: number
+  tall?: boolean
 }>()
 
 const shown = computed(() => Math.min(100, Math.max(0, props.percent || 0)))
@@ -61,6 +62,9 @@ const text = computed(() =>
   overflow: hidden;
   border-radius: var(--radius-pill);
   background: var(--border-medium);
+}
+.meter.tall {
+  height: 14px;
 }
 .meter i {
   display: block;

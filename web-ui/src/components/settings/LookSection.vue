@@ -9,12 +9,22 @@
     </div>
     <p class="hint">{{ t('look.here') }}</p>
   </div>
+  <div class="card">
+    <h2>{{ t('look.home') }}</h2>
+    <label v-for="c in CARDS" :key="c" class="switch">
+      <span>{{ t(`card.${c}`) }}</span>
+      <input type="checkbox" role="switch" :checked="cards[c]" @change="showCard(c, ($event.target as HTMLInputElement).checked)" />
+      <i aria-hidden="true" />
+    </label>
+    <p class="hint">{{ t('look.homeHint') }}</p>
+  </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import SegControl from '../ui/SegControl.vue'
 import { lang, setLang, t, type Lang } from '../../i18n'
+import { CARDS, cards, showCard } from '../../lib/homeCards'
 import { setTheme, themeChoice } from '../../lib/theme'
 
 /** Each in its own language, for whoever cannot read the other. */

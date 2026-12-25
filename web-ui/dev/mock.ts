@@ -33,6 +33,7 @@ function asset(n: number, over: Json = {}): Json {
     display_name: `Δοκιμαστικό κλιπ ${n}`,
     virtual_folder: ['/', '/Spots', '/Ταινίες', '/Εκπομπές/Κύκλος 2'][n % 4],
     warnings: status === 'error' ? ['fps_mismatch'] : [],
+    ...(status === 'ready' && n % 13 !== 6 ? { analysis: { thumb: `/api/v2/assets/${uuid(n)}/thumb?v=1` } } : {}),
     retry_suppressed: status === 'error',
     ...over,
   }
@@ -91,11 +92,22 @@ function world(kind: Scenario) {
       job(305, 'Failed', { error_category: 'db_mark_ready_failed', error: 'database is locked', finished_at: ago(1) }),
     )
   }
+  if (kind === 'error') {
+    jobs.push(
+      job(306, 'Failed', { error_category: 'validation_failure', error: 'Quality check failed', finished_at: ago(4), uuid: uuid(503) }),
+      job(307, 'Completed', { finished_at: ago(5), uuid: uuid(504) }),
+    )
+  }
   const assets: Json[] = []
   for (let n = 1; n <= (kind === 'big' ? 5000 : some ? 60 : 0); n++) assets.push(asset(n))
   if (some) {
     assets.push(asset(500, { display_name: 'Απόσπασμα από το 1', current_path: assets[0]!.current_path, trim_in_ms: 4000, trim_out_ms: 9000 }))
     assets.push(asset(501, { display_name: HOSTILE, virtual_folder: `/${HOSTILE}` }))
+    if (kind === 'error') {
+      const found = (severity: string, code: string, measured: string) => ({ passed: severity !== 'error', findings: [{ severity, code, message: code, measured }] })
+      assets.push(asset(503, { status: 'error', warnings: ['output_loudness_off_target'], qc_report: found('error', 'output_loudness_off_target', '-31.0 LUFS') }))
+      assets.push(asset(504, { display_name: 'Παλιό ντοκιμαντέρ', warnings: ['silent_audio_loudness_skipped'], qc_report: found('warning', 'silent_audio_loudness_skipped', '-91.0 LUFS') }))
+    }
     assets.push(asset(502, { status: 'processing', duration_ms: 0, display_name: 'source_1' }))
   }
   return {
@@ -171,6 +183,25 @@ export function mockService(): Plugin {
     previews: { active: false, backlog: 1840, waiting_for: w.asked ? null : 'start', asked: w.asked },
   })
 
+  /** `error`: a disk that is almost full; `empty`: no history yet, as on the first day. */
+  const overview = () => {
+    const TB = 1e12
+    const bad = w.kind === 'error'
+    const none = !some(w.kind)
+    const speeds = [2.8, 3.1, 3.3, 3.2, null, null, null, 1.9, 2.4, 3, 3.4, 3.5, 3.2, 3.1, 2.7, 2.2, 2.9, 3.3, 3.4, 3.1, 3, 3.2, 3.4, 3.2]
+    return {
+      at: new Date().toISOString(),
+      target: { free_bytes: bad ? 0.2 * TB : 1.4 * TB, total_bytes: 8 * TB },
+      watch: { free_bytes: 0.4 * TB, total_bytes: 2 * TB, same_volume: false },
+      fill: none ? { bytes: 0, days: 0, per_day: null, days_left: null } : { bytes: 0.3 * TB, days: 5, per_day: 0.06 * TB, days_left: bad ? 3 : 23 },
+      bin: none ? { assets: 0, bytes: 0 } : { assets: 12, bytes: 0.31 * TB },
+      hours: speeds.map((s, i) => {
+        const work = s === null || none ? 0 : 3_600_000
+        return { start: new Date(Math.floor(Date.now() / 3.6e6) * 3.6e6 - (23 - i) * 3.6e6).toISOString(), media_ms: work * (s ?? 0), work_ms: work, speed: work ? s : null }
+      }),
+    }
+  }
+
   const RANK: Record<string, number> = { now: 0, high: 1, normal: 2, low: 3 }
   const summary = (a: Json): Json => ({
     fingerprint: 1, tp: 'None', mezzanine_ok: a.status === 'ready', fps: 25, fps_num: 25, fps_den: 1,
@@ -187,6 +218,7 @@ export function mockService(): Plugin {
     const [, a, b, c] = path.split('/')
     if (path === '/health') return [200, { status: 'ok', service: 'PlayoutTranscode', version: '4.0.0-dev', toolchain_ready: true, service_running: w.state === 'running', uptime_ms: Date.now() - started + 9e6 }]
     if (path === '/stats') return [200, {}]
+    if (path === '/overview') return [200, overview()]
     if (path === '/service/status') return [200, status()]
     if (path === '/service/start') return (w.state = 'running'), (w.restart = false), [200, ok]
     if (path === '/service/stop') return (w.state = 'stopped'), [200, ok]
@@ -319,6 +351,15 @@ export function mockService(): Plugin {
       streams.add(res)
       req.on('close', () => streams.delete(res))
       return
+    }
+    const picture = /^\/assets\/([^/]+)\/thumb$/.exec(path)
+    if (picture) {
+      // Drawn, so that no picture of anybody's material is in the repository.
+      const hue = (parseInt(picture[1]!.slice(0, 8), 16) * 47) % 360
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' })
+      return res.end(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><defs><linearGradient id="s" x2="0" y2="1"><stop stop-color="hsl(${hue} 60% 25%)"/><stop offset="1" stop-color="hsl(${hue + 40} 70% 60%)"/></linearGradient></defs><path fill="url(#s)" d="M0 0h160v90H0z"/><circle cx="${30 + (hue % 100)}" cy="34" r="10" fill="#fff8" /><path fill="hsl(${hue} 40% 15%)" d="M0 70 40 44 72 66 104 38 160 72V90H0z"/></svg>`,
+      )
     }
     let text = ''
     for await (const chunk of req) text += chunk

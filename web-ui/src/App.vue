@@ -1,11 +1,13 @@
 <template>
   <TopBar :page="page" :pages="pages" @go="go($event as PageId)" @status="go('settings', 'service')" />
   <NoticeBars v-if="!authRequired" />
-  <main :class="{ padded: page !== 'settings' || gate !== 'open' }">
+  <main ref="main" tabindex="-1" :class="{ padded: page !== 'settings' || gate !== 'open' }">
     <TokenGate v-if="gate === 'token'" />
     <p v-else-if="gate === 'loading'" class="empty">{{ t('first.loading') }}</p>
     <FirstRun v-else-if="gate === 'first'" @done="firstRun = false" />
     <HomePage v-else-if="page === 'home'" />
+    <LibraryPage v-else-if="page === 'library'" />
+    <QueuePage v-else-if="page === 'queue'" />
     <SettingsPage v-else :section="section" @open="go('settings', $event)" />
   </main>
   <ConfirmDialog
@@ -22,7 +24,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, provide, ref, watch, watchEffect } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch, watchEffect } from 'vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import FirstRun from './components/FirstRun.vue'
 import NoticeBars from './components/NoticeBars.vue'
@@ -30,6 +32,8 @@ import TokenGate from './components/TokenGate.vue'
 import TopBar from './components/TopBar.vue'
 import ToastHost from './components/ui/ToastHost.vue'
 import HomePage from './pages/HomePage.vue'
+import LibraryPage from './pages/LibraryPage.vue'
+import QueuePage from './pages/QueuePage.vue'
 import SettingsPage from './pages/SettingsPage.vue'
 import { t } from './i18n'
 import { go, page, PAGES, section, type PageId } from './lib/route'
@@ -72,6 +76,15 @@ watch(authRequired, (asked) => {
   if (!asked) void load()
 })
 
+/** Another page starts at its top, and takes the focus when the button that
+ *  opened it went away with the old one. */
+const main = ref<HTMLElement | null>(null)
+watch(page, async () => {
+  main.value?.scrollTo(0, 0)
+  await nextTick()
+  if (!document.activeElement || document.activeElement === document.body) main.value?.focus({ preventScroll: true })
+})
+
 const answering = ref(false)
 async function answer() {
   const q = actions.question.value
@@ -108,6 +121,9 @@ main {
   min-height: 0;
   overflow: auto;
   position: relative;
+}
+main:focus {
+  outline: none;
 }
 main.padded {
   padding: var(--space-4);
