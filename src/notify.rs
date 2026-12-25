@@ -170,7 +170,7 @@ struct Inner {
     times: Times,
     /// Held while address and password change, and while both are read.
     changing: Mutex<()>,
-    closing: AtomicBool,
+    closing: Arc<AtomicBool>,
     /// Somebody ended the service, and that is not written down yet.
     end_not_written: AtomicBool,
     close: tokio::sync::Notify,
@@ -194,7 +194,8 @@ impl Inner {
     /// Blocking. `wanted`: a message somebody asked for, also while the channel
     /// is off.
     fn send(&self, channel: Channel, m: &Message, wanted: bool) -> Outcome {
-        let go_on = || !self.closing.load(Ordering::SeqCst);
+        let closing = self.closing.clone();
+        let go_on = move || !closing.load(Ordering::SeqCst);
         if !go_on() {
             return Outcome::Held;
         }
@@ -212,7 +213,7 @@ impl Inner {
                 let Ok(login) = self.secrets.login() else { return no_store };
                 drop(one);
                 let login = login.filter(|l| l.is_for(&s.email));
-                send::email(&s.email, login.as_ref(), m, self.times.email, &go_on)
+                send::email(&s.email, login.as_ref(), m, self.times.email, go_on)
             }
             Channel::Webhook => {
                 let Ok(hook) = self.secrets.hook() else { return no_store };
@@ -237,7 +238,7 @@ impl Notices {
             secrets: Secrets(deps.secrets.clone()),
             times: deps.times.clone(),
             changing: Mutex::default(),
-            closing: AtomicBool::new(false),
+            closing: Arc::default(),
             end_not_written: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             test: Mutex::default(),
