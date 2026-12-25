@@ -95,6 +95,10 @@ written from this list.
   **Settings**; what used to be the tabs Configuration, Database and Logs is under Settings.
 - Start and stop of the ingest, the version, the folders in use and the ffmpeg download moved from the top line to
   Settings, Service. A click on the state at the top right opens it.
+- **Home** says first what needs somebody: what failed and why, with the button that helps, then what runs, what
+  waits, the free space and whether Aether is on air. The cards can be switched off and on.
+- A file that is being processed shows ten small pictures of itself with the progress over them. While Aether is
+  on air, in the Light profile, or with the previews off, it is a plain bar.
 - **Library.** Clips as cards or as a list. Pick one to play it, cut it on the film with the mouse, the
   arrow keys, or I and O, rename it, make sub-clips, and see what the check found, with marks on the
   film. A cut goes to Aether only with **Save**. Deleting goes to the bin and says first whether Aether
@@ -116,6 +120,7 @@ written from this list.
 - An open page can also show them in Windows, on the computer where the service runs. With the page closed nothing
   appears on the screen; email, webhook and Event Log still go out.
 - Problems within the same minute go in one message. Low space is said once, and again only after there was clearly
-  more. If the whole service dies, that is said when it is back.
+  more. If the whole service dies, that is said when it is back, and
+  once in an hour if it keeps dying. A channel that is switched on is told what is wrong at that time.
 - The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
   changes they have to be typed again, and so has the password after a change of server, port, security or user.
