@@ -28,12 +28,26 @@ function asset(n: number, over: Json = {}): Json {
     duration_ms: duration,
     trim_in_ms: 0,
     trim_out_ms: duration,
-    rating: ['', 'K', '8', '12', '16'][n % 5],
+    rating: ['', 'K', '8|TP|movie', '12||show', '16||documentary'][n % 5],
+    fps_num: 25,
+    fps_den: 1,
     status,
     display_name: `Δοκιμαστικό κλιπ ${n}`,
     virtual_folder: ['/', '/Spots', '/Ταινίες', '/Εκπομπές/Κύκλος 2'][n % 4],
     warnings: status === 'error' ? ['fps_mismatch'] : [],
-    ...(status === 'ready' && n % 13 !== 6 ? { analysis: { thumb: `/api/v2/assets/${uuid(n)}/thumb?v=1` } } : {}),
+    ...(status === 'ready' && n % 13 !== 6 ? {
+          analysis: {
+            thumb: `/api/v2/assets/${uuid(n)}/thumb?v=1`,
+            filmstrip: `/api/v2/assets/${uuid(n)}/filmstrip?v=1`,
+            waveform: `/api/v2/assets/${uuid(n)}/waveform?v=1`,
+            black: n % 5 === 1 ? [[0, 1400]] : [],
+            silence: n % 6 === 1 ? [[0, 1600], [9000, 15_000]] : [],
+            freeze: [],
+            ...(n % 5 === 1 ? { suggested_in_ms: 1400, suggested_out_ms: duration } : {}),
+          },
+          qc_report: { passed: true, findings: [] },
+          loudness: { integrated_lufs: -23.1 },
+        } : {}),
     retry_suppressed: status === 'error',
     ...over,
   }
@@ -101,7 +115,7 @@ function world(kind: Scenario) {
   const assets: Json[] = []
   for (let n = 1; n <= (kind === 'big' ? 5000 : some ? 60 : 0); n++) assets.push(asset(n))
   if (some) {
-    assets.push(asset(500, { display_name: 'Απόσπασμα από το 1', current_path: assets[0]!.current_path, trim_in_ms: 4000, trim_out_ms: 9000 }))
+    assets.push(asset(500, { display_name: 'Απόσπασμα από το 1', current_path: assets[0]!.current_path, parent_uuid: assets[0]!.uuid, duration_ms: assets[0]!.duration_ms, trim_in_ms: 4000, trim_out_ms: 9000 }))
     assets.push(asset(501, { display_name: HOSTILE, virtual_folder: `/${HOSTILE}` }))
     if (kind === 'error') {
       const found = (severity: string, code: string, measured: string) => ({ passed: severity !== 'error', findings: [{ severity, code, message: code, measured }] })
@@ -116,6 +130,8 @@ function world(kind: Scenario) {
     assets,
     bin: some ? [asset(601, { deleted_at: ago(900), original_virtual_folder: '/Spots', virtual_folder: '/Recycle Bin' })] : [] as Json[],
     paused: false,
+    order: [] as unknown[],
+    uploads: new Map<string, { offset: number; size: number }>(),
     pausedSince: null as string | null,
     state: kind === 'error' ? 'stopped' : 'running',
     restart: false,
@@ -125,6 +141,15 @@ function world(kind: Scenario) {
       seq: i + 1,
       text: `2026-01-01 10:00:${String(i % 60).padStart(2, '0')} [${i % 17 === 5 ? 'WARN' : i % 23 === 9 ? 'ERROR' : 'INFO'}] line ${i + 1} ${i === 9 ? HOSTILE : ''}`,
     })),
+    notifications: {
+      events: { job_failed: true, low_space: true, stopped: true, job_done: false },
+      low_space_gb: 500,
+      language: 'el',
+      event_log: false,
+      email: { enabled: false, host: '', port: 587, security: 'starttls', user: '', from: '', to: [], password_set: false },
+      webhook: { enabled: false, url_set: false, secret_set: false },
+      last: [],
+    } as Json,
     config: {
       paths: {
         watch_folder: 'D:\\media\\incoming',
@@ -141,8 +166,12 @@ function world(kind: Scenario) {
         b: { enabled: true, crf: 21, maxrate: '20M', bufsize: '30M' },
         c: { enabled: true, crf: 18, maxrate: '8M', bufsize: '12M' },
       },
-      ingestion: { settle_secs: 5, poll_secs: 10, max_concurrency: 2, stable_polls_min: 2, retry_policy: 'fixed', auto_retry_on_start: true, max_attempts: 2, retry_delay_ms: 2000, clean_source_after_success: false },
-      logging: { level: 'info' },
+      ingestion: { settle_secs: 5, poll_secs: 10, max_concurrency: 2, stable_polls_min: 2, retry_policy: 'fixed', auto_retry_on_start: true, max_attempts: 2, retry_delay_ms: 2000, clean_source_after_success: false, include_extensions: ['mp4', 'mov', 'mxf', 'mkv'], exclude_extensions: ['tmp', 'part'], upload_max_gb: 200 },
+      logging: { level: 'info', retain_days: 14 },
+      server: {
+        web_port: 4353, bind_address: '127.0.0.1', allowed_origins: [], allowed_hosts: [], api_token_set: false,
+        restart_needed: false, running: { web_port: 4353, bind_address: '127.0.0.1' },
+      },
       performance: { profile: 'normal', analysis: 'auto', previews: 'auto' },
       system: { available_logical_cores: 12 },
       initialized: kind !== 'first',
@@ -203,6 +232,12 @@ export function mockService(): Plugin {
   }
 
   const RANK: Record<string, number> = { now: 0, high: 1, normal: 2, low: 3 }
+  const waitingOrder = () => {
+    const rank = (j: Json) => RANK[String(j.priority ?? 'normal')]!
+    const place = (j: Json) => (w.order.indexOf(j.id) + 1 || Infinity)
+    const waiting = w.jobs.filter((j) => j.state === 'Pending')
+    return waiting.sort((x, y) => rank(x) - rank(y) || (place(x) === place(y) ? 0 : place(x) - place(y))).map((j) => j.id)
+  }
   const summary = (a: Json): Json => ({
     fingerprint: 1, tp: 'None', mezzanine_ok: a.status === 'ready', fps: 25, fps_num: 25, fps_den: 1,
     total_frames: Math.round((a.duration_ms as number) / 40), gop_frames: 25, keyframe_safe_start_ms: 0, keyframe_count: 300,
@@ -239,9 +274,44 @@ export function mockService(): Plugin {
       if (since) w.log.push({ seq: w.log[w.log.length - 1]!.seq + 1, text: `${new Date().toISOString()} [INFO] tick` })
       return [200, { lines: w.log.filter((l) => l.seq > since), next: w.log[w.log.length - 1]!.seq, dropped: false }]
     }
+    if (path === '/notifications' && method === 'GET') return [200, w.notifications]
+    if (path === '/notifications') {
+      const n = w.notifications as Record<string, Json>
+      const mail = body.email as Json
+      const errors = mail.enabled && !mail.host ? [{ key: 'email.host', code: 'required' }] : []
+      if (errors.length) return [422, { error: 'invalid', errors }]
+      const { password, ...m } = mail
+      const { secret, url, ...h } = body.webhook as Json
+      n.email = { ...n.email, ...m, ...(password !== undefined && { password_set: !!password }) }
+      n.webhook = { ...n.webhook, ...h, ...(url ? { url_set: true, host: new URL(String(url)).host } : {}), ...(secret !== undefined && { secret_set: !!secret }) }
+      Object.assign(n, { events: body.events, low_space_gb: body.low_space_gb, language: body.language, event_log: body.event_log })
+      return [200, n]
+    }
+    if (path === '/notifications/test') {
+      const ok = body.channel === 'webhook'
+      const line = { channel: body.channel, at: new Date().toISOString(), ok, ...(!ok && { error: 'login' }) }
+      const n = w.notifications as { last: Json[] }
+      n.last = [line, ...n.last.filter((x) => x.channel !== body.channel)]
+      return [200, ok ? { ok } : { ok, error: 'login' }]
+    }
     if (path === '/config' && method === 'GET') return [200, w.config]
     if (path === '/config') {
       if (!String((body.paths as Json).watch_folder).trim()) return [422, { error: 'paths.watch_folder must not be empty' }]
+      const had = w.config.server as Json
+      const asked = (body.server ?? {}) as Json
+      const errors: Json[] = []
+      if (asked.web_port === 80) errors.push({ key: 'server.web_port', code: 'port_taken' })
+      const [bind, token] = [asked.bind_address ?? had.bind_address, asked.api_token ?? (had.api_token_set ? 'x' : '')]
+      if (bind !== '127.0.0.1' && !token) errors.push({ key: 'server.api_token', code: 'token_needed' })
+      if (errors.length) return [422, { error: 'Config validation', errors }]
+      const lockout = Object.keys(asked).filter((k) => k !== 'allowed_origins')
+      if (lockout.length && !body.confirm_lockout) return [409, { error: 'confirm_needed', lockout }]
+      if (body.server) {
+        if ('api_token' in asked) asked.api_token_set = !!asked.api_token
+        delete asked.api_token
+        asked.restart_needed = true
+      }
+      delete (body as Json).confirm_lockout
       const { profile_a, profile_b, profile_c, ...rest } = body as Record<string, Json>
       for (const [k, v] of Object.entries(rest)) w.config[k] = { ...(w.config[k] as Json), ...v }
       const p = w.config.profiles as Record<string, Json>
@@ -259,9 +329,7 @@ export function mockService(): Plugin {
       return [200, ok]
     }
     if (a === 'queue') {
-      const waiting = w.jobs.filter((j) => j.state === 'Pending')
-      waiting.sort((x, y) => RANK[String(x.priority ?? 'normal')]! - RANK[String(y.priority ?? 'normal')]!)
-      return [200, { order: waiting.map((j) => j.id) }]
+      return [200, { order: waitingOrder() }]
     }
     if (a === 'jobs' && !b) return [200, w.jobs]
     if (path === '/jobs/retry-failed') {
@@ -278,6 +346,17 @@ export function mockService(): Plugin {
     if (a === 'jobs') {
       const j = find(b!)
       if (!j) return [404, { error: 'no such job' }]
+      if (c === 'place') {
+        const order = waitingOrder()
+        const other = find(String(body.before ?? body.after))
+        if (j.state !== 'Pending' || other?.state !== 'Pending') return [409, { error: 'not_waiting', order }]
+        order.splice(order.indexOf(j.id), 1)
+        order.splice(order.indexOf(other.id) + (body.after ? 1 : 0), 0, j.id)
+        w.order = order
+        changed(j, { priority: other.priority === 'now' ? 'high' : other.priority })
+        send('queue', {})
+        return [200, { success: true, order: waitingOrder() }]
+      }
       if (c === 'priority') changed(j, { priority: body.priority === 'normal' ? undefined : body.priority })
       else if (c === 'retry') changed(j, { state: 'Pending', phase: 'queued', current_stage: 'Re-queued', error: undefined, error_category: undefined })
       else if (c === 'cancel') changed(j, { state: 'Cancelled', phase: 'cancelled', finished_at: new Date().toISOString() })
@@ -291,6 +370,24 @@ export function mockService(): Plugin {
       const from = Number(q.get('offset') ?? 0)
       return [200, w.assets.slice(from, from + Number(q.get('limit') ?? 1000)), { 'X-Total-Count': String(w.assets.length) }]
     }
+    if (path === '/recycle-bin') return [200, w.bin, { 'X-Total-Count': String(w.bin.length) }]
+    if (path === '/in-use/check') {
+      const uuids = body.uuids as unknown as string[]
+      const used = uuids.filter((u) => u === uuid(1) || u === uuid(2)).map((u, i) => ({ uuid: u, by_uuid: u, display_name: String(w.assets.find((x) => x.uuid === u)?.display_name), client: 'aether', at: ago(i ? 90 : 1), fresh: !i }))
+      return [200, { known: w.kind !== 'big', truncated: false, used }]
+    }
+    if (path === '/ingest') {
+      if (!/\.(mp4|mov|mxf|mkv)$/i.test(String(body.filename))) return [415, { error: 'extension_not_accepted' }]
+      const id = uuid(70_000 + w.uploads.size)
+      w.uploads.set(id, { offset: 0, size: Number(body.size_bytes) })
+      return [201, { upload_id: id, offset: 0, size_bytes: body.size_bytes, state: 'receiving' }]
+    }
+    if (a === 'ingest') {
+      const u = w.uploads.get(b!)
+      if (!u) return [404, { error: 'upload_not_found' }]
+      if (method === 'DELETE') w.uploads.delete(b!)
+      return [200, { offset: u.offset, size_bytes: u.size, state: u.offset >= u.size ? 'accepted' : 'receiving' }]
+    }
     if (a === 'assets') {
       const found = w.assets.find((x) => x.uuid === b) ?? w.bin.find((x) => x.uuid === b)
       if (!found) return [404, { error: 'no such asset' }]
@@ -299,6 +396,7 @@ export function mockService(): Plugin {
         w.assets = w.assets.filter((x) => x !== found)
       } else if (c === 'purge') {
         w.assets = w.assets.filter((x) => x !== found)
+        w.bin = w.bin.filter((x) => x !== found)
         const kept = w.assets.some((x) => x.current_path === found.current_path)
         return [200, { media_removed: q.get('delete_file') === 'true' && !kept, warnings: kept ? ['file is still used'] : [] }]
       } else if (c === 'restore') {
@@ -306,6 +404,13 @@ export function mockService(): Plugin {
         w.assets.push({ ...found, deleted_at: undefined, virtual_folder: found.original_virtual_folder })
         send('assets_changed', { uuid: b })
       } else if (c === 'clear-verdict') found.retry_suppressed = false
+      else if (c === 'rename') found.display_name = body.display_name
+      else if (c === 'trim') Object.assign(found, body)
+      else if (c === 'subclip') {
+        const made = { ...found, ...body, uuid: uuid(80_000 + w.assets.length), parent_uuid: b }
+        w.assets.push(made)
+        return [201, made]
+      } else if (c === 'play') return [409, { error: 'file_missing' }]
       else if (!c && w.bin.includes(found)) return [404, { error: 'in the bin' }]
       return [200, c ? ok : found]
     }
@@ -360,6 +465,23 @@ export function mockService(): Plugin {
       return res.end(
         `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90"><defs><linearGradient id="s" x2="0" y2="1"><stop stop-color="hsl(${hue} 60% 25%)"/><stop offset="1" stop-color="hsl(${hue + 40} 70% 60%)"/></linearGradient></defs><path fill="url(#s)" d="M0 0h160v90H0z"/><circle cx="${30 + (hue % 100)}" cy="34" r="10" fill="#fff8" /><path fill="hsl(${hue} 40% 15%)" d="M0 70 40 44 72 66 104 38 160 72V90H0z"/></svg>`,
       )
+    }
+    const film = /^\/(assets\/[^/]+\/filmstrip|jobs\/[^/]+\/film)$/.exec(path)
+    if (film) {
+      const tiles = Array.from({ length: 40 }, (_, i) => `<path fill="hsl(${i * 9} 45% ${20 + (i % 5) * 8}%)" d="M${i * 16} 0h16v9h-16z"/>`)
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' })
+      return res.end(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 9" preserveAspectRatio="none">${tiles.join('')}</svg>`)
+    }
+    if (/^\/assets\/[^/]+\/waveform$/.test(path)) {
+      const loudness = Array.from({ length: 700 }, (_, i) => (i > 300 && i < 320 ? null : -23 + Math.sin(i * 1.7) * 2.2 + Math.sin(i * 0.37) * 2.6))
+      return reply(200, { version: 1, loudness_step_ms: 3000, loudness, peaks: [] })
+    }
+    const piece = /^\/ingest\/([^/]+)$/.exec(path)
+    if (piece && req.method === 'PUT') {
+      const u = w.uploads.get(piece[1]!)
+      if (!u) return reply(404, { error: 'upload_not_found' })
+      for await (const chunk of req) u.offset += (chunk as Buffer).length
+      return reply(200, { offset: u.offset, size_bytes: u.size, state: u.offset >= u.size ? 'accepted' : 'receiving' })
     }
     let text = ''
     for await (const chunk of req) text += chunk

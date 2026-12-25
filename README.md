@@ -183,7 +183,7 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `GET /api/v2/overview`: Room on the disks, how fast they fill, what the recycle bin holds, and the speed of the last 24 hours.
 - `GET /api/toolchain`: Probed status of `ffmpeg` and `ffprobe` binaries.
 - `GET /api/config`: Read current runtime configuration.
-- `PUT /api/config`: Update and reload configuration dynamically.
+- `PUT /api/config`: Change settings. Writes only the keys that change to `config.toml`, after a backup; see [Changing settings](#changing-settings).
 - `GET /api/diagnostics`: Export diagnostic package for troubleshooting.
 - `GET /api/v2/media-root`: This registry's identity and media root (`registry_id`, `target_folder`, `host`, `layout`, `marker_file`, `claimed`), so PlayOut can check that the folder it and CasparCG see carries this registry's `.playouttranscode-registry.json` marker. Token-protected.
 - `GET /api/db/overview`: Embedded database viewer and table row counts.
@@ -191,6 +191,22 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 ---
 
 ## Configuration (`config.toml`)
+
+### Changing settings
+
+On the settings page, or in `config.toml` with a text editor. The page (and
+`PUT /api/config`) changes only the values that differ: comments, order and keys
+it does not know stay. What you edited in the file since the service started
+stays too, and is in force after the next change made on the page. If the file
+cannot be read by then, the page says so and writes nothing.
+
+Before each change the old file is copied to `config.<date>-<time>.bak.toml` in
+the same folder, and the last five are kept. They hold the API token, as
+`config.toml` does, and have the same access rights.
+
+`[server]` and `[logging]` are read when the service starts: a change there,
+the token included, holds after a restart of the Windows service. `log_file`,
+the ffmpeg paths and `download_sha256` can be changed only in the file.
 
 ### Where the service keeps its data
 

@@ -292,7 +292,8 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
         ("POST", "/api/folders/trash".into(), json!({"folder_path": "/Old\nshows"}), true),
         ("POST", "/api/v2/folders/trash".into(), json!({"folder_path": "/Old"}), true),
         ("DELETE", format!("/api/assets/{id}/purge?delete_file=false&token=s3cret"), json!(null), true),
-        ("PUT", "/api/config".into(), json!({"ingestion": {"max_concurrency": 1}, "server": {"api_token": "s3cret"}}), true),
+        ("PUT", "/api/config".into(), json!({"server": {"api_token": "s3cret"}}), true),
+        ("PUT", "/api/config".into(), json!({"ingestion": {"max_concurrency": 1}, "server": {"password": "s3cret"}}), true),
     ];
     let mut statuses = Vec::new();
     for (method, path, body, confirm) in calls {
@@ -316,7 +317,7 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
             .collect::<String>()
     };
     for _ in 0..50 {
-        if audit().contains("/api/config") {
+        if audit().contains("ingestion.max_concurrency") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -326,7 +327,7 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(statuses, [200, 200, 428, 200, 404, 422, 200, 404, 200], "{text}");
+    assert_eq!(statuses, [200, 200, 428, 200, 404, 422, 200, 404, 422, 200], "{text}");
     let lines: Vec<serde_json::Value> = text
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
@@ -346,6 +347,7 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
             ("/api/folders/trash", 422),
             ("/api/v2/folders/trash", 200),
             (purge.as_str(), 404),
+            ("/api/config", 422),
             ("/api/config", 200),
         ]
     );
@@ -358,7 +360,8 @@ async fn every_change_is_in_the_audit_log_and_nothing_secret_is() {
     assert_eq!(detail(0), r#"virtual_folder="/Shows" color="red""#);
     assert_eq!(detail(1), "trim_in_ms=40 trim_out_ms=80");
     assert_eq!(detail(4), "delete_file=false");
-    assert!(detail(5).contains("ingestion.max_concurrency=1"), "{}", detail(5));
+    assert_eq!(detail(5), "");
+    assert!(detail(6).contains("ingestion.max_concurrency=1"), "{}", detail(6));
     // Destructive ones keep the message the README documents.
     assert_eq!(lines[0]["message"], "change");
     assert_eq!(lines[3]["message"], "destructive operation");

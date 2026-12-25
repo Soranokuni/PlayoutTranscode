@@ -1,3 +1,4 @@
+import { call } from '../api/call'
 import { ref, shallowRef, computed, inject, onMounted, onUnmounted, type InjectionKey } from 'vue'
 import {
   apiFetch,
@@ -89,7 +90,25 @@ export interface AssetRecord {
    */
   retry_suppressed?: boolean
   qc_report?: { passed: boolean; findings?: Finding[] }
-  analysis?: { thumb?: string; filmstrip?: string; waveform?: string; black?: Span[]; silence?: Span[]; freeze?: Span[] }
+  loudness?: { integrated_lufs?: number | null; true_peak_dbtp?: number | null; lra_lu?: number | null; mode?: string }
+  analysis?: {
+    thumb?: string
+    filmstrip?: string
+    waveform?: string
+    black?: Span[]
+    silence?: Span[]
+    freeze?: Span[]
+    suggested_in_ms?: number
+    suggested_out_ms?: number
+  }
+  fps_num?: number
+  fps_den?: number
+  /** The full-length clip a sub-clip was cut from. */
+  parent_uuid?: string
+  ingest_source?: string
+  /** Only in the recycle bin. */
+  deleted_at?: string
+  original_virtual_folder?: string
 }
 
 export interface HealthPayload {
@@ -202,6 +221,18 @@ export interface InputFolder {
   priority?: 'low' | 'normal' | 'high' | null
 }
 
+/** Why the service did not take the settings. */
+export interface ConfigRefusal {
+  errors: { key: string; code: string }[]
+  /** Changes that could keep whoever makes them out of the page. */
+  lockout: string[]
+}
+export class ConfigRefused extends Error {
+  constructor(message: string, public data: Partial<ConfigRefusal> = {}) {
+    super(message)
+  }
+}
+
 export interface ConfigPayload {
   paths: { watch_folder: string; target_folder: string; input_folders?: InputFolder[] }
   encoding: {
@@ -228,8 +259,22 @@ export interface ConfigPayload {
     max_attempts: number
     retry_delay_ms: number
     clean_source_after_success: boolean
+    include_extensions?: string[]
+    exclude_extensions?: string[]
+    upload_max_gb?: number
   }
-  logging: { level: string }
+  logging: { level: string; retain_days?: number }
+  server?: {
+    web_port: number
+    bind_address: string
+    allowed_origins?: string[]
+    allowed_hosts?: string[]
+    /** The key itself is never told. */
+    api_token_set?: boolean
+    /** Saved, but this run of the service still has the old ones. */
+    restart_needed?: boolean
+    running?: { web_port: number; bind_address: string }
+  }
   performance?: {
     profile: 'light' | 'normal' | 'full'
     /** Black, silence and freeze; `auto` is as the profile has it. */
@@ -636,7 +681,8 @@ export function useEventStream() {
 
   async function putConfig(body: Partial<ConfigPayload>) {
     // PUT /config requires X-Confirm-Destructive (T1-5).
-    await apiPut('/config', body, true)
+    const r = await call<ConfigRefusal>('/api/config', { method: 'PUT', body, confirmed: true })
+    if (!r.ok) throw new ConfigRefused(r.error, r.data)
     await fetchConfig()
     // The top bar reads folders and concurrency from `/watchfolder`, which
     // otherwise only refreshed on the 60 s static poll.
@@ -743,13 +789,15 @@ export function useEventStream() {
   async function purgeAsset(
     uuid: string,
     deleteFile: boolean,
+    /** Refused when somebody has taken it out of the bin meanwhile. */
+    onlyBinned = false,
   ): Promise<{ success: boolean; mediaRemoved: boolean; warnings: string[]; error?: string }> {
     try {
       const r = await apiFetchDestructive(
-        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false'),
+        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false') + (onlyBinned ? '&only_binned=true' : ''),
         { method: 'DELETE' },
       )
-      const parsed = await readJson<{ media_removed: boolean; warnings: string[] }>(r)
+      const parsed = await readJson<{ media_removed: boolean; warnings: string[]; cleanup_failures: string[] }>(r)
       if (!r.ok) {
         return {
           success: false,
@@ -761,7 +809,7 @@ export function useEventStream() {
       return {
         success: true,
         mediaRemoved: !!parsed.media_removed,
-        warnings: parsed.warnings ?? [],
+        warnings: [...(parsed.cleanup_failures ?? []), ...(parsed.warnings ?? [])],
       }
     } catch (e) {
       console.error('[useEventStream] purgeAsset failed:', e)
@@ -1055,6 +1103,7 @@ export function useEventStream() {
     }
   }
 
+  let asleep = false
   function connectSSE() {
     if (isAuthRequired()) return
     if (sseConnection) sseConnection.close()
@@ -1089,8 +1138,9 @@ export function useEventStream() {
     sseConnection.addEventListener('air_guard', () => {
       void fetchServiceStatus()
     })
-    // Somebody paused or resumed the queue.
+    // Somebody paused or resumed the queue, or moved a job in it.
     sseConnection.addEventListener('queue', () => {
+      queueChanges.value++
       void fetchServiceStatus()
     })
     // Another tab (or this one) dismissed job records.
@@ -1187,7 +1237,6 @@ export function useEventStream() {
   /** A glance at another window must not cost a new connection and the library. */
   const SLEEP_AFTER_MS = 10_000
   let sleepTimer = 0
-  let asleep = false
 
   /** A page nobody sees does nothing: the stream alone brings four updates a
    *  second for every running file. */
@@ -1202,10 +1251,11 @@ export function useEventStream() {
       }, SLEEP_AFTER_MS)
     } else if (!isAuthRequired()) {
       // `connected` fetches everything again after the stream was closed.
-      if (asleep) connectSSE()
+      const slept = asleep
+      asleep = false
+      if (slept) connectSSE()
       else void fetchLive()
       if (logPollingEnabled) void fetchLogs()
-      asleep = false
     }
     schedulePolling()
   }
@@ -1238,6 +1288,8 @@ export function useEventStream() {
     return r
   }
 
+  /** Counts what the order may have changed by, without a job having changed. */
+  const queueChanges = ref(0)
   /** The waiting jobs as they will start. */
   async function fetchQueueOrder(): Promise<string[] | null> {
     return (await apiGet<{ order: string[] }>('/queue'))?.order ?? null
@@ -1359,6 +1411,7 @@ export function useEventStream() {
     setCatchUp,
     setQueuePaused,
     fetchQueueOrder,
+    queueChanges,
     setJobPriority,
     waitForStopped,
     downloadFFmpeg,

@@ -67,12 +67,12 @@
         :options="AUTO.map((value) => ({ value, label: t(`extras.previews.${value}`) }))"
       />
     </div>
-    <div v-if="old && guard?.on_air === null && (old.asked || old.waiting_for === 'start')" class="old" role="status">
+    <div v-if="old && (old.backlog || old.asked)" class="old" role="status">
       <p class="note">
-        {{ t('extras.old', { n: old.backlog }) }} {{ t('extras.oldWait') }}
-        <b class="warn-text">{{ t('extras.oldDisk') }}</b>
+        {{ t('extras.old', { n: old.backlog }) }} {{ t(old.waiting_for ? `extras.wait.${old.waiting_for}` : 'extras.oldRuns') }}
+        <b v-if="mine" class="warn-text">{{ t('extras.oldDisk') }}</b>
       </p>
-      <button type="button" class="btn" :disabled="serviceBusy" @click="catchUp(!old.asked)">
+      <button v-if="mine" type="button" class="btn" :disabled="serviceBusy" @click="catchUp(!old.asked)">
         {{ t(old.asked ? 'common.stop' : 'common.start') }}
       </button>
     </div>
@@ -103,6 +103,8 @@ const { serviceStatus } = useStream()
 const { serviceBusy, catchUp } = useActions()
 const guard = computed(() => serviceStatus.value?.air_guard)
 const old = computed(() => serviceStatus.value?.previews)
+/** Nobody else says when it is a good time: no Aether has ever reported here. */
+const mine = computed(() => guard.value?.on_air === null && (old.value?.asked || old.value?.waiting_for === 'start'))
 
 const speeds = computed(() =>
   (['light', 'normal', 'full'] as const).map((value) => ({ value, label: t(`speed.${value}`) })),

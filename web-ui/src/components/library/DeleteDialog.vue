@@ -1,0 +1,244 @@
+<template>
+  <ConfirmDialog
+    :open="asked !== null"
+    :title="title"
+    :body="body"
+    :detail="detail"
+    :confirm-label="t(asked?.kind === 'trash' ? 'lib.remove' : asked?.kind === 'purge' ? 'lib.askPurgeOk' : 'bin.emptyOk')"
+    :busy="working"
+    @cancel="cancel"
+    @confirm="confirm"
+  >
+    <template #extra>
+      <p v-if="use === null" class="muted" role="status">{{ t('use.asking') }}</p>
+      <template v-else-if="use.used.length">
+        <p class="warn-text">
+          <b>{{ t('use.used', { n: usedCount }) }}</b>
+        </p>
+        <ul class="small">
+          <li v-for="u in use.used.slice(0, 5)" :key="`${u.uuid} ${u.client}`">
+            {{ nameOf(u) }}: {{ u.fresh ? t('use.now') : t('use.before', { at: when(u.at) }) }}
+          </li>
+        </ul>
+        <p v-if="use.used.length > 5" class="small muted">{{ t('use.more', { n: use.used.length - 5 }) }}</p>
+      </template>
+      <p v-else-if="!use.known" class="warn-text">{{ t('use.unknown') }}</p>
+      <p v-else-if="use.truncated" class="warn-text">{{ t('use.truncated') }}</p>
+      <p v-else class="muted">{{ t('use.free') }}</p>
+
+      <label v-if="asked?.kind === 'purge'" class="also">
+        <input v-model="alsoFile" type="checkbox" />
+        <span>
+          {{ t('lib.alsoFile') }}
+          <em v-if="asked.clips[0]!.shared">{{ t('lib.fileKept', { n: asked.clips[0]!.shared }) }}</em>
+        </span>
+      </label>
+      <p v-if="asked?.kind === 'purge'" class="mono small muted file">{{ asked.clips[0]!.path }}</p>
+      <ul v-if="asked?.kind === 'empty'" class="small muted names">
+        <li v-for="c in asked.clips" :key="c.uuid" class="cut" :title="c.name">{{ c.name }}</li>
+      </ul>
+      <p v-if="working && asked?.kind === 'empty'" class="num" role="status">{{ t('bin.emptying', { n: done, all: asked.clips.length }) }}</p>
+    </template>
+  </ConfirmDialog>
+</template>
+
+<script setup lang="ts">
+/**
+ * Asks before a clip goes to the bin or away for good, and says whether Aether
+ * has it in a rundown. What is asked about is kept as it was seen: the list
+ * behind goes on changing, and nothing else is ever deleted.
+ */
+import { computed, ref } from 'vue'
+import ConfirmDialog from '../ConfirmDialog.vue'
+import { call } from '../../api/call'
+import { t } from '../../i18n'
+import { clipName } from '../../lib/clips'
+import { bytes, when } from '../../lib/format'
+import { toast } from '../../lib/toast'
+import { useStream, type AssetRecord } from '../../composables/useEventStream'
+
+type Kind = 'trash' | 'purge' | 'empty'
+interface Doomed {
+  uuid: string
+  name: string
+  path: string
+  binned: boolean
+  /** How many other entries, such as sub-clips, play the same file. */
+  shared: number
+}
+interface InUse {
+  known: boolean
+  truncated: boolean
+  used: { uuid: string; by_uuid: string; display_name: string; client: string; at: string; fresh: boolean }[]
+}
+
+const props = defineProps<{ bin: AssetRecord[] }>()
+const emit = defineEmits<{ done: [] }>()
+const { assets, trashAsset, purgeAsset, refreshAsset } = useStream()
+
+const asked = ref<{ kind: Kind; clips: Doomed[]; bytes: number | null } | null>(null)
+const alsoFile = ref(false)
+const use = ref<InUse | null>(null)
+const working = ref(false)
+const done = ref(0)
+
+function ask(kind: Kind, clips: AssetRecord[]) {
+  // An open question never turns into another one under the pointer.
+  if (!clips.length || asked.value) return
+  const going = new Set(clips.map((c) => c.uuid))
+  const others = [...assets.value, ...props.bin].filter((x) => !going.has(x.uuid))
+  // Off each time: the choice that can be undone is the one a stray Return finds.
+  alsoFile.value = false
+  done.value = 0
+  asked.value = {
+    kind,
+    bytes: null,
+    clips: clips.map((c) => ({
+      uuid: c.uuid,
+      name: clipName(c),
+      path: c.current_path,
+      binned: !!c.deleted_at,
+      shared: c.current_path ? others.filter((x) => x.current_path === c.current_path).length : 0,
+    })),
+  }
+  void lookUp(asked.value)
+  if (kind === 'empty') void weigh(asked.value)
+}
+
+/** The folders may take seconds to answer, so the size comes when it comes. */
+async function weigh(about: NonNullable<typeof asked.value>) {
+  const r = await call<{ bin: { assets: number; bytes: number | null } }>('/api/v2/overview')
+  if (r.data.bin?.assets === about.clips.length) about.bytes = r.data.bin.bytes
+}
+/** The service takes this many in one question. */
+const MOST = 5000
+
+async function lookUp(about: NonNullable<typeof asked.value>) {
+  use.value = null
+  const r = await call<InUse>('/api/v2/in-use/check', {
+    method: 'POST',
+    body: { uuids: about.clips.slice(0, MOST).map((c) => c.uuid) },
+  })
+  if (asked.value !== about) return
+  // No answer is not a no.
+  use.value = { known: r.data.known === true, truncated: r.data.truncated === true || about.clips.length > MOST, used: r.data.used ?? [] }
+}
+
+/** A sub-clip of the same file is called by its own name. */
+const nameOf = (u: InUse['used'][number]) =>
+  (u.by_uuid === u.uuid && asked.value?.clips.find((c) => c.uuid === u.uuid)?.name) || u.display_name
+const usedCount = computed(() => new Set(use.value?.used.map((u) => u.uuid)).size)
+const title = computed(() => {
+  const a = asked.value
+  if (!a) return ''
+  if (a.kind === 'empty') return t('bin.ask', { n: a.clips.length })
+  return t(a.kind === 'purge' ? 'lib.askPurge' : 'lib.askTrash', { name: a.clips[0]!.name })
+})
+const body = computed(() => {
+  const a = asked.value
+  if (a?.kind === 'empty') return a.bytes === null ? t('bin.askBody') : t('bin.askBodySize', { size: bytes(a.bytes) })
+  return t(a?.kind === 'purge' ? 'lib.askPurgeBody' : 'lib.askTrashBody')
+})
+const detail = computed(() => {
+  const a = asked.value
+  if (a?.kind === 'trash') return t('lib.askTrashDetail')
+  if (a?.kind === 'purge') return a.clips[0]!.shared ? t('lib.askPurgeShared') : undefined
+  return t('bin.askDetail')
+})
+
+function cancel() {
+  // Emptying stops after the clip it is at.
+  stopped = true
+  if (!working.value) asked.value = null
+}
+let stopped = false
+
+async function confirm() {
+  const a = asked.value
+  if (!a || working.value) return
+  working.value = true
+  stopped = false
+  try {
+    if (a.kind === 'trash') await trash(a.clips[0]!)
+    else if (a.kind === 'purge') await purge(a.clips[0]!, alsoFile.value)
+    else await empty(a.clips)
+  } finally {
+    working.value = false
+    asked.value = null
+    emit('done')
+  }
+}
+
+async function trash(c: Doomed) {
+  const r = await trashAsset(c.uuid)
+  if (!r.success) return void toast('error', t('common.failed'), r.error)
+  toast('success', t('lib.trashed'), c.name)
+  await refreshAsset(c.uuid)
+}
+
+async function purge(c: Doomed, withFile: boolean) {
+  const r = await purgeAsset(c.uuid, withFile, c.binned)
+  if (r.error === 'not_in_bin') return void toast('warning', t('bin.spared'), c.name)
+  if (!r.success) return void toast('error', t('common.failed'), r.error)
+  // Never a plain "deleted" for a file that is still there.
+  if (withFile && !r.mediaRemoved) toast('warning', t('lib.purgedKept'), r.warnings[0] || t('lib.purgedKeptWhy'))
+  else toast('success', t(r.mediaRemoved ? 'lib.purgedFile' : 'lib.purged'), c.name)
+  await refreshAsset(c.uuid)
+}
+
+/** One by one, by name: whatever went into the bin meanwhile stays there. */
+async function empty(clips: Doomed[]) {
+  let why = ''
+  /** The last one that uses a file takes it along. */
+  const kept = new Map<string, string>()
+  let spared = 0
+  for (const c of clips) {
+    if (stopped) break
+    const r = await purgeAsset(c.uuid, true, true)
+    if (r.error === 'not_in_bin') spared++
+    else if (!r.success) why = r.error ?? t('common.noAnswer')
+    else {
+      done.value++
+      if (r.mediaRemoved) kept.delete(c.path)
+      else if (r.warnings.length) kept.set(c.path, r.warnings[0]!)
+    }
+  }
+  if (spared) toast('warning', t('bin.spared'), t('bin.sparedCount', { n: spared }))
+  // Never a plain "deleted" for files that are still there.
+  if (kept.size) toast('warning', t('bin.kept', { n: kept.size }), [...kept.values()][0])
+  if (done.value) toast(why ? 'warning' : 'success', t('bin.emptied', { n: done.value }), why || undefined)
+  else if (why) toast('error', t('common.failed'), why)
+}
+
+defineExpose({ ask })
+</script>
+
+<style scoped>
+ul {
+  margin: var(--space-1) 0 0 var(--space-4);
+}
+.names {
+  max-height: 140px;
+  margin-top: var(--space-2);
+  overflow: auto;
+}
+.also {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  cursor: pointer;
+}
+.also input {
+  margin-top: 4px;
+}
+.also em {
+  display: block;
+  color: var(--text-secondary);
+  font-style: normal;
+}
+.file {
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
+}
+</style>

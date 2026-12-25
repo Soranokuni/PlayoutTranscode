@@ -1,3 +1,5 @@
+import { nextTick } from 'vue'
+
 const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [href], [tabindex]:not([tabindex="-1"])'
 
@@ -16,6 +18,20 @@ export function keepFocusInside(e: KeyboardEvent, panel: HTMLElement) {
     e.preventDefault()
     first.focus()
   }
+}
+
+/**
+ * For a button that goes away or grey with the work it does: the focus comes
+ * back to it, or to what is near, and not to the top of the page.
+ */
+export async function stayNear(work: () => unknown, near: () => HTMLElement | null | undefined) {
+  const from = document.activeElement
+  await work()
+  await nextTick()
+  await nextTick()
+  if (document.activeElement && document.activeElement !== document.body) return
+  if (from instanceof HTMLElement && from !== document.body && usable(from)) from.focus()
+  else near()?.focus({ preventScroll: true })
 }
 
 /** Where the focus goes when the control that had it is off the page. */
@@ -39,6 +55,9 @@ export function placeOf(el: Element | null): Place | null {
   const controls = (of: HTMLElement) => [...of.querySelectorAll<HTMLElement>(FOCUSABLE)]
   const id = row?.dataset.row
   const at = row ? rows().indexOf(row) : -1
+  /** Those before it, the nearest first: where a button with no row was. */
+  const all = scope ? controls(scope) : []
+  const before = row ? [] : all.slice(0, Math.max(0, all.indexOf(el))).reverse()
   const nth = row ? Math.max(0, controls(row).indexOf(el)) : 0
   return {
     restore() {
@@ -49,10 +68,10 @@ export function placeOf(el: Element | null): Place | null {
       const now = rows()
       const same = now.find((r) => r.dataset.row === id)
       // Still there and busy: it is about to be free again.
-      if (el.isConnected && same) return false
+      if (el.isConnected && (same || !row)) return false
       const next = id === undefined ? undefined : (same ?? now[Math.min(at, now.length - 1)])
-      const all = next ? controls(next) : []
-      const target = all[Math.min(nth, all.length - 1)] ?? scope
+      const those = next ? controls(next) : []
+      const target = those[Math.min(nth, those.length - 1)] ?? before.find(usable) ?? scope
       if (!target?.isConnected) return true
       if (target === scope) scope.tabIndex = -1
       target.focus({ preventScroll: true })

@@ -13,7 +13,7 @@
       </template>
       <p :class="['small', low ? 'warn-text' : 'muted']">{{ text }}</p>
       <p v-if="input" class="muted small">{{ input }}</p>
-      <button class="btn btn--sm" @click="go('settings', 'database')">{{ t('fix.space') }}</button>
+      <button class="btn btn--sm" @click="go('library', 'bin')">{{ t('fix.space') }}</button>
     </template>
   </section>
 </template>

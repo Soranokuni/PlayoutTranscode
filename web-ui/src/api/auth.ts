@@ -75,8 +75,16 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   const res = await fetch(path, { ...init, headers })
   // 429 is the same answer after too many wrong tokens from this computer. An
   // answer to a token that has been replaced meanwhile says nothing.
-  if ((res.status === 401 || res.status === 429) && sent === token) setAuthRequired(true)
+  if (sent === token && (res.status === 401 || (res.status === 429 && !(await tooManyUploads(res))))) {
+    setAuthRequired(true)
+  }
   return res
+}
+
+/** The one 429 that is not about the token. */
+async function tooManyUploads(res: Response): Promise<boolean> {
+  const said = (await res.clone().json().catch(() => null)) as { error?: string } | null
+  return said?.error === 'too_many_uploads'
 }
 
 /**

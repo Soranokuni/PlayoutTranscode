@@ -27,7 +27,7 @@ fn default_target() -> String {
     String::new()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_web_port")]
     pub web_port: u16,
@@ -374,6 +374,48 @@ fn check_api_token(api_token: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_allowed_origin(origin: &str) -> Result<(), String> {
+    if !origin.starts_with("http://") && !origin.starts_with("https://") {
+        return Err(format!(
+            "server.allowed_origins entry '{}' must be a full origin, e.g. http://localhost:5173",
+            origin
+        ));
+    }
+    if origin.ends_with('/') || origin.matches('/').count() != 2 {
+        return Err(format!(
+            "server.allowed_origins entry '{}' must be scheme://host[:port] with no path",
+            origin
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_allowed_host(host: &str) -> Result<(), String> {
+    let plain = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !plain {
+        return Err(format!(
+            "server.allowed_hosts entry '{}' must be a plain host name, e.g. media-pc.lan \
+             (no http://, port, path or wildcard)",
+            host
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_log_level(level: &str) -> Result<(), String> {
+    let valid_levels = ["error", "warn", "info", "debug", "trace"];
+    if !valid_levels.contains(&level.trim().to_lowercase().as_str()) {
+        return Err(format!(
+            "Invalid logging.level '{}'. Valid: {:?}",
+            level, valid_levels
+        ));
+    }
+    Ok(())
+}
+
 fn default_web_port() -> u16 {
     4353
 }
@@ -662,7 +704,7 @@ impl Default for IngestionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -1678,31 +1720,10 @@ impl AppConfig {
             check_api_token(&self.server.api_token)?;
         }
         for origin in &self.server.allowed_origins {
-            if !origin.starts_with("http://") && !origin.starts_with("https://") {
-                return Err(format!(
-                    "server.allowed_origins entry '{}' must be a full origin, e.g. http://localhost:5173",
-                    origin
-                ));
-            }
-            if origin.ends_with('/') || origin.matches('/').count() != 2 {
-                return Err(format!(
-                    "server.allowed_origins entry '{}' must be scheme://host[:port] with no path",
-                    origin
-                ));
-            }
+            check_allowed_origin(origin)?;
         }
         for host in &self.server.allowed_hosts {
-            let plain = !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-            if !plain {
-                return Err(format!(
-                    "server.allowed_hosts entry '{}' must be a plain host name, e.g. media-pc.lan \
-                     (no http://, port, path or wildcard)",
-                    host
-                ));
-            }
+            check_allowed_host(host)?;
         }
         if self.paths.watch_folder.trim().is_empty() {
             return Err("Watch folder is not configured".into());
@@ -1840,13 +1861,7 @@ impl AppConfig {
             return Err("server.web_port must not be 0".into());
         }
 
-        let valid_levels = ["error", "warn", "info", "debug", "trace"];
-        if !valid_levels.contains(&self.logging.level.trim().to_lowercase().as_str()) {
-            return Err(format!(
-                "Invalid logging.level '{}'. Valid: {:?}",
-                self.logging.level, valid_levels
-            ));
-        }
+        check_log_level(&self.logging.level)?;
 
         if self.ingestion.max_concurrency == 0 {
             return Err("max_concurrency must be at least 1".into());

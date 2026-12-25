@@ -152,7 +152,7 @@
               <td>{{ j.profile }}</td>
               <td class="nowrap">
                 <span :class="['chip', JOB_TONE[j.state]]">{{ jobState(j.state) }}</span>
-                <span class="small num"> {{ Math.round(j.progress) }}%</span>
+                <span class="small num">&nbsp;{{ Math.round(j.progress) }}%</span>
               </td>
               <td>
                 {{ named('phase', j.phase) }}
@@ -499,6 +499,10 @@ const openJob = (id: string) =>
         [t('db.fOutput'), s.output_path || '—'],
         [t('db.fStep'), `${jobState(s.state)}, ${named('phase', s.phase)}, ${stage(s.current_stage)}`],
         [t('db.colAttempts'), `${s.attempt} / ${s.max_attempts}`],
+        [t('db.colProfile'), s.profile],
+        [t('db.fProgress'), `${Math.round(s.progress)}%`],
+        [t('db.colWhen'), [when(s.created_at), s.duration_secs > 0 && clock(s.duration_secs * 1000)].filter(Boolean).join(', ') || '—'],
+        [t('db.colSpeed'), [s.encode_fps > 0 && `${number(s.encode_fps, 1)} fps`, s.encode_speed && speed(s.encode_speed), s.encode_bitrate].filter(Boolean).join(', ') || '—'],
         [t('db.fCategory'), s.error_category || '—'],
         [t('db.fWorker'), s.worker_id || t('db.unassigned')],
       ],

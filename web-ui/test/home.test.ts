@@ -84,7 +84,7 @@ it('leads from the clips that are gone to the library that shows only them', asy
   expect(trouble()[0]!.textContent).toContain('Λείπουν 2 έτοιμα αρχεία')
   button('Δες τα: clip 2, clip 3').click()
   await settle()
-  expect(document.querySelectorAll('tbody tr').length).toBe(2)
+  expect(document.querySelectorAll('[data-clip]').length).toBe(2)
 })
 
 it('writes the room on the disk, and nothing it does not know', async () => {

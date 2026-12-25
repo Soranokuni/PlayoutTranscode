@@ -323,8 +323,9 @@ pub(crate) async fn post_play(State(state): State<ServerState>, AssetId(uuid): A
         let body = serde_json::json!({ "success": false, "error": "file_missing" });
         return (StatusCode::CONFLICT, Json(body)).into_response();
     }
-    let token = state.config.lock().server.api_token.clone();
-    let ticket = state.players.tickets.issue(uuid, &token, Instant::now());
+    // The one `require_token` asks for, not one that was saved for the next start.
+    let token = &state.running.server.api_token;
+    let ticket = state.players.tickets.issue(uuid, token, Instant::now());
     let body = serde_json::json!({
         "url": format!("{ROUTE}{ticket}"),
         "expires_at": (chrono::Utc::now() + IDLE).to_rfc3339(),
@@ -363,8 +364,8 @@ async fn play(
 ) -> Response {
     let players = &state.players;
     let not_found = || (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "ticket_not_found" }))).into_response();
-    let token = state.config.lock().server.api_token.clone();
-    let Some(uuid) = players.tickets.asset(ticket, &token, Instant::now()) else {
+    let token = &state.running.server.api_token;
+    let Some(uuid) = players.tickets.asset(ticket, token, Instant::now()) else {
         let over = peer.and_then(|p| Some((p, players.wrong.record(p.ip(), Instant::now())?)));
         let Some((peer, (wait, first))) = over else { return not_found() };
         if first {

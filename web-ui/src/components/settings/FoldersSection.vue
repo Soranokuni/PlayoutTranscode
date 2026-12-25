@@ -55,6 +55,11 @@
       <NumberField v-model="form.max_attempts" :label="t('files.attempts')" :min="1" :max="10" />
       <NumberField v-model="form.retry_delay_ms" :label="t('files.delay')" :min="0" :max="60000" :step="500" />
     </div>
+    <div class="grid more">
+      <TextField v-model="form.include" :label="t('files.include')" :hint="t('files.includeHint')" />
+      <TextField v-model="form.exclude" :label="t('files.exclude')" />
+      <NumberField v-model="form.upload_max_gb" :label="t('files.uploadMax')" :min="1" :max="10000" />
+    </div>
     <CheckField v-model="form.auto_retry" :label="t('files.autoRetry')" :hint="t('files.autoRetryHint')" />
     <CheckField v-model="form.clean_source" :label="t('files.clean')" :hint="t('files.cleanHint')" />
   </div>
@@ -65,6 +70,7 @@ import { computed } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import CheckField from '../ui/CheckField.vue'
 import NumberField from '../ui/NumberField.vue'
+import TextField from '../ui/TextField.vue'
 import PathFields from './PathFields.vue'
 import { t } from '../../i18n'
 import { CONTENT_TYPES } from '../../lib/contentTypes'
@@ -97,6 +103,9 @@ function add() {
   .rule .path {
     grid-column: 1 / -1;
   }
+}
+.more {
+  margin-top: var(--space-3);
 }
 .add {
   margin-top: var(--space-3);

@@ -9,10 +9,10 @@
           <AppIcon name="play" :size="14" />{{ t('common.start') }}
         </button>
         <template v-else>
-          <button class="btn btn--sm" :disabled="serviceBusy" @click="askRestart">
+          <button class="btn btn--sm" :disabled="serviceBusy || moving" @click="askRestart">
             <AppIcon name="refresh" :size="14" />{{ t('notice.restartNow') }}
           </button>
-          <button class="btn btn--sm" :disabled="serviceBusy" @click="askStop">
+          <button class="btn btn--sm" :disabled="serviceBusy || moving" @click="askStop">
             <AppIcon name="stop" :size="14" />{{ t('common.stop') }}
           </button>
         </template>
@@ -42,10 +42,12 @@
       </dd>
     </dl>
   </div>
+  <ServerCard />
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import ServerCard from './ServerCard.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import { isKey, t } from '../../i18n'
 import { toolVersion, uptime } from '../../lib/format'
@@ -61,6 +63,8 @@ const found = computed(() => toolchain.value.ffmpeg_found && toolchain.value.ffp
 const stopped = computed(() =>
   serviceStatus.value ? serviceStatus.value.state === 'stopped' : !serviceRunning.value,
 )
+/** Between the two there is nothing to press. */
+const moving = computed(() => ['starting', 'stopping'].includes(serviceStatus.value?.state ?? ''))
 const state = computed(() => {
   const key = `service.${serviceStatus.value?.state ?? (serviceRunning.value ? 'running' : 'stopped')}`
   return isKey(key) ? t(key) : (serviceStatus.value?.state ?? '')

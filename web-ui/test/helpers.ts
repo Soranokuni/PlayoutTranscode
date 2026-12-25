@@ -1,5 +1,6 @@
 import { createApp, nextTick, type App as VueApp } from 'vue'
 import { afterEach, vi } from 'vitest'
+import { setView } from '../src/lib/view'
 
 export type Reply = { status?: number; body?: unknown; headers?: Record<string, string> }
 export type Routes = Record<string, unknown | ((init: RequestInit, url: URL) => Reply | Promise<Reply>)>
@@ -125,6 +126,7 @@ afterEach(() => {
   location.hash = ''
   window.dispatchEvent(new Event('hashchange'))
   localStorage.clear()
+  setView('cards')
   sessionStorage.clear()
   vi.unstubAllGlobals()
 })

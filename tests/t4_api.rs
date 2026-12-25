@@ -590,19 +590,19 @@ async fn nothing_outside_the_media_folder_can_be_played() {
 }
 
 #[tokio::test]
-async fn another_token_ends_every_ticket() {
+async fn another_token_ends_every_ticket_at_the_next_start() {
     use tower::ServiceExt;
     let s = spawn_test_server().await;
     let (uuid, _) = media(&s, "a.mp4", b"abc").await;
     let deps = deps_for(&s, |c| c.server.api_token = TOKEN.into());
     let config = deps.config.clone();
     let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps);
-    let send = |method: &str, path: String| {
+    let send = |router: &axum::Router, token: &str, method: &str, path: String| {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{}", s.port))
-            .header("x-api-token", TOKEN)
+            .header("x-api-token", token)
             .body(axum::body::Body::empty())
             .unwrap();
         let router = router.clone();
@@ -613,12 +613,22 @@ async fn another_token_ends_every_ticket() {
             (status, serde_json::from_slice::<Value>(&body).unwrap_or_default())
         }
     };
-    let (status, v) = send("POST", format!("/api/v2/assets/{uuid}/play")).await;
+    let play = format!("/api/v2/assets/{uuid}/play");
+    let (status, v) = send(&router, TOKEN, "POST", play.clone()).await;
     assert_eq!(status, 201);
     let url = v["url"].as_str().unwrap().to_string();
-    assert_eq!(send("GET", url.clone()).await.0, 200);
-    config.lock().server.api_token = "another-token-abcdefghijklmnopqrstuvwxyz01".into();
-    assert_eq!(send("GET", url).await.0, 404);
+    assert_eq!(send(&router, TOKEN, "GET", url.clone()).await.0, 200);
+    // Saved only: until the restart the old token is the one that holds, for the
+    // tickets as for everything else.
+    let another = "another-token-abcdefghijklmnopqrstuvwxyz01";
+    config.lock().server.api_token = another.into();
+    assert_eq!(send(&router, TOKEN, "GET", url.clone()).await.0, 200);
+    assert_eq!(send(&router, another, "POST", play.clone()).await.0, 401);
+
+    let deps = deps_for(&s, |c| c.server.api_token = another.into());
+    let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps);
+    assert_eq!(send(&router, another, "GET", url).await.0, 404);
+    assert_eq!(send(&router, another, "POST", play).await.0, 201);
 }
 
 #[tokio::test]
@@ -747,6 +757,37 @@ async fn a_file_can_be_renamed_binned_and_purged_while_it_plays() {
 }
 
 /// Everything this test binary logs, from the first call on.
+/// Emptying the bin takes a while, and somebody may take a clip back meanwhile.
+#[tokio::test]
+async fn a_clip_that_was_restored_is_not_purged_with_the_bin() {
+    let s = spawn_test_server().await;
+    let confirm = [("X-Confirm-Destructive", "yes")];
+    let (back, kept) = media(&s, "back.mp4", b"back").await;
+    let (gone, lost) = media(&s, "gone.mp4", b"gone").await;
+    for uuid in [&back, &gone] {
+        assert_eq!(call(&s, Method::POST, &format!("/api/assets/{uuid}/trash"), &[], None).await.status(), 200);
+    }
+    assert_eq!(call(&s, Method::POST, &format!("/api/assets/{back}/restore"), &[], None).await.status(), 200);
+
+    let purge = |uuid: &str| format!("/api/assets/{uuid}/purge?delete_file=true&only_binned=true");
+    let r = call(&s, Method::DELETE, &purge(&back), &confirm, None).await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(json_of(r).await["error"], "not_in_bin");
+    assert!(kept.exists());
+    assert_eq!(s.get(&format!("/api/assets/{back}")).await.status(), 200);
+
+    let r = call(&s, Method::DELETE, &purge(&gone), &confirm, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(json_of(r).await["media_removed"], true);
+    assert!(!lost.exists());
+    assert_eq!(call(&s, Method::DELETE, &purge(&gone), &confirm, None).await.status(), 404);
+
+    // What cannot be read is not taken for "no condition".
+    let odd = format!("/api/assets/{back}/purge?delete_file=true&only_binned=1");
+    assert_eq!(call(&s, Method::DELETE, &odd, &confirm, None).await.status(), 400);
+    assert!(kept.exists());
+}
+
 fn log() -> &'static parking_lot::Mutex<Vec<u8>> {
     static LOG: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
     static ONCE: std::sync::Once = std::sync::Once::new();

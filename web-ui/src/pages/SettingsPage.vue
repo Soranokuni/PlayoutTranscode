@@ -1,6 +1,6 @@
 <template>
   <div class="settings">
-    <nav :aria-label="t('settings.title')">
+    <nav :aria-label="t('settings.title')" @keydown="onArrow">
       <template v-for="group in GROUPS" :key="group.ids[0]">
         <p v-if="group.head">{{ t(group.head) }}</p>
         <button
@@ -27,15 +27,26 @@
       </span>
       <span class="push" />
       <button v-if="dirty" class="btn btn--ghost" :disabled="saving" @click="stay(discard)">{{ t('settings.discard') }}</button>
-      <button class="btn btn--primary" :disabled="saving || !dirty" :title="t('settings.saveKey')" @click="stay(save)">
+      <button ref="saveButton" class="btn btn--primary" :disabled="saving || !dirty" :title="t('settings.saveKey')" @click="stay(() => save())">
         <AppIcon name="save" />{{ t(saving ? 'settings.saving' : 'settings.save') }}
       </button>
     </footer>
+    <ConfirmDialog
+      :open="!!lockout"
+      :title="t('server.ask')"
+      :body="askBody"
+      :detail="t('server.askDetail')"
+      :confirm-label="t('server.askOk')"
+      :busy="saving"
+      @confirm="stay(() => save(true))"
+      @cancel="stay(() => (lockout = null))"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import AppIcon from '../components/ui/AppIcon.vue'
 import FoldersSection from '../components/settings/FoldersSection.vue'
 import LogSection from '../components/settings/LogSection.vue'
@@ -43,12 +54,13 @@ import LookSection from '../components/settings/LookSection.vue'
 import QualitySection from '../components/settings/QualitySection.vue'
 import ServiceSection from '../components/settings/ServiceSection.vue'
 import { t } from '../i18n'
+import { stayNear } from '../lib/focus'
 import type { SettingsSection } from '../lib/route'
 import { useConfigForm } from '../composables/useConfigForm'
 import { useStream } from '../composables/useEventStream'
 
 const props = defineProps<{ section: SettingsSection }>()
-defineEmits<{ open: [section: SettingsSection] }>()
+const emit = defineEmits<{ open: [section: SettingsSection] }>()
 
 const GROUPS: { head?: 'settings.technical'; ids: SettingsSection[] }[] = [
   { ids: ['folders', 'quality', 'service', 'look'] },
@@ -65,23 +77,40 @@ const PARTS = {
 }
 
 const { fetchConfig } = useStream()
-const { dirty, saving, saveError, save, discard } = useConfigForm()
-const isForm = computed(() => props.section === 'folders' || props.section === 'quality')
+const { form, dirty, saving, saveError, lockout, nextAddress, save, discard } = useConfigForm()
+const isForm = computed(() => ['folders', 'quality', 'service'].includes(props.section))
+const askBody = computed(() => {
+  const what = lockout.value ?? []
+  return [
+    what.some((x) => x === 'web_port' || x === 'bind_address') && t('server.askAddress', { url: nextAddress.value }),
+    what.includes('api_token') && t(form.value.api_token ? 'server.askKey' : 'server.askNoKey'),
+    what.includes('allowed_hosts') && t('server.askHosts'),
+  ].filter(Boolean).join(' ')
+})
 
 const body = ref<HTMLElement | null>(null)
 watch(() => props.section, () => body.value?.scrollTo(0, 0))
 
 /** Both buttons go away when they have done their work, and the focus with them. */
-async function stay(work: () => unknown) {
-  await work()
-  await nextTick()
-  if (!document.activeElement || document.activeElement === document.body) body.value?.focus({ preventScroll: true })
+const stay = (work: () => unknown) => stayNear(work, () => (saveButton.value?.disabled === false ? saveButton.value : body.value))
+const saveButton = ref<HTMLButtonElement | null>(null)
+
+/** Up and down go through the list, as the arrows of the bar above do. */
+function onArrow(e: KeyboardEvent) {
+  const ids = GROUPS.flatMap((g) => g.ids)
+  const at = ids.indexOf(props.section)
+  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: -1 }[e.key]
+  if (to === undefined) return
+  e.preventDefault()
+  const next = (to + ids.length) % ids.length
+  emit('open', ids[next]!)
+  ;(e.currentTarget as HTMLElement).querySelectorAll('button')[next]?.focus()
 }
 
 function onKey(e: KeyboardEvent) {
   if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyS') return
   e.preventDefault()
-  if (dirty.value) void save()
+  if (dirty.value) void stay(() => save())
 }
 onMounted(() => {
   void fetchConfig()
