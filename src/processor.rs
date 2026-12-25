@@ -2404,7 +2404,7 @@ fn process_file_inner(
             );
 
             if !qc_report.passed && probe_data.keep_video {
-                let found = qc_report.findings.iter().find(|f| f.severity != identity::Severity::Info);
+                let found = qc_report.findings.iter().find(|f| f.severity == identity::Severity::Error);
                 let why = found.map_or_else(|| "QC".to_string(), |f| f.code.clone());
                 encode_after_all(&why);
                 probe_data.keep_video = false;

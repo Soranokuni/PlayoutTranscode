@@ -158,6 +158,16 @@ fn timing(log: &str, frames: u64, maxrate: u64, bufsize: u64) -> Result<(), Doub
         }
         let fields: Vec<i64> = line.split(',').take(5).map_while(|f| f.trim().parse().ok()).collect();
         let [0, _, pts, _, size] = fields[..] else { return doubt(line.chars().take(120).collect::<String>()) };
+        // The flags are left out where a packet is a keyframe and nothing else.
+        // A copy keeps them, and a seek goes to whatever they mark: they have to
+        // be on the IDR pictures alone, which `Stream` counts.
+        let flags = line.split(',').find_map(|f| f.trim().strip_prefix("F=0x"));
+        let flags = flags.map_or(Ok(1), |f| u32::from_str_radix(f, 16)).map_err(|e| e.to_string())?;
+        let frame = shown.len() as u64;
+        // 2 is a damaged packet, 4 one that is not shown.
+        if flags & 7 != u32::from(frame.is_multiple_of(GOP)) {
+            return doubt(format!("frame {frame} has the flags {flags:#x}"));
+        }
         shown.push(pts);
         sizes.push(size.max(0) as u64 * 8);
     }
@@ -509,11 +519,14 @@ pub fn same_pictures(
 ) -> Result<Option<Reader>, Doubt> {
     let (of_source, of_copy) = crate::child::side_by_side(
         at_once,
-        || decode(tools, src, source, &[], look),
+        || decode(tools, src, source, &[], look.then(crate::analysis::video_detectors)),
         |beside| {
             // By the clock of the file: beside its sound, a picture that starts
             // late is late.
-            let copy = decode(tools, src, copy, &["-copyts"], false);
+            // A frame that is not flagged like the rest falls out, and the count
+            // is another one: a deinterlacer goes by that flag.
+            let scan = if EncodingProfile::by_id(src.profile_id()).interlaced { 1 } else { 0 };
+            let copy = decode(tools, src, copy, &["-copyts"], Some(&format!("select=eq(interlace_type\\,{scan})")));
             if copy.is_err() {
                 beside.stop();
             }
@@ -527,19 +540,19 @@ pub fn same_pictures(
     }
     match source.iter().zip(&copy).position(|(a, b)| a != b) {
         Some(frame) => doubt(format!("frame {frame} is another one")),
-        None => Ok(found),
+        None => Ok(found.filter(|_| look)),
     }
 }
 
 /// What each frame looks like, in the order they are shown.
-fn decode(tools: &ToolPaths, src: &ProbeData, file: &Path, how: &[&str], look: bool) -> Result<(Vec<String>, Option<Reader>), Doubt> {
+fn decode(tools: &ToolPaths, src: &ProbeData, file: &Path, how: &[&str], filter: Option<&str>) -> Result<(Vec<String>, Option<Reader>), Doubt> {
     let mut command = Command::new(&tools.ffmpeg);
     // With the level in front of each line: the detectors speak at `info`.
     command.args(["-hide_banner", "-nostats", "-nostdin", "-v", "level+info"]);
     command.args(crate::child::analysis_thread_args());
     command.args(how).arg("-i").arg(file).args(["-map", "0:v:0"]);
-    if look {
-        command.args(["-vf", crate::analysis::video_detectors()]);
+    if let Some(filter) = filter {
+        command.args(["-vf", filter]);
     }
     // Not MD5, which is slower than the decoder: 121 frames a second against
     // 387. This is 128 bits as well, and nobody forges a frame here.
@@ -555,7 +568,7 @@ fn decode(tools: &ToolPaths, src: &ProbeData, file: &Path, how: &[&str], look: b
     if !status.success() {
         return doubt("the decoder failed");
     }
-    Ok((frames.ok_or("the reader failed")??, look.then_some(found)))
+    Ok((frames.ok_or("the reader failed")??, Some(found)))
 }
 
 fn read_frames(from: impl std::io::BufRead) -> Result<Vec<String>, Doubt> {
@@ -780,7 +793,7 @@ mod tests {
         for n in 0..frames {
             let (mut pts, mut size) = (n * 512, 50_000);
             change(n, &mut pts, &mut size);
-            out += &format!("0, {:10}, {pts:10}, {:8}, {size:8}, 0x480a7e29, F=0x0\n", n * 512 - 1024, 512);
+            out += &format!("0, {:10}, {pts:10}, {:8}, {size:8}, 0x480a7e29{}\n", n * 512 - 1024, 512, if n % 50 == 0 { "" } else { ", F=0x0" });
         }
         out
     }
@@ -807,6 +820,21 @@ mod tests {
         assert!(ok(&packets(120, |_, pts, _| *pts -= 25 * 512)).is_err(), "an edit list hides some");
         assert!(ok(&packets(120, |n, pts, _| *pts += i64::from(n > 70) * 512)).is_err(), "a gap");
         assert!(ok(&packets(120, |n, pts, _| *pts += i64::from(n == 70))).is_err(), "not on its 40 ms");
+        // A recovery point is a keyframe to a player too, and no IDR picture.
+        let with = |from: &str, to: &str| ok(&packets(120, |_, _, _| {}).replace(from, to));
+        let row = |n: i64, flags: &str| format!("{:8}, {:8}, 0x480a7e29{flags}\n", 512, 50_000 + n);
+        let marked = |n: i64, flags: &str| {
+            let log = packets(120, |at, _, size| *size += if at == n { n } else { 0 });
+            let usual = if n % 50 == 0 { "" } else { ", F=0x0" };
+            assert!(log.contains(&row(n, usual)));
+            ok(&log.replace(&row(n, usual), &row(n, flags)))
+        };
+        assert_eq!(marked(110, ", F=0x10"), Ok(()), "no other frame needs it");
+        assert!(marked(110, "").unwrap_err().contains("frame 110"));
+        assert!(marked(110, ", F=0x2").is_err(), "damaged");
+        assert!(marked(100, ", F=0x0").is_err());
+        assert!(marked(100, ", F=0x5").is_err(), "not shown");
+        assert!(with("F=0x0", "F=0xzz").is_err());
         assert!(ok(&packets(119, |_, _, _| {})).is_err());
         assert!(ok("").is_err());
         assert!(ok(&(packets(120, |_, _, _| {}) + "[h264 @ 0x1] missing picture in access unit\n")).is_err());
@@ -937,11 +965,14 @@ mod tests {
             ("inter", 50, format!("interlace=scan=tff:lowpass=complex,{tags}"), "open-gop=0:interlaced=1:tff=1:pic-struct=1"),
             ("bare", 25, "setsar=1,format=yuv420p".to_string(), "open-gop=0"),
             ("cuts", 25, tags.to_string(), "open-gop=0:keyint=25:min-keyint=25"),
+            // A cut at frame 127: a recovery point, after the last IDR picture.
+            ("point", 25, format!("negate=enable='gte(n\\,127)',trim=end_frame=149,{tags}"), "open-gop=1:keyint=250:min-keyint=5:scenecut=40"),
         ];
         std::thread::scope(|s| {
             for (name, rate, filter, params) in &made {
                 let fields = if *name == "inter" { "-flags +ilme+ildct -field_order tt" } else { "" };
-                let args = format!("{} -vf {filter} {x264} -x264-params {params} {fields} -c:a aac {}.mp4", picture(*rate), at(name));
+                let forced = if *name == "point" { "-preset veryfast -sc_threshold 40 -force_key_frames expr:eq(mod(n,50),0) -forced-idr 1" } else { "" };
+                let args = format!("{} -vf {filter} {x264} -x264-params {params} {fields} {forced} -c:a aac {}.mp4", picture(*rate), at(name));
                 let tools = &tools;
                 s.spawn(move || ffmpeg(tools, &args));
             }
@@ -970,7 +1001,7 @@ mod tests {
         config.encoding.preset = "ultrafast".into();
         let files = [
             ("good.mp4", true), ("good.ts", true), ("early.ts", false), ("later.mkv", true), ("silent.mp4", true), ("short.mp4", true),
-            ("long.mp4", true), ("inter.mp4", true), ("open.mp4", false), ("bare.mp4", false), ("cuts.mp4", false),
+            ("long.mp4", true), ("inter.mp4", true), ("open.mp4", false), ("bare.mp4", false), ("cuts.mp4", false), ("point.mp4", false),
             ("edit.mp4", false), ("gap.mp4", false), ("late.mp4", false), ("rotated.mp4", false), ("range.mp4", false),
             ("matrix.mp4", false), ("lost.mp4", false),
         ];
@@ -1013,6 +1044,24 @@ mod tests {
             println!("{other}: {:?}", r.as_ref().map(|_| ()));
             assert!(r.is_err(), "{other}");
         }
+
+        // The same pictures, and the second half says it is progressive.
+        let inter = dir.join("inter.mp4.copy.mp4");
+        let mut bytes = std::fs::read(&inter).unwrap();
+        let half = bytes.len() / 2;
+        let mut changed = 0;
+        for at in half..bytes.len() - 4 {
+            // An SEI with the picture timing alone, one byte: pic_struct 3.
+            if bytes[at..at + 3] == [6, 1, 1] && bytes[at + 3] >> 4 == 3 && bytes[at + 4] == 0x80 {
+                bytes[at + 3] &= 0x0f;
+                changed += 1;
+            }
+        }
+        assert!(changed > 50, "{changed}");
+        std::fs::write(at("mixed.mp4"), bytes).unwrap();
+        let mixed = same_pictures(&tools, &tried["inter.mp4"].src, &inter, &dir.join("mixed.mp4"), false, true);
+        println!("mixed: {:?}", mixed.as_ref().map(|_| ()));
+        assert!(mixed.is_err());
 
         // The detectors see the source where nothing is encoded.
         let black = at("black.mp4");

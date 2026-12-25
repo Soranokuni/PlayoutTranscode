@@ -53,14 +53,14 @@ rate* is the field rate of interlaced material and the frame rate
 | `hdr_tonemapped_to_sdr` | info |
 | `video_copied`, `video_not_copied` | info, only with `copy_conforming_video`: the picture was kept, or `measured` says why it was encoded |
 
-**Keeping the picture** (`[encoding] copy_conforming_video`, off by default, `src/conform.rs`): `-c:v copy` for a file that is already what this encoder makes. The sound always goes through the chain above, so its level, channels and length are those of a normal encode. All of these have to hold, and anything else, a failed step included, means a normal encode:
+**Keeping the picture** (`[encoding] copy_conforming_video`, off by default, only in `config.toml`: `PUT /api/config` passes over it; `src/conform.rs`): `-c:v copy` for a file that is already what this encoder makes. The sound always goes through the chain above, so its level, channels and length are those of a normal encode. All of these have to hold, and anything else, a failed step included, means a normal encode:
 
 - H.264 Main or High, level up to 4.2, 8-bit 4:2:0, 1920x1080, SAR 1:1, BT.709 limited. Both ffprobe and the SPS have to say so, and there is one SPS in the whole file. No rotation, crop or HDR side data.
 - 25/1 progressive, or 1080i50 TFF as MBAFF. The flag, the SPS and `idet` agree. Fields coded as pictures (PAFF) are encoded.
 - Every frame exactly 40 ms after the one before, the first at the start of the file and not after the sound.
-- An IDR picture every 50 frames and nowhere else, counted in the NAL units. ffprobe marks the keyframes of an open GOP like those of a closed one.
+- An IDR picture every 50 frames and nowhere else, counted in the NAL units. ffprobe marks the keyframes of an open GOP like those of a closed one. No other frame is marked as a keyframe: a seek would go there.
 - Average rate up to the profile's `maxrate`, and no GOP above `maxrate` x 2 s + `bufsize`.
-- Afterwards the source and the copy are decoded whole: the same frames, at the same times, without a complaint of the decoder. A copy that then fails QC is encoded as well before there is a verdict.
+- Afterwards the source and the copy are decoded whole: the same frames, at the same times, all flagged with the same scan, without a complaint of the decoder. A copy that then fails QC is encoded as well before there is a verdict.
 
 Baseline: commit `f1b86cc5428b02b3cb24762598b0a4909e5d599d` (`main`).
 Reference code: `src/profiles.rs`, `src/encoder.rs`, `src/processor.rs`, `src/probe.rs`, `src/config.rs`.
