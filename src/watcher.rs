@@ -210,6 +210,7 @@ pub async fn watch_loop(
     let hot_ticks = poll_secs.max(1);
     // An operator who made the wait longer than the default wants it.
     let mut early = (stable_polls_min <= 2 && poll_secs <= 10).then(EarlyWatch::default);
+    let mut early_rests_until = std::time::Instant::now();
     let rules = ReadinessRules {
         settle_secs,
         stable_polls_min,
@@ -361,7 +362,12 @@ pub async fn watch_loop(
 
         // The files that say themselves that they are complete need not wait for
         // the polls. A folder full of new files is left to the usual rule.
-        if let Some(watch) = early.as_mut().filter(|_| !hot.is_empty() && hot.len() <= EARLY_MAX_FILES) {
+        if let Some(watch) = early.as_mut().filter(|_| {
+            !hot.is_empty()
+                && hot.len() <= EARLY_MAX_FILES
+                && std::time::Instant::now() >= early_rests_until
+        }) {
+            let started = std::time::Instant::now();
             let paths: Vec<PathBuf> = hot.iter().cloned().collect();
             let mut w = std::mem::take(watch);
             let settle = std::time::Duration::from_secs(settle_secs);
@@ -390,6 +396,11 @@ pub async fn watch_loop(
                 }
                 Err(e) => tracing::error!("Watch: completeness check failed: {}", e),
             }
+            // The polls of all files are counted in turns of this loop, and a
+            // slow share would stretch them.
+            if started.elapsed() > EARLY_MAX_TIME {
+                early_rests_until = std::time::Instant::now() + EARLY_REST;
+            }
         }
 
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -398,14 +409,17 @@ pub async fn watch_loop(
 
 /// More new files than this at once are not looked at every second.
 const EARLY_MAX_FILES: usize = 50;
+/// A look that takes longer is not repeated for a while.
+const EARLY_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+const EARLY_REST: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Finds the files that can be taken before the stable polls are over: held
 /// still for the settle time under our own eyes, with nobody writing to them,
 /// and complete by their container.
 ///
 /// Our own clock and not the file's date, which a copy may take from the
-/// original. A pause of the network ends the wait early only for a file that is
-/// complete, and that one has nothing more to come.
+/// original. A pause of the network ends the wait early only for a file whose
+/// structure says that nothing is missing (`container.rs`).
 #[derive(Default)]
 struct EarlyWatch(HashMap<PathBuf, Still>);
 
@@ -623,6 +637,37 @@ fn create_notify_watcher(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// The whole loop: a file renamed into place is offered once, though both
+    /// the early look and the polls would have it; one of another kind comes
+    /// through the polls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_file_is_offered_once_by_the_early_look_or_by_the_polls() {
+        let dir = std::env::temp_dir().join(format!("pt-watch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let watching = tokio::spawn(watch_loop(dir.clone(), 1, 1, 2, vec![], vec![], tx));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        let boxed = |name: &[u8], body: &[u8]| {
+            [&(body.len() as u32 + 8).to_be_bytes()[..], name, body].concat()
+        };
+        let index = boxed(b"moov", &boxed(b"mvhd", &[1; 100]));
+        let whole = [boxed(b"ftyp", b"isom0000"), index, boxed(b"mdat", &[7; 9_000])].concat();
+        fs::write(dir.join("a.mp4.part"), &whole).unwrap();
+        fs::rename(dir.join("a.mp4.part"), dir.join("a.mp4")).unwrap();
+        fs::write(dir.join("b.avi"), &whole).unwrap();
+
+        let mut offered = Vec::new();
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while let Ok(Some(path)) = tokio::time::timeout_at(until, rx.recv()).await {
+            offered.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        offered.sort();
+        assert_eq!(offered, ["a.mp4", "b.avi"]);
+        watching.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// A slow copy with a pause in it, as over a network: not taken during the
     /// pause, however long, and taken soon after the last byte.
