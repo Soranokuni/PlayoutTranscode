@@ -32,7 +32,7 @@
         >
           <i :style="{ width: `${percent(u)}%` }" />
         </div>
-        <span :class="['num', 'say', { 'warn-text': u.state === 'failed' || u.state === 'lost' }]">{{ say(u) }}</span>
+        <span :class="['num', 'say', { 'warn-text': u.why || u.state === 'lost' }]">{{ say(u) }}</span>
         <button v-if="['waiting', 'sending', 'retrying'].includes(u.state)" type="button" class="btn btn--ghost btn--sm" @click="pauseUpload(u.key)">
           {{ t('upload.pause') }}
         </button>
@@ -101,6 +101,8 @@ function say(u: Upload): string {
     }
     case 'failed':
       return u.why ?? ''
+    case 'paused':
+      return u.why ? `${percent(u)}% · ${u.why}` : t('upload.state.paused')
     case 'lost':
       return t('upload.state.lost', { percent: percent(u) })
     default:

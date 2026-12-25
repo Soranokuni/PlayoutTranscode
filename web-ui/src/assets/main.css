@@ -111,6 +111,15 @@ input[type='range'] {
   font-size: var(--fs-xs);
   line-height: var(--lh-body);
 }
+/* What can be typed in has to be seen as such. */
+.input,
+.select {
+  border-color: color-mix(in srgb, var(--text-primary) 50%, transparent);
+}
+.input:hover:not(:disabled, :focus),
+.select:hover:not(:disabled, :focus) {
+  border-color: var(--text-secondary);
+}
 .warn-text {
   color: color-mix(in srgb, var(--status-warning) 85%, var(--text-primary));
 }

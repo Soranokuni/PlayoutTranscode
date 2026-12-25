@@ -70,7 +70,6 @@ import ClipGrid from '../components/library/ClipGrid.vue'
 import ClipTable from '../components/library/ClipTable.vue'
 import DeleteDialog from '../components/library/DeleteDialog.vue'
 import UploadPanel from '../components/library/UploadPanel.vue'
-import { call } from '../api/call'
 import { t } from '../i18n'
 import { clipName, typeOf } from '../lib/clips'
 import { CONTENT_TYPES } from '../lib/contentTypes'
@@ -201,11 +200,7 @@ const again = (clip: AssetRecord) =>
     void refreshAsset(clip.uuid)
     toast('success', t('lib.tryAgainDone', { name: clipName(clip) }))
   })
-async function askEmpty() {
-  const seen = bin.clips.value
-  const r = await call<{ bin: { bytes: number | null } }>('/api/v2/overview')
-  dialog.value?.ask('empty', seen, r.data.bin?.bytes ?? null)
-}
+const askEmpty = () => dialog.value?.ask('empty', bin.clips.value)
 
 // --- Uploads ------------------------------------------------------------
 const uploadPanel = ref<InstanceType<typeof UploadPanel> | null>(null)

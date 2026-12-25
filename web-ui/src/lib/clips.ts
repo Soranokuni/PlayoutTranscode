@@ -22,8 +22,16 @@ export const frameMs = (a: AssetRecord) => (a.fps_num && a.fps_den ? (1000 * a.f
 
 /** The nearest frame, in whole milliseconds, inside the file. */
 export function onFrame(ms: number, a: AssetRecord): number {
+  // The end of the file need not be the end of a frame.
+  if (ms >= a.duration_ms) return a.duration_ms
   const frame = frameMs(a)
   return Math.min(a.duration_ms, Math.max(0, Math.round(Math.round(ms / frame) * frame)))
+}
+
+/** Where the frame begins that is on screen at `ms`, itself a rounded number. */
+export function frameAt(ms: number, a: AssetRecord): number {
+  const frame = frameMs(a)
+  return onFrame(Math.floor((ms + 0.5) / frame + 1e-6) * frame, a)
 }
 
 /** What needs a look: the faults and the warnings of the check. */

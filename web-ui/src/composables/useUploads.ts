@@ -59,9 +59,9 @@ const stops = new Map<number, AbortController>()
 let lastKey = 0
 let busy = false
 
-/** Leaving the page would stop these. */
 /** The panel is on screen. */
 export const uploadsOpen = ref(false)
+/** Leaving the page would stop these. */
 export const uploading = computed(() =>
   uploads.value.some((u) => ['waiting', 'sending', 'checking', 'retrying'].includes(u.state)),
 )
@@ -72,10 +72,36 @@ function change(key: number, over: Partial<Upload>) {
   if ('id' in over || 'state' in over) keep()
 }
 
+/** Ids this page has had. The others in the memory are of another tab. */
+const ours = new Set<string>()
+function remembered(): Kept[] {
+  try {
+    const all = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as Kept[]
+    return Array.isArray(all) ? all.filter((k) => k && typeof k.id === 'string' && typeof k.name === 'string') : []
+  } catch {
+    return [] // somebody else's data
+  }
+}
+
+/** Tabs of one browser tell each other what they are sending. */
+const tabs = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(STORAGE_KEY)
+const elsewhere = new Set<string>()
+if (tabs) {
+  // Nothing waits for it to close, when the tests run outside a browser.
+  ;(tabs as unknown as { unref?: () => void }).unref?.()
+  tabs.onmessage = (e: MessageEvent) => {
+    const said = e.data as { ask?: boolean; sending?: string[] } | null
+    if (Array.isArray(said?.sending)) said.sending.forEach((id) => elsewhere.add(id))
+    else if (said?.ask) tabs.postMessage({ sending: uploads.value.filter((u) => u.id && files.has(u.key)).map((u) => u.id!) })
+  }
+}
+
 function keep() {
-  const open: Kept[] = uploads.value
+  for (const u of uploads.value) if (u.id) ours.add(u.id)
+  const mine: Kept[] = uploads.value
     .filter((u) => u.id && !['done', 'known', 'failed'].includes(u.state))
     .map((u) => ({ id: u.id!, name: u.name, size: u.size, modified: u.modified }))
+  const open = [...remembered().filter((k) => !ours.has(k.id)), ...mine]
   try {
     if (open.length) localStorage.setItem(STORAGE_KEY, JSON.stringify(open))
     else localStorage.removeItem(STORAGE_KEY)
@@ -84,7 +110,13 @@ function keep() {
   }
 }
 
-const pause = (seconds: number) => new Promise((r) => setTimeout(r, seconds * 1000))
+/** Ends early when somebody stops the upload it belongs to. */
+const pause = (seconds: number, stop?: AbortSignal) =>
+  new Promise<void>((done) => {
+    const timer = setTimeout(done, seconds * 1000)
+    stop?.addEventListener('abort', () => (clearTimeout(timer), done()), { once: true })
+    if (stop?.aborted) done()
+  })
 const path = (id: string) => `/api/v2/ingest/${encodeURIComponent(id)}`
 
 function reason(code: string): string {
@@ -95,17 +127,20 @@ function reason(code: string): string {
 /** What an earlier page left behind. Asks the service how far each got. */
 export async function recallUploads() {
   if (uploads.value.length) return
-  let kept: Kept[] = []
-  try {
-    const all = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as Kept[]
-    kept = Array.isArray(all) ? all.filter((k) => k && typeof k.id === 'string' && typeof k.name === 'string') : []
-  } catch {
-    /* somebody else's data */
-  }
+  const kept = remembered()
+  if (!kept.length) return
+  elsewhere.clear()
+  tabs?.postMessage({ ask: true })
+  if (tabs) await pause(0.3)
   for (const k of kept) {
+    // Another tab is sending it at this moment.
+    if (elsewhere.has(k.id)) continue
     const r = await call<{ offset: number; state: string }>(path(k.id))
     // Gone after a day, or finished without this page.
-    if (r.status === 404 || r.data.state === 'accepted') continue
+    if (r.status === 404 || r.data.state === 'accepted') {
+      ours.add(k.id)
+      continue
+    }
     if (uploads.value.some((u) => u.id === k.id)) continue
     uploads.value = [
       ...uploads.value,
@@ -165,6 +200,8 @@ export async function dropUpload(key: number) {
 }
 
 export function clearUploads() {
+  // Of a failed one the pieces are still on the disk of the service.
+  for (const u of uploads.value) if (u.state === 'failed' && u.id) void dropUpload(u.key)
   uploads.value = uploads.value.filter((u) => !['done', 'known', 'failed'].includes(u.state))
 }
 
@@ -196,9 +233,10 @@ async function send(key: number) {
   const fail = (code: string) => change(key, { state: 'failed', why: reason(code), speed: 0 })
   /** Waits, and asks how far the service really got. False: it is over. */
   async function again(): Promise<boolean> {
+    if (!going()) return false
     change(key, { state: 'retrying', speed: 0 })
     do {
-      await pause(AGAIN[Math.min(tries++, AGAIN.length - 1)]!)
+      await pause(AGAIN[Math.min(tries++, AGAIN.length - 1)]!, stop.signal)
     } while (going() && isAuthRequired())
     const u = get(key)
     if (!going() || !u?.id) return going()
@@ -266,6 +304,9 @@ async function send(key: number) {
         return await finished(key, u.id)
       } else if (!r || !said.error || PASSING.has(said.error)) {
         if (!(await again())) return
+      } else if (said.error === 'not_enough_space') {
+        // What arrived stays there. It goes on when somebody has made room.
+        return change(key, { state: 'paused', why: reason(said.error), speed: 0 })
       } else return fail(said.error)
     }
   } finally {

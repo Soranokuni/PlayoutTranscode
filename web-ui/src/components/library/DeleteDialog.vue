@@ -62,6 +62,7 @@ interface Doomed {
   uuid: string
   name: string
   path: string
+  binned: boolean
   /** How many other entries, such as sub-clips, play the same file. */
   shared: number
 }
@@ -81,8 +82,9 @@ const use = ref<InUse | null>(null)
 const working = ref(false)
 const done = ref(0)
 
-function ask(kind: Kind, clips: AssetRecord[], size: number | null = null) {
-  if (!clips.length || working.value) return
+function ask(kind: Kind, clips: AssetRecord[]) {
+  // An open question never turns into another one under the pointer.
+  if (!clips.length || asked.value) return
   const going = new Set(clips.map((c) => c.uuid))
   const others = [...assets.value, ...props.bin].filter((x) => !going.has(x.uuid))
   // Off each time: the choice that can be undone is the one a stray Return finds.
@@ -90,26 +92,36 @@ function ask(kind: Kind, clips: AssetRecord[], size: number | null = null) {
   done.value = 0
   asked.value = {
     kind,
-    bytes: size,
+    bytes: null,
     clips: clips.map((c) => ({
       uuid: c.uuid,
       name: clipName(c),
       path: c.current_path,
+      binned: !!c.deleted_at,
       shared: c.current_path ? others.filter((x) => x.current_path === c.current_path).length : 0,
     })),
   }
   void lookUp(asked.value)
+  if (kind === 'empty') void weigh(asked.value)
 }
+
+/** The folders may take seconds to answer, so the size comes when it comes. */
+async function weigh(about: NonNullable<typeof asked.value>) {
+  const r = await call<{ bin: { assets: number; bytes: number | null } }>('/api/v2/overview')
+  if (r.data.bin?.assets === about.clips.length) about.bytes = r.data.bin.bytes
+}
+/** The service takes this many in one question. */
+const MOST = 5000
 
 async function lookUp(about: NonNullable<typeof asked.value>) {
   use.value = null
   const r = await call<InUse>('/api/v2/in-use/check', {
     method: 'POST',
-    body: { uuids: about.clips.slice(0, 5000).map((c) => c.uuid) },
+    body: { uuids: about.clips.slice(0, MOST).map((c) => c.uuid) },
   })
   if (asked.value !== about) return
   // No answer is not a no.
-  use.value = { known: r.data.known === true, truncated: r.data.truncated === true, used: r.data.used ?? [] }
+  use.value = { known: r.data.known === true, truncated: r.data.truncated === true || about.clips.length > MOST, used: r.data.used ?? [] }
 }
 
 /** A sub-clip of the same file is called by its own name. */
@@ -165,7 +177,8 @@ async function trash(c: Doomed) {
 }
 
 async function purge(c: Doomed, withFile: boolean) {
-  const r = await purgeAsset(c.uuid, withFile)
+  const r = await purgeAsset(c.uuid, withFile, c.binned)
+  if (r.error === 'not_in_bin') return void toast('warning', t('bin.spared'), c.name)
   if (!r.success) return void toast('error', t('common.failed'), r.error)
   // Never a plain "deleted" for a file that is still there.
   if (withFile && !r.mediaRemoved) toast('warning', t('lib.purgedKept'), r.warnings[0] || t('lib.purgedKeptWhy'))
@@ -176,12 +189,24 @@ async function purge(c: Doomed, withFile: boolean) {
 /** One by one, by name: whatever went into the bin meanwhile stays there. */
 async function empty(clips: Doomed[]) {
   let why = ''
+  let kept = 0
+  let keptWhy = ''
+  let spared = 0
   for (const c of clips) {
     if (stopped) break
-    const r = await purgeAsset(c.uuid, true)
-    if (r.success) done.value++
-    else why = r.error ?? t('common.noAnswer')
+    const r = await purgeAsset(c.uuid, true, true)
+    if (r.error === 'not_in_bin') spared++
+    else if (!r.success) why = r.error ?? t('common.noAnswer')
+    else {
+      done.value++
+      if (r.mediaRemoved || !r.warnings.length) continue
+      kept++
+      keptWhy ||= r.warnings[0]!
+    }
   }
+  if (spared) toast('warning', t('bin.spared'), t('bin.sparedCount', { n: spared }))
+  // Never a plain "deleted" for files that are still there.
+  if (kept) toast('warning', t('bin.kept', { n: kept }), keptWhy)
   if (done.value) toast(why ? 'warning' : 'success', t('bin.emptied', { n: done.value }), why || undefined)
   else if (why) toast('error', t('common.failed'), why)
 }

@@ -354,3 +354,33 @@ it('shows the order another page gave the queue', async () => {
   FakeEvents.last.say('queue', {})
   await vi.waitFor(() => expect(placed()).toEqual(['job-3', 'job-1', 'job-2']))
 })
+
+it('puts a move back that got no answer, and ends a drag whose job has started', async () => {
+  const waiting = [job(1, 'Pending'), job(2, 'Pending'), job(3, 'Pending')]
+  await mountApp({
+    'GET /api/jobs': waiting,
+    'GET /api/queue': { order: ['job-1', 'job-2', 'job-3'] },
+    'PUT /api/v2/jobs/job-3/place': () => ({ status: 503, body: { error: 'busy' } }),
+  })
+  await open('/queue')
+  await vi.waitFor(() => expect(placed()).toEqual(['job-1', 'job-2', 'job-3']))
+  button('Βάλε πρώτο στη σειρά το «3.mov»').click()
+  await nextTick()
+  expect(placed()).toEqual(['job-3', 'job-1', 'job-2'])
+  await vi.waitFor(() => expect(placed()).toEqual(['job-1', 'job-2', 'job-3']))
+
+  const handle = button('Άλλαξε σειρά στο «1.mov»')
+  handle.setPointerCapture = () => undefined
+  handle.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }))
+  await nextTick()
+  expect(document.querySelector('.dragged')).not.toBeNull()
+  FakeEvents.last.say('job_update', { job: { ...waiting[0], state: 'Processing' } })
+  await vi.waitFor(() => expect(placed()).toEqual(['job-2', 'job-3']))
+  await settle()
+  expect(document.querySelector('.dragged')).toBeNull()
+  // Esc is free again for the rest of the page.
+  const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+  document.body.dispatchEvent(esc)
+  expect(esc.defaultPrevented).toBe(false)
+  expect(calls.filter((c) => c.path.endsWith('/place')).length).toBe(1)
+})

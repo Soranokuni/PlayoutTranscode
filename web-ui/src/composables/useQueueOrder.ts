@@ -4,9 +4,10 @@ import { call } from '../api/call'
 import { t } from '../i18n'
 import { fileName } from '../lib/format'
 import { toast } from '../lib/toast'
-import type { JobRecord } from './useEventStream'
+import { useStream, type JobRecord } from './useEventStream'
 
 export function useQueueOrder(queued: Ref<JobRecord[]>, order: Ref<string[]>, moving: Ref<number>) {
+  const { fetchQueueOrder } = useStream()
   /** For a screen reader: where the job is now. */
   const said = ref('')
   // One after the other: with a key held down, a later answer must not be
@@ -35,7 +36,10 @@ export function useQueueOrder(queued: Ref<JobRecord[]>, order: Ref<string[]>, mo
       const r = await call<{ order: string[] }>(`/api/v2/jobs/${encodeURIComponent(id)}/place`, { method: 'PUT', body: where })
       moving.value--
       // Refused, too: the list goes back to what the service has.
-      if (!moving.value && Array.isArray(r.data.order)) order.value = r.data.order
+      if (!moving.value) {
+        const now = Array.isArray(r.data.order) ? r.data.order : await fetchQueueOrder()
+        if (now && !moving.value) order.value = now
+      }
       if (r.ok) return
       if (r.error === 'not_waiting' || r.status === 404) toast('info', t('queue.notWaiting'))
       else toast('error', t('common.failed'), r.error)

@@ -72,9 +72,6 @@
           :aria-label="t('queue.moveOf', { name: fileName(job.input_path) })"
           :title="t('queue.moveHint')"
           @pointerdown="drag.down($event, job.id)"
-          @pointermove="drag.move"
-          @pointerup="drag.up"
-          @pointercancel="drag.cancel"
           @keydown="onMoveKey($event, job.id)"
         >
           <AppIcon name="more-vertical" :size="16" /><AppIcon name="more-vertical" :size="16" />

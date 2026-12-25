@@ -113,7 +113,7 @@ import ClipPlayer from './ClipPlayer.vue'
 import FilmTrim from './FilmTrim.vue'
 import QcReport from './QcReport.vue'
 import { t } from '../../i18n'
-import { ageOf, clipName, frameMs, onFrame, statusOf, TONE, typeOf, worries } from '../../lib/clips'
+import { ageOf, clipName, frameAt, frameMs, onFrame, statusOf, TONE, typeOf, worries } from '../../lib/clips'
 import { copyText } from '../../lib/clipboard'
 import { clock, exactClock, number, when } from '../../lib/format'
 import { toast } from '../../lib/toast'
@@ -128,7 +128,7 @@ const emit = defineEmits<{
   again: [clip: AssetRecord]
   remove: [kind: 'trash' | 'purge', clip: AssetRecord]
 }>()
-const { assets } = useStream()
+const { assets, refreshAsset } = useStream()
 const root = ref<HTMLElement | null>(null)
 useKeptFocus(root, true)
 const clips = useClips()
@@ -153,12 +153,16 @@ watch(name, (now) => (typing = now !== clipName(props.clip)))
 function undoName() {
   name.value = clipName(props.clip)
 }
+let renaming = ''
 async function saveName() {
   const wanted = name.value.trim()
   if (binned.value || !wanted || wanted === clipName(props.clip)) return undoName()
-  await run(() => clips.rename(props.clip, wanted))
+  if (wanted === renaming) return
+  renaming = wanted
+  await clips.rename(props.clip, wanted)
+  renaming = ''
   // Also when it was refused: what stands there is what the service has.
-  undoName()
+  if (name.value.trim() === wanted) undoName()
 }
 
 // --- Player and trim ----------------------------------------------------
@@ -183,14 +187,26 @@ function setTrim(a: number, b: number) {
 const forget = () => drafts.delete(props.clip.uuid)
 function cutAt(edge: 'from' | 'to') {
   const frame = frameMs(props.clip)
-  const here = onFrame(Math.floor(at.value / frame + 0.01) * frame, props.clip)
+  const here = frameAt(at.value, props.clip)
   if (edge === 'from') setTrim(here, to.value > here ? to.value : props.clip.duration_ms)
   // The frame on screen is the last one that plays.
   else setTrim(from.value < here ? from.value : 0, onFrame(here + frame, props.clip))
 }
+/** What was moved while the answer was on its way is not saved yet. */
+function saved(d: NonNullable<typeof draft.value>) {
+  if (draft.value === d) forget()
+  else if (draft.value) draft.value.was = [d.from, d.to]
+}
 async function save() {
   const d = draft.value
-  if (d && (await run(() => clips.saveTrim(props.clip, d.from, d.to)))) forget()
+  if (!d) return
+  await run(async () => {
+    // Aether may have cut it while this page was not told of it.
+    const seen = movedElsewhere.value
+    await refreshAsset(props.clip.uuid)
+    if (movedElsewhere.value && !seen) return
+    if (await clips.saveTrim(props.clip, d.from, d.to)) saved(d)
+  })
 }
 
 const naming = ref<{ name: string } | null>(null)
@@ -203,11 +219,12 @@ async function startSubclip() {
 async function makeIt() {
   const wanted = naming.value?.name.trim()
   if (!wanted) return
+  const d = draft.value
   const made = await run(() => clips.makeSubclip(props.clip, wanted, from.value, to.value))
   if (typeof made !== 'string') return
   naming.value = null
   // The two ends were for the sub-clip, not for the file.
-  forget()
+  if (draft.value === d) forget()
   tab.value = 'sub'
 }
 

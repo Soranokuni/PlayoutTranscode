@@ -775,13 +775,15 @@ export function useEventStream() {
   async function purgeAsset(
     uuid: string,
     deleteFile: boolean,
+    /** Refused when somebody has taken it out of the bin meanwhile. */
+    onlyBinned = false,
   ): Promise<{ success: boolean; mediaRemoved: boolean; warnings: string[]; error?: string }> {
     try {
       const r = await apiFetchDestructive(
-        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false'),
+        '/api/assets/' + encodeURIComponent(uuid) + '/purge?delete_file=' + (deleteFile ? 'true' : 'false') + (onlyBinned ? '&only_binned=true' : ''),
         { method: 'DELETE' },
       )
-      const parsed = await readJson<{ media_removed: boolean; warnings: string[] }>(r)
+      const parsed = await readJson<{ media_removed: boolean; warnings: string[]; cleanup_failures: string[] }>(r)
       if (!r.ok) {
         return {
           success: false,
@@ -793,7 +795,7 @@ export function useEventStream() {
       return {
         success: true,
         mediaRemoved: !!parsed.media_removed,
-        warnings: parsed.warnings ?? [],
+        warnings: [...(parsed.cleanup_failures ?? []), ...(parsed.warnings ?? [])],
       }
     } catch (e) {
       console.error('[useEventStream] purgeAsset failed:', e)

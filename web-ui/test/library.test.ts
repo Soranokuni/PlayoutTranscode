@@ -1,7 +1,11 @@
 import { nextTick } from 'vue'
 import { expect, it, vi } from 'vitest'
-import { asset, button, calls, FakeEvents, mountApp, open, routes, settle } from './helpers'
-import { addUploads, dropUpload, recallUploads, uploads } from '../src/composables/useUploads'
+import { asset, button, calls, FakeEvents, mountApp, open, overview, routes, settle } from './helpers'
+import {
+  addUploads, clearUploads, dropUpload, pauseUpload, recallUploads, resumeUpload, uploads,
+} from '../src/composables/useUploads'
+import type { AssetRecord } from '../src/composables/useEventStream'
+import { frameAt, onFrame } from '../src/lib/clips'
 
 const HOSTILE = '<img src=x onerror="window.__xss=1">'
 const long = (n: number, over = {}) => asset(n, { duration_ms: 60_000, trim_out_ms: 60_000, fps_num: 25, fps_den: 1, ...over })
@@ -64,7 +68,9 @@ it('renames, and shows the name of the service when it is refused', async () => 
 it('trims by whole frames with the keys, and saves only when told to', async () => {
   await mountApp({
     'GET /api/assets': [long(1), long(2)],
-    'GET /api/assets/uuid-1': long(1, { trim_in_ms: 1040, trim_out_ms: 59_960 }),
+    'GET /api/assets/uuid-1': () => ({
+      body: long(1, sent('PUT').length ? { trim_in_ms: 1040, trim_out_ms: 59_960 } : {}),
+    }),
     'PUT /api/assets/uuid-1/trim': {},
     'POST /api/v2/assets/uuid-1/play': () => ({ status: 409, body: { error: 'file_missing' } }),
   })
@@ -202,26 +208,36 @@ it('empties the bin of what was on screen, and of nothing else', async () => {
   const gone = (n: number) => asset(n, { deleted_at: '2026-01-01T00:00:00Z', original_virtual_folder: '/a' })
   const bin = (...all: unknown[]) => () => ({ body: all, headers: { 'X-Total-Count': String(all.length) } })
   await mountApp({
-    'GET /api/recycle-bin': bin(gone(1), gone(2)),
+    'GET /api/recycle-bin': bin(gone(1), gone(2), gone(4), gone(5)),
+    'GET /api/v2/overview': async () => {
+      await new Promise((r) => setTimeout(r, 60))
+      return { body: overview({ bin: { assets: 4, bytes: 5e9 } }) }
+    },
     'DELETE /api/assets/uuid-1/purge': { media_removed: true },
+    'DELETE /api/assets/uuid-4/purge': () => ({ status: 409, body: { error: 'not_in_bin' } }),
+    'DELETE /api/assets/uuid-5/purge': { media_removed: false, cleanup_failures: ['in use by another process'] },
     'DELETE /api/assets/uuid-2/purge': () => ({ status: 500, body: { error: 'locked' } }),
   })
   await open('/library/bin')
-  await vi.waitFor(() => expect(cards().length).toBe(2), 3000)
+  await vi.waitFor(() => expect(cards().length).toBe(4), 3000)
   button('Άδειασε τον κάδο…').click()
-  await settle()
-  expect(dialog().textContent).toContain('2 κλιπ')
+  await nextTick()
+  // At once: a folder that answers late must not let another question in between.
+  expect(dialog().textContent).toContain('4 κλιπ')
+  await vi.waitFor(() => expect(dialog().textContent).toContain('GB'))
   // Somebody else bins one more while the question is open.
-  routes['GET /api/recycle-bin'] = bin(gone(3), gone(1), gone(2))
+  routes['GET /api/recycle-bin'] = bin(gone(3), gone(1), gone(2), gone(4), gone(5))
   FakeEvents.last.say('assets_changed', {})
   await settle()
   button('Σβήσ’ τα οριστικά').click()
   await settle()
   expect(sent('DELETE').map((c) => c.path)).toEqual([
-    '/api/assets/uuid-1/purge?delete_file=true', '/api/assets/uuid-2/purge?delete_file=true',
-  ])
+    1, 2, 4, 5,
+  ].map((n) => `/api/assets/uuid-${n}/purge?delete_file=true&only_binned=true`))
   const said = document.querySelector('.toasts')!.textContent
-  expect(said).toContain('Σβήστηκε 1 κλιπ')
+  expect(said).toContain('Σβήστηκαν 2 κλιπ')
+  expect(said).toContain('Επανήλθε στο μεταξύ')
+  expect(said).toContain('Έμεινε στον δίσκο 1 αρχείο')
   expect(said).toContain('locked')
 })
 
@@ -304,6 +320,52 @@ it('goes on with a file of an earlier page once it is picked again', async () =>
   await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('done'))
   expect(sent('PUT').map((c) => c.path)).toEqual(['/api/v2/ingest/up-2?offset=40'])
   await clear()
+})
+
+it('keeps what arrived when the disk fills up, and frees it when the row goes', async () => {
+  let full = true
+  await mountApp({
+    'POST /api/v2/ingest': { upload_id: 'up-3', offset: 0 },
+    'PUT /api/v2/ingest/up-3': () =>
+      full ? { status: 507, body: { error: 'not_enough_space' } } : { status: 422, body: { error: 'not_media' } },
+    'DELETE /api/v2/ingest/up-3': {},
+  })
+  addUploads([file(10)], {})
+  await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('paused'))
+  expect(uploads.value[0]!.why).toContain('Δεν χωράει')
+  // Another tab has one too, and it stays in the memory.
+  const kept = JSON.parse(localStorage.getItem('playout-transcode.uploads')!)
+  localStorage.setItem('playout-transcode.uploads', JSON.stringify([...kept, { id: 'theirs', name: 'x.mov', size: 1, modified: 1 }]))
+  full = false
+  resumeUpload(uploads.value[0]!.key)
+  await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('failed'))
+  expect(JSON.parse(localStorage.getItem('playout-transcode.uploads')!).map((k: { id: string }) => k.id)).toEqual(['theirs'])
+  clearUploads()
+  await vi.waitFor(() => expect(sent('DELETE').map((c) => c.path)).toEqual(['/api/v2/ingest/up-3']))
+  expect(uploads.value).toEqual([])
+  localStorage.clear()
+})
+
+it('pauses at once, also while it waits for the next try', async () => {
+  await mountApp({ 'POST /api/v2/ingest': () => ({ status: 429, body: { error: 'too_many_uploads' } }) })
+  addUploads([file(10), file(11, 'b.mov')], {})
+  await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('retrying'))
+  pauseUpload(uploads.value[0]!.key)
+  await vi.waitFor(() => expect(uploads.value[1]!.state).toBe('retrying'), 300)
+  expect(uploads.value[0]!.state).toBe('paused')
+  await clear()
+})
+
+it('finds the frame that is on screen at every rate', () => {
+  for (const [num, den] of [[25, 1], [30000, 1001], [24000, 1001]]) {
+    const c = asset(1, { fps_num: num, fps_den: den, duration_ms: 7_200_010 }) as unknown as AssetRecord
+    for (let i = 0; i < 100_000; i++) {
+      const ms = Math.round((i * 1000 * den!) / num!)
+      // Where it was asked to be, and a hair inside as the player reports it.
+      if (frameAt(ms, c) !== ms || frameAt(ms + 1, c) !== ms) throw new Error(`${num}/${den}: frame ${i}`)
+    }
+    expect(onFrame(7_200_010, c)).toBe(7_200_010)
+  }
 })
 
 it('does not take a full upload queue for a wrong key', async () => {

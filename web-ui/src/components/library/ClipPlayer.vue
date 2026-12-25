@@ -12,7 +12,10 @@
       @error="onError"
     />
     <MediaImage v-if="!src" :path="clip.analysis?.thumb" />
-    <p v-if="trouble" class="trouble" role="status">{{ trouble }}</p>
+    <p v-if="trouble" class="trouble" role="status">
+      {{ trouble }}
+      <button type="button" class="btn btn--sm" @click="tryAgain">{{ t('player.again') }}</button>
+    </p>
     <button
       v-else
       type="button"
@@ -92,6 +95,12 @@ async function toggle() {
   if (await open()) await v.play().catch(() => undefined)
 }
 
+async function tryAgain() {
+  trouble.value = ''
+  renewed = false
+  await open()
+}
+
 /** Dragging asks for far more pictures than can be read: only the last counts. */
 let next: number | null = null
 async function seek(ms: number) {
@@ -105,6 +114,7 @@ async function seek(ms: number) {
   next = null
 }
 function onSeeked() {
+  renewed = false
   if (next !== null) void seek(next)
 }
 function tell() {
