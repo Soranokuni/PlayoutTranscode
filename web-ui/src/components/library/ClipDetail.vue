@@ -205,7 +205,11 @@ const at = ref(props.clip.trim_in_ms)
 const seek = (ms: number) => void player.value?.seek(ms)
 
 /** A trim that is not saved yet stays while another clip is looked at. */
-const draft = computed(() => drafts.get(props.clip.uuid))
+const draft = computed(() => {
+  const d = drafts.get(props.clip.uuid)
+  // Cut on another film, before the clip got this file.
+  return d?.path === props.clip.current_path ? d : undefined
+})
 const from = computed({ get: () => draft.value?.from ?? props.clip.trim_in_ms, set: (v) => setTrim(v, to.value) })
 const to = computed({ get: () => draft.value?.to ?? props.clip.trim_out_ms, set: (v) => setTrim(from.value, v) })
 const wholeFile = computed(() => from.value === 0 && to.value === props.clip.duration_ms)
@@ -217,7 +221,7 @@ function setTrim(a: number, b: number) {
   if (binned.value || !(a >= 0 && a < b && b <= c.duration_ms)) return
   // While a save is on its way, back to the old value is a change too.
   if (a === c.trim_in_ms && b === c.trim_out_ms && !saving.value) drafts.delete(c.uuid)
-  else drafts.set(c.uuid, { from: a, to: b, was: draft.value?.was ?? [c.trim_in_ms, c.trim_out_ms] })
+  else drafts.set(c.uuid, { from: a, to: b, was: draft.value?.was ?? [c.trim_in_ms, c.trim_out_ms], path: c.current_path })
 }
 const forget = () => drafts.delete(props.clip.uuid)
 function cutAt(edge: 'from' | 'to') {
@@ -235,13 +239,13 @@ function saved(d: NonNullable<typeof draft.value>) {
 async function save() {
   const d = draft.value
   if (!d) return
-  const { uuid, trim_in_ms, trim_out_ms } = props.clip
+  const { uuid, trim_in_ms, trim_out_ms, current_path } = props.clip
   await run(async () => {
     // Aether may have cut it while this page was not told of it. Asked of the
     // library, because this panel may be gone when the answer comes.
     await refreshAsset(uuid)
     const now = assets.value.find((a) => a.uuid === uuid)
-    if (now?.trim_in_ms !== trim_in_ms || now.trim_out_ms !== trim_out_ms || !drafts.has(uuid)) return
+    if (now?.trim_in_ms !== trim_in_ms || now.trim_out_ms !== trim_out_ms || now.current_path !== current_path || !drafts.has(uuid)) return
     if (await clips.saveTrim(props.clip, d.from, d.to)) saved(d)
   })
 }
@@ -340,7 +344,7 @@ async function copyPath() {
 </script>
 
 <script lang="ts">
-const drafts = reactive(new Map<string, { from: number; to: number; was: [number, number] }>())
+const drafts = reactive(new Map<string, { from: number; to: number; was: [number, number]; path: string }>())
 </script>
 
 <style scoped>

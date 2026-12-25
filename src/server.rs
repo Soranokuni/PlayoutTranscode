@@ -4810,6 +4810,7 @@ async fn delete_purge_asset(
     // broadcast master" are different intentions and only the operator knows
     // which one they have. Absent the parameter, behave exactly as before.
     let mode = match q.delete_file {
+        Some(false) if q.confirm_replaced => db::PurgeMode::KeepMediaAlsoIfReplaced,
         Some(false) => db::PurgeMode::KeepMedia,
         Some(true) | None if q.confirm_replaced => db::PurgeMode::DeleteMediaAlsoIfReplaced,
         Some(true) | None => db::PurgeMode::DeleteMediaIfUnreferenced,

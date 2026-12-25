@@ -449,7 +449,8 @@ GET  /api/v2/recycle-bin/replaced         → { "hours": 24, "kept": [{ "uuid", 
   whole answer beside `error`: `trim_does_not_fit`, `clamp_not_possible`. 404 `asset_not_found`. 422 `bad_with_uuid`,
   `bad_if_trim_does_not_fit`, `bad_old_name`.
 - The uuid that brought the file has the old one now and goes to the recycle bin as `<name> (before replacement)`.
-  Purging it within 24 hours answers 409 `recently_replaced`, without `confirm_replaced=true`; emptying the bin leaves
+  Purging it within 24 hours answers 409 `recently_replaced`, without `confirm_replaced=true`, also with
+  `delete_file=false`: undo needs the asset as well as the file. Emptying the bin leaves
   it there with the warning `recently_replaced:<uuid>`. `GET /recycle-bin/replaced` tells beforehand which those are.
 - Undo works from either uuid, also when the setting is off. It is a new check: 409 `nothing_to_undo`,
   `old_file_missing`, or `changed_since` when a trim, a file, a sub-clip or the recycle bin changed after it. Names and

@@ -2810,6 +2810,9 @@ pub enum PurgeMode {
     /// folder -- a duplicate entry, a mistaken ingest of a file somebody else
     /// owns.
     KeepMedia,
+    /// The same for the asset that undoes a replacement, which the others leave
+    /// alone for a while: without its row there is no way back.
+    KeepMediaAlsoIfReplaced,
     /// Delete the row, and the media file too, when nothing else references it.
     ///
     /// Never deletes a file a sub-clip still plays: that is the reference
@@ -3098,7 +3101,8 @@ async fn purge_asset(
     };
 
     let path = a.current_path.clone();
-    if mode == PurgeMode::DeleteMediaIfUnreferenced && crate::replace::recently_replaced(pool, &path).await? {
+    let confirmed = matches!(mode, PurgeMode::KeepMediaAlsoIfReplaced | PurgeMode::DeleteMediaAlsoIfReplaced);
+    if !confirmed && crate::replace::recently_replaced(pool, &path).await? {
         return Ok(nothing(&format!("{RECENTLY_REPLACED}:{uuid}")));
     }
     if let Some(by) = binned_by {
@@ -3126,7 +3130,7 @@ async fn purge_asset(
     let mut warnings = Vec::new();
 
     let should_remove_file = match mode {
-        PurgeMode::KeepMedia => false,
+        PurgeMode::KeepMedia | PurgeMode::KeepMediaAlsoIfReplaced => false,
         PurgeMode::DeleteMediaIfUnreferenced | PurgeMode::DeleteMediaAlsoIfReplaced => {
             remaining_refs == 0 && !path.is_empty()
         }

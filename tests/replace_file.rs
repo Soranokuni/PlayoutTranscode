@@ -378,11 +378,13 @@ async fn the_old_file_is_kept_for_a_day_and_known_as_in_use() {
     };
     let (status, v) = purge("").await;
     assert_eq!((status, &v["error"]), (409, &json!("recently_replaced")));
+    // Undo needs the asset as well, not only its file.
+    assert_eq!(purge("&delete_file=false").await.0, 409);
     let kept = async || {
         let v = s.get_json("/api/v2/recycle-bin/replaced").await;
         v["kept"].as_array().unwrap().iter().map(|k| k["uuid"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
-    assert_eq!(kept().await, [new.uuid.clone()]);
+    assert_eq!(kept().await, std::slice::from_ref(&new.uuid));
     let r = s.confirmed(Method::DELETE, "/api/v2/recycle-bin/purge", json!({})).await;
     let v: Value = r.json().await.unwrap();
     assert_eq!((&v["rows_deleted"], &v["warnings"]), (&json!(0), &json!([format!("recently_replaced:{}", new.uuid)])));

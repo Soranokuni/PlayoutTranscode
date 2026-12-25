@@ -1,6 +1,6 @@
 import { nextTick } from 'vue'
 import { expect, it } from 'vitest'
-import { asset, button, calls, job, mountApp, open, routes, settle } from './helpers'
+import { FakeEvents, asset, button, calls, job, mountApp, open, routes, settle } from './helpers'
 
 const clip = (n: number, over = {}) => asset(n, { duration_ms: 60_000, trim_out_ms: 60_000, fps_num: 25, fps_den: 1, ...over })
 const side = (over = {}) => ({
@@ -203,3 +203,83 @@ it('leaves it in the bin when that is emptied', async () => {
   expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual(['/api/assets/uuid-3/purge?delete_file=true&only_binned=true'])
 })
 
+
+it('deletes nothing before it knows what has to stay', async () => {
+  await library({ ...inBin, 'GET /api/v2/recycle-bin/replaced': () => ({ status: 504, body: { error: 'timeout' } }) })
+  await open('/library/bin/uuid-2')
+  button('Διαγραφή…', detail()).click()
+  await settle()
+  expect(button('Σβήσ’ το οριστικά', dialog()!).disabled).toBe(true)
+  expect(dialog()!.textContent).toContain('Δεν σβήνω τίποτα πριν μάθω.')
+  routes['GET /api/v2/recycle-bin/replaced'] = inBin['GET /api/v2/recycle-bin/replaced']
+  button('Δοκίμασε ξανά', dialog()!).click()
+  await settle()
+  expect(dialog()!.textContent).toContain('Αντικαταστάθηκε πριν από 3 ώρες.')
+  expect(button('Σβήσ’ το οριστικά', dialog()!).disabled).toBe(true)
+  expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+})
+
+it('asks again when the service knows of a replacement that the page did not', async () => {
+  await library({
+    ...inBin,
+    'GET /api/v2/recycle-bin/replaced': { hours: 24, kept: [] },
+    'DELETE /api/assets/uuid-2/purge': (_: RequestInit, url: URL) =>
+      url.searchParams.has('confirm_replaced') ? { body: { media_removed: false, warnings: [] } } : { status: 409, body: { error: 'recently_replaced' } },
+  })
+  await open('/library/bin/uuid-2')
+  button('Διαγραφή…', detail()).click()
+  await settle()
+  button('Σβήσ’ το οριστικά', dialog()!).click()
+  await settle()
+  const yes = button('Σβήσ’ το οριστικά', dialog()!)
+  expect(yes.disabled).toBe(true)
+  ;[...dialog()!.querySelectorAll<HTMLInputElement>('input[type=checkbox]')].at(-1)!.click()
+  await nextTick()
+  yes.click()
+  await settle()
+  expect(dialog()).toBeNull()
+  expect(calls.filter((c) => c.method === 'DELETE').at(-1)!.path).toContain('confirm_replaced=true')
+})
+
+it('warns only about the clips that go', async () => {
+  await library({ ...inBin, 'POST /api/v2/in-use/check': { known: true, truncated: false, used: [{ uuid: 'uuid-2', by_uuid: 'uuid-1', display_name: 'clip 1', client: 'aether', at: '2026-01-01T00:00:00Z', fresh: true }] } })
+  await open('/library/bin')
+  button('Άδειασε τον κάδο…').click()
+  await settle()
+  expect(dialog()!.textContent).toContain('1 μένει στον κάδο.')
+  expect(dialog()!.textContent).not.toContain('Ο Aether το έχει στο πρόγραμμα')
+})
+
+it('says when Aether has not told what it plays', async () => {
+  await compared({ 'POST /api/v2/in-use/check': { known: false, truncated: false, used: [] } })
+  expect(dialog()!.textContent).toContain('Δεν ξέρω αν το έχει ο Aether στο πρόγραμμα.')
+})
+
+it('does not turn an open window into another one', async () => {
+  let answer = (_: unknown) => {}
+  await library({
+    'GET /api/v2/assets/uuid-1/replace': standing(true),
+    'POST /api/v2/assets/uuid-1/replace/undo': () => new Promise((done) => (answer = done as never)),
+  })
+  button('Αναίρεση', detail()).click()
+  await settle()
+  button('Αντικατάσταση αρχείου…', detail()).click()
+  await settle()
+  answer({ body: { now: side(), after: side() } })
+  await settle()
+  expect(dialog()!.querySelector('h2')!.textContent).toBe('Με ποιο αρχείο;')
+})
+
+it('drops a cut that was made on the other film', async () => {
+  await library()
+  const out = () => [...detail().querySelectorAll<HTMLElement>('.trim button')].map((b) => b.textContent!.trim())
+  detail().querySelector<HTMLElement>('.player, video')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', bubbles: true }))
+  await settle()
+  expect(out()).toContain('Άκυρο')
+  routes['GET /api/assets'] = [clip(1, { current_path: 'D:\\out\\9.mp4' }), clip(2)]
+  FakeEvents.last.say('assets_changed', { uuid: 'uuid-1' })
+  routes['GET /api/assets/uuid-1'] = clip(1, { current_path: 'D:\\out\\9.mp4' })
+  await settle()
+  await settle()
+  expect(out()).not.toContain('Άκυρο')
+})

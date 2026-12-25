@@ -6,13 +6,17 @@
     :detail="detail"
     :confirm-label="t(asked?.kind === 'trash' ? 'lib.remove' : asked?.kind === 'purge' ? 'lib.askPurgeOk' : 'bin.emptyOk')"
     :busy="working"
-    :blocked="!looked || !asked?.clips.length || (!!replacedAt && !sure)"
+    :blocked="looked !== 'yes' || !asked?.clips.length || (needsYes && !sure)"
     @cancel="cancel"
     @confirm="confirm"
   >
     <template #extra>
-      <div v-if="replacedAt" class="notice-box red replaced">
-        <b>{{ t('replace.purge', { ago: ago(replacedAt) }) }}</b>
+      <div v-if="looked === 'no'" class="notice-box amb replaced" role="alert">
+        <b>{{ t('replace.notLooked') }}</b>
+        <button type="button" class="btn btn--sm" @click="lookBack(asked!)">{{ t('player.again') }}</button>
+      </div>
+      <div v-if="needsYes" class="notice-box red replaced">
+        <b>{{ replacedAt ? t('replace.purge', { ago: ago(replacedAt) }) : t('replace.refused') }}</b>
         <ul>
           <li>{{ t('replace.purgeUndo') }}</li>
           <li>{{ t('replace.purgeAir') }}</li>
@@ -24,16 +28,16 @@
         <p>{{ t('replace.stayWhy') }}</p>
       </div>
       <p v-if="use === null" class="muted" role="status">{{ t('use.asking') }}</p>
-      <template v-else-if="use.used.length">
+      <template v-else-if="used.length">
         <p class="warn-text">
           <b>{{ t('use.used', { n: usedCount }) }}</b>
         </p>
         <ul class="small">
-          <li v-for="u in use.used.slice(0, 5)" :key="`${u.uuid} ${u.client}`">
+          <li v-for="u in used.slice(0, 5)" :key="`${u.uuid} ${u.client}`">
             {{ nameOf(u) }}: {{ u.fresh ? t('use.now') : t('use.before', { at: when(u.at) }) }}
           </li>
         </ul>
-        <p v-if="use.used.length > 5" class="small muted">{{ t('use.more', { n: use.used.length - 5 }) }}</p>
+        <p v-if="used.length > 5" class="small muted">{{ t('use.more', { n: used.length - 5 }) }}</p>
       </template>
       <p v-else-if="!use.known" class="warn-text">{{ t('use.unknown') }}</p>
       <p v-else-if="use.truncated" class="warn-text">{{ t('use.truncated') }}</p>
@@ -46,7 +50,7 @@
           <em v-if="asked.clips[0]!.shared">{{ t('lib.fileKept', { n: asked.clips[0]!.shared }) }}</em>
         </span>
       </label>
-      <label v-if="replacedAt" class="also">
+      <label v-if="needsYes" class="also">
         <input v-model="sure" type="checkbox" />
         <span>{{ t('replace.sure') }}</span>
       </label>
@@ -99,10 +103,13 @@ const use = ref<InUse | null>(null)
 /** The files that clips played until a short time ago, and since when not. */
 const recent = ref(new Map<string, string>())
 const replacedAt = computed(() => (asked.value?.kind === 'purge' ? recent.value.get(asked.value.clips[0]!.uuid) : undefined))
+/** The service would not, because of a replacement that was not known here. */
+const refused = ref(false)
+const needsYes = computed(() => !!replacedAt.value || refused.value)
 const staying = ref<(Doomed & { at: string })[]>([])
 const sure = ref(false)
 /** Nothing goes before it is known what has to stay. */
-const looked = ref(true)
+const looked = ref<'' | 'yes' | 'no'>('')
 const working = ref(false)
 const done = ref(0)
 
@@ -115,7 +122,7 @@ function ask(kind: Kind, clips: AssetRecord[]) {
   alsoFile.value = false
   done.value = 0
   sure.value = false
-  looked.value = kind === 'trash'
+  refused.value = false
   recent.value = new Map()
   staying.value = []
   asked.value = {
@@ -131,15 +138,19 @@ function ask(kind: Kind, clips: AssetRecord[]) {
   }
   void lookUp(asked.value)
   if (kind === 'empty') void weigh(asked.value)
-  if (kind !== 'trash') void lookBack(asked.value)
+  if (kind === 'trash') looked.value = 'yes'
+  else void lookBack(asked.value)
 }
 
 /** The service keeps these for a day: they may be on air, and undo needs them. */
 async function lookBack(about: NonNullable<typeof asked.value>) {
+  looked.value = ''
   const r = await call<{ kept: { uuid: string; replaced_at: string }[] }>('/api/v2/recycle-bin/replaced')
-  if (asked.value !== about || working.value) return
-  looked.value = true
-  recent.value = new Map(r.data.kept?.map((k) => [k.uuid, k.replaced_at]))
+  if (asked.value !== about) return
+  // No answer is not a no.
+  if (!r.ok || !r.data.kept) return void (looked.value = 'no')
+  looked.value = 'yes'
+  recent.value = new Map(r.data.kept.map((k) => [k.uuid, k.replaced_at]))
   if (about.kind !== 'empty') return
   staying.value = about.clips.flatMap((c) => (recent.value.has(c.uuid) ? [{ ...c, at: recent.value.get(c.uuid)! }] : []))
   if (!staying.value.length) return
@@ -170,7 +181,12 @@ async function lookUp(about: NonNullable<typeof asked.value>) {
 /** A sub-clip of the same file is called by its own name. */
 const nameOf = (u: InUse['used'][number]) =>
   (u.by_uuid === u.uuid && asked.value?.clips.find((c) => c.uuid === u.uuid)?.name) || u.display_name
-const usedCount = computed(() => new Set(use.value?.used.map((u) => u.uuid)).size)
+/** Of those that go: the ones that stay were asked about too. */
+const used = computed(() => {
+  const stay = new Set(staying.value.map((c) => c.uuid))
+  return use.value?.used.filter((u) => !stay.has(u.uuid)) ?? []
+})
+const usedCount = computed(() => new Set(used.value.map((u) => u.uuid)).size)
 const title = computed(() => {
   const a = asked.value
   if (!a) return ''
@@ -204,13 +220,15 @@ async function confirm() {
   if (!a || working.value) return
   working.value = true
   stopped = false
+  refused.value = false
   try {
     if (a.kind === 'trash') await trash(a.clips[0]!)
     else if (a.kind === 'purge') await purge(a.clips[0]!, alsoFile.value)
     else await empty(a.clips)
   } finally {
     working.value = false
-    asked.value = null
+    // Asked again, with what was not known the first time.
+    if (!refused.value) asked.value = null
     emit('done')
   }
 }
@@ -224,7 +242,7 @@ async function trash(c: Doomed) {
 
 async function purge(c: Doomed, withFile: boolean) {
   const r = await purgeAsset(c.uuid, withFile, c.binned, sure.value)
-  if (r.error === 'recently_replaced') return void toast('warning', t('common.failed'), t('replace.keptNow'))
+  if (r.error === 'recently_replaced') return void (refused.value = true)
   if (r.error === 'not_in_bin') return void toast('warning', t('bin.spared'), c.name)
   if (!r.success) return void toast('error', t('common.failed'), r.error)
   // Never a plain "deleted" for a file that is still there.

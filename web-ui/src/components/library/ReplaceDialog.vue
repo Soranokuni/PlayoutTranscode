@@ -83,6 +83,7 @@
               <b>{{ t('replace.inList') }}</b>
               <p>{{ t('replace.inListWhy') }}</p>
             </div>
+            <p v-else-if="notSure" class="hint">{{ t('replace.notSaid') }}</p>
             <p class="keep"><b>{{ t('replace.keeps') }}</b> {{ kept }}. {{ t('replace.newGoes', { name: clipName(other!) }) }}</p>
           </template>
         </div>
@@ -133,6 +134,8 @@ const other = shallowRef<AssetRecord | null>(null)
 const plan = shallowRef<Plan | null>(null)
 const policy = ref<'' | 'clamp' | 'reset'>('')
 const onAir = ref(false)
+/** Aether has not said, or not all of it. */
+const notSure = ref(false)
 const busy = ref(false)
 const back = shallowRef<{ now: Pick<FileSide, 'current_path' | 'duration_ms'>; after: Pick<FileSide, 'current_path' | 'duration_ms'> } | null>(null)
 const oldFrames = shallowRef<Frames | null>(null)
@@ -189,29 +192,34 @@ const choices = computed(() => {
 })
 
 // --- What changes -------------------------------------------------------
+let seq = 0
 async function compare(by: AssetRecord) {
   const of = clip.value!
+  const mine = ++seq
   other.value = by
   plan.value = null
   policy.value = ''
-  onAir.value = false
+  onAir.value = notSure.value = false
   step.value = 'compare'
   await nextTick()
   no.value?.focus()
   const [r] = await Promise.all([ask({ with_uuid: by.uuid, dry_run: true }), lookUp(of.uuid)])
-  if (step.value !== 'compare' || clip.value !== of || other.value !== by) return
+  if (mine !== seq || step.value !== 'compare') return
   if (!r.ok) {
     toast('error', t('replace.notNow'), whyNot(r.error))
     return pick(of)
   }
   plan.value = r.data as Plan
-  oldFrames.value = plan.value.old.file_present ? framesOf(of.uuid) : null
-  newFrames.value = framesOf(by.uuid)
+  // On air the service lets two play, and the clip itself may be one of them.
+  oldFrames.value = plan.value.old.file_present ? framesOf(of.uuid, { only: 2 }) : null
+  newFrames.value = framesOf(by.uuid, { after: oldFrames.value?.over })
 }
 const ask = (body: object) => call<Plan>(replacePath(clip.value!.uuid), { method: 'POST', body })
 async function lookUp(uuid: string) {
-  const r = await call<{ used: unknown[] }>('/api/v2/in-use/check', { method: 'POST', body: { uuids: [uuid] } })
-  if (clip.value?.uuid === uuid) onAir.value = !!r.data.used?.length
+  const r = await call<{ known: boolean; truncated: boolean; used: unknown[] }>('/api/v2/in-use/check', { method: 'POST', body: { uuids: [uuid] } })
+  if (clip.value?.uuid !== uuid) return
+  onAir.value = !!r.data.used?.length
+  notSure.value = !r.ok || r.data.known !== true || r.data.truncated === true
 }
 
 /** What it will play, or null while that is still to be decided. */
@@ -300,6 +308,8 @@ async function replace() {
 async function askUndo(of: AssetRecord) {
   if (step.value) return
   const r = await call<{ now: FileSide; after: FileSide }>(`${replacePath(of.uuid)}/undo`, { method: 'POST', body: { dry_run: true } })
+  // Meanwhile another window may have been opened.
+  if (step.value) return
   if (!r.ok) return void toast('warning', t('replace.undoNot'), whyNot(r.error))
   clip.value = of
   back.value = r.data.now && r.data.after ? { now: r.data.now, after: r.data.after } : null
