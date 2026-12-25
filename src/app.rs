@@ -118,6 +118,11 @@ pub async fn run_service(
     // installation exactly as it was. The message has to carry the whole fix:
     // a station that already runs this way meets it on its first start after
     // an upgrade.
+    let listen_host = config::listen_host(&app_config.server.bind_address).map_err(|reason| {
+        let message = bad_address_refusal(&reason, &config_path);
+        tracing::error!("{}", message);
+        anyhow::anyhow!("{}", message)
+    })?;
     if let Err(reason) =
         config::check_exposed_bind(&app_config.server.bind_address, &app_config.server.api_token)
     {
@@ -146,8 +151,7 @@ pub async fn run_service(
     bootstrap::set_toolchain_policy(app_config.effective_toolchain_policy());
 
     let port = app_config.server.web_port;
-    let bind_addr = app_config.server.bind_address.clone();
-    let url = format!("http://{}:{}", bind_addr, port);
+    let url = format!("http://{}:{}", listen_host, port);
     println!("\n  PlayoutTranscode web UI starting at {}\n", url);
     tracing::info!("PlayoutTranscode starting on {}", url);
 
@@ -567,6 +571,15 @@ fn open_bind_refusal(reason: &str, config_path: &std::path::Path) -> String {
          open Command Prompt as administrator, run: \"{exe}\" gen-token --config \"{path}\" and \
          enter the token it prints in Aether and in the web UI. (2) If only this computer uses it, open {path} and set \
          bind_address = \"127.0.0.1\" under [server]."
+    )
+}
+
+/// The same for an address nothing can listen on. A token does not help here.
+fn bad_address_refusal(reason: &str, config_path: &std::path::Path) -> String {
+    format!(
+        "Refusing to start: {reason}. Nothing was changed. To fix it, open {}, set bind_address under [server], \
+         and start the service again. For this computer only, it is bind_address = \"127.0.0.1\".",
+        config_path.display()
     )
 }
 

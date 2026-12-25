@@ -318,19 +318,45 @@ pub fn tokens_match(expected: &str, provided: &str) -> bool {
     diff == 0
 }
 
+/// The address in `bind_address`, with or without the brackets of a v6 one.
+/// `None` for a name, and for a v6 address with a scope (`fe80::1%5`).
+pub fn listen_ip(bind_address: &str) -> Option<std::net::IpAddr> {
+    let host = bind_address.trim();
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok().map(Into::into),
+        None => host.parse().ok(),
+    }
+}
+
+/// What the listener is given for `bind_address`, in front of `:port`.
+///
+/// `[127.0.0.1]` used to count as loopback and pass every check, and then
+/// nothing could listen there: the service ended with "failed to bind", which
+/// says nothing about the brackets. What the checks read and what the listener
+/// opens is one reading now.
+pub fn listen_host(bind_address: &str) -> Result<String, String> {
+    let host = bind_address.trim();
+    match listen_ip(host) {
+        Some(ip @ std::net::IpAddr::V4(_)) => return Ok(ip.to_string()),
+        Some(ip) => return Ok(format!("[{ip}]")),
+        None => {}
+    }
+    let scoped = host.split_once('%').is_some_and(|(ip, scope)| {
+        ip.parse::<std::net::Ipv6Addr>().is_ok() && !scope.is_empty() && scope.chars().all(char::is_alphanumeric)
+    });
+    let name = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c));
+    if scoped || name {
+        return Ok(host.to_string());
+    }
+    Err(format!(
+        "server.bind_address '{bind_address}' is not an address. Write an IP address of this computer without \
+         a port, e.g. 127.0.0.1, ::1 or 0.0.0.0. Only an IPv6 address can have brackets, e.g. [::1]"
+    ))
+}
+
 /// True when `bind_address` only accepts connections from this machine.
 pub fn is_loopback_bind(bind_address: &str) -> bool {
-    let host = bind_address
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
-    }
+    bind_address.trim().eq_ignore_ascii_case("localhost") || listen_ip(bind_address).is_some_and(|ip| ip.is_loopback())
 }
 
 /// Refuse a listener that would open the API to the network without a usable
@@ -343,6 +369,7 @@ pub fn is_loopback_bind(bind_address: &str) -> bool {
 ///
 /// Never puts the token in the message.
 pub fn check_exposed_bind(bind_address: &str, api_token: &str) -> Result<(), String> {
+    listen_host(bind_address)?;
     if is_loopback_bind(bind_address) {
         return Ok(());
     }
@@ -1742,6 +1769,7 @@ impl AppConfig {
 
     /// The settings themselves, whether or not the folders answer right now.
     pub fn check_settings(&self) -> Result<(), String> {
+        listen_host(&self.server.bind_address)?;
         // Binding anywhere other than loopback exposes every mutating route to
         // the LAN, so it is allowed only with an API token set (F-02).
         check_exposed_bind(&self.server.bind_address, &self.server.api_token)
@@ -2273,6 +2301,42 @@ mod bind_tests {
         assert!(!is_loopback_bind("192.168.1.10"));
         assert!(!is_loopback_bind("::"));
         assert!(!is_loopback_bind(""));
+        for never in ["[127.0.0.1]", "[localhost]", "[[::1]]", "[::1", "::1]", "127.0.0.1:4353", "127.0.0.1.lan"] {
+            assert!(!is_loopback_bind(never), "{never}");
+        }
+    }
+
+    /// What passes is what a listener can be opened on, and as the same thing.
+    #[test]
+    fn the_address_is_read_once_for_the_checks_and_the_listener() {
+        for (written, opened) in [
+            ("127.0.0.1", "127.0.0.1"),
+            (" 127.0.0.1 ", "127.0.0.1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("::1", "[::1]"),
+            ("[::1]", "[::1]"),
+            (" [::1]\t", "[::1]"),
+            ("::", "[::]"),
+            ("localhost", "localhost"),
+            ("media-pc.lan", "media-pc.lan"),
+            ("fe80::1%5", "fe80::1%5"),
+        ] {
+            assert_eq!(listen_host(written).as_deref(), Ok(opened), "{written:?}");
+        }
+        for wrong in [
+            "", "  ", "[127.0.0.1]", "[0.0.0.0]", "[localhost]", "[]", "[[::1]]", "[::1", "::1]", "[ ::1 ]", "[::1]:4353",
+            "127.0.0.1:4353", "127.0.0. 1", "http://127.0.0.1", "[fe80::1%5]", "fe80::1%", "127.0.0.1,0.0.0.0",
+        ] {
+            let said = listen_host(wrong).expect_err(wrong);
+            assert!(said.contains(&format!("'{wrong}'")) && said.contains("e.g. 127.0.0.1"), "{said}");
+            // A token makes no address out of it.
+            assert_eq!(check_exposed_bind(wrong, &gen_api_token()), Err(said), "{wrong:?}");
+        }
+        let dir = tmp_dir("brackets");
+        let mut cfg = base_config(&dir);
+        cfg.server.bind_address = "[127.0.0.1]".into();
+        assert!(cfg.validate().unwrap_err().contains("brackets"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn base_config(dir: &std::path::Path) -> AppConfig {
@@ -2312,7 +2376,7 @@ mod bind_tests {
                 assert!(check_exposed_bind(bind, token).is_ok(), "{bind} {token:?}");
             }
         }
-        for bind in ["0.0.0.0", "::", "192.168.1.10", "media-pc", ""] {
+        for bind in ["0.0.0.0", " 0.0.0.0 ", "::", "[::]", "192.168.1.10", "media-pc"] {
             assert!(check_exposed_bind(bind, "").is_err(), "{bind:?}");
             assert!(check_exposed_bind(bind, "short").is_err(), "{bind:?}");
             assert!(check_exposed_bind(bind, &gen_api_token()).is_ok(), "{bind:?}");

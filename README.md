@@ -283,6 +283,7 @@ target_folder = "D:/Media/Mezzanine"
 
 [server]
 web_port = 4353
+# An IP address of this computer, without a port. An IPv6 one may have brackets.
 bind_address = "127.0.0.1"
 # Extra browser origins allowed by CORS. Loopback origins on web_port are
 # always allowed; this is only needed for the Vue dev server.

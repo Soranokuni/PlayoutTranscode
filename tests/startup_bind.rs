@@ -126,6 +126,22 @@ fn an_open_bind_without_a_token_is_refused_before_the_database_opens() {
     assert!(!has_db, "the registry must not be touched by a refused start");
 }
 
+/// It passed the checks as loopback, and then ended with a bind error that did
+/// not name the brackets.
+#[test]
+fn an_address_nothing_can_listen_on_is_refused_with_what_to_write() {
+    for (tag, bind, token) in [("brackets", "[127.0.0.1]", ""), ("empty", " ", TOKEN)] {
+        let (stderr, log, has_db) = refused(tag, bind, token);
+        for text in [&stderr, &log] {
+            for needle in ["Refusing to start", &format!("'{bind}'"), "is not an address", "station.toml"] {
+                assert!(text.contains(needle), "missing {needle:?} in: {text}");
+            }
+            assert!(!text.contains("gen-token") && !text.contains(TOKEN), "{text}");
+        }
+        assert!(!has_db, "the registry must not be touched by a refused start");
+    }
+}
+
 #[test]
 fn an_open_bind_with_an_unusable_token_is_refused_without_printing_it() {
     let (stderr, log, _) = refused("weak-token", "0.0.0.0", "hunter2-weak");
