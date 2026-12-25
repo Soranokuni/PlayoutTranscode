@@ -265,6 +265,7 @@ mod playout_contract {
             true_peak_dbtp: -1.5,
             lra_lu: 7.0,
             mode: "ebu_r128".into(),
+            output_lufs: Some(-22.9),
         })
         .unwrap();
         db::record_qc_and_loudness(&s.pool, uuid, Some(&qc.to_string()), Some(&loudness))

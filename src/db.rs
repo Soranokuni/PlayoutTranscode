@@ -88,10 +88,14 @@ pub struct MediaAsset {
 /// PlayOut reads. The sidecar keeps the full [`crate::identity::LoudnessInfo`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AssetLoudness {
+    /// These three are of the source, before it was corrected.
     pub integrated_lufs: f64,
     pub true_peak_dbtp: f64,
     pub lra_lu: f64,
     pub mode: String,
+    /// Of the finished file, where the check measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_lufs: Option<f64>,
 }
 
 impl From<&crate::identity::LoudnessInfo> for AssetLoudness {
@@ -101,6 +105,7 @@ impl From<&crate::identity::LoudnessInfo> for AssetLoudness {
             true_peak_dbtp: l.true_peak_dbtp,
             lra_lu: l.lra,
             mode: l.normalization_mode.clone(),
+            output_lufs: None,
         }
     }
 }
@@ -6355,6 +6360,7 @@ mod tests {
             true_peak_dbtp: -1.2,
             lra_lu: 6.5,
             mode: "ebu_r128".into(),
+            output_lufs: Some(-22.9),
         };
         let qc_json = serde_json::to_string(&qc).unwrap();
         let loudness_json = serde_json::to_string(&loudness).unwrap();
@@ -6378,6 +6384,7 @@ mod tests {
             assert_eq!(v["loudness"]["integrated_lufs"], -23.1, "{uuid}");
             assert_eq!(v["loudness"]["lra_lu"], 6.5, "{uuid}");
             assert_eq!(v["loudness"]["mode"], "ebu_r128", "{uuid}");
+            assert_eq!(v["loudness"]["output_lufs"], -22.9, "{uuid}");
         }
         assert!(qc_backfill_targets(&pool).await.unwrap().is_empty());
 

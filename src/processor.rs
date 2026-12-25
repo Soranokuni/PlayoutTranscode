@@ -2475,9 +2475,10 @@ fn process_file_inner(
             // C-13: what the asset payload serves, written in `mark_ready`'s
             // transaction so a `ready` row never goes out without its report.
             let qc_report_json = serde_json::to_string(&qc_report).ok();
+            let output_lufs = output_probe.output_loudness.map(|o| o.integrated_lufs).filter(|l| l.is_finite());
             let loudness_json = sidecar_loudness
                 .as_ref()
-                .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
+                .and_then(|l| serde_json::to_string(&db::AssetLoudness { output_lufs, ..l.into() }).ok());
 
             // Within the length of the output, which is what the trims use too.
             let analysis = result.detected.clone().map(|d| d.finish(duration_ms));
