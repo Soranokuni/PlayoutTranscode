@@ -362,6 +362,20 @@ New optional fields. All that is not sent stays as it is.
 After each of them the file and the settings are as they were. A client that leaves, or gets the `504` after 30 s,
 does not stop the change: the audit log then has a second line, with what was saved.
 
+## 6j. The film of a running job (4.0.0, additive)
+
+`GET /api/v2/jobs/{id}/film` → 200 `image/bmp`, `Cache-Control: private, no-store`: ten tiles of 160x90 side by side,
+from the middle of each tenth of the **source** of a job that is processed now, to lay its progress over. Otherwise
+404 `{ "error": "no_film" }`, whatever the reason: the page then shows its plain bar.
+
+- Made when the first page asks, which waits for it, 20 s at most and usually one to four. Everybody who asks gets the
+  same one. It is kept in memory only, until the job ends.
+- One try for each `attempt`: a source it cannot be made from is not read again for it. One at a time over the whole
+  service; a job whose turn did not come within the 20 s can be asked for again.
+- None before the probe is done (`duration_ms` is 0), under 2 s, while Aether is on air or was when contact was lost,
+  in the `light` profile and with `[performance] previews = "off"`. Going on air and the end of the job stop one that
+  is being made.
+
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 
 Wire format is a JSON envelope string broadcast on a tokio broadcast channel (`src/jobs.rs:167-170`), re-emitted as an SSE `event`/`data` pair:

@@ -189,6 +189,7 @@ pub struct ServiceHandle {
     pub slots: Slots,
     pub air_guard: AirGuard,
     pub previews: Arc<crate::previews::Progress>,
+    pub films: crate::film::Films,
     pub uploads: crate::upload::Uploads,
     /// Input folders that could not be reached at the last look.
     pub missing_folders: Arc<parking_lot::Mutex<std::collections::BTreeSet<String>>>,
@@ -214,6 +215,7 @@ impl ServiceHandle {
             ))),
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
             previews: Arc::default(),
+            films: Default::default(),
             uploads: Default::default(),
             missing_folders: Default::default(),
         }

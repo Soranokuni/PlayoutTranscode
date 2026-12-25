@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const TILE_W: usize = 160;
-const TILE_H: usize = 90;
+pub(crate) const TILE_W: usize = 160;
+pub(crate) const TILE_H: usize = 90;
 const MAX_TILES: i64 = 60;
 /// Up to here every picture is decoded; above, only the keyframes that are shown.
 const SHORT_MS: i64 = 40_000;
@@ -284,7 +284,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn situation(&self, handle: &ServiceHandle) -> Situation {
+    pub(crate) fn situation(&self, handle: &ServiceHandle) -> Situation {
         let guard = &handle.air_guard;
         Situation {
             paused: handle.slots.paused_since().is_some(),
@@ -731,7 +731,7 @@ fn no_answer(e: sqlx::Error) -> Failure {
 }
 
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     /// The run ended or something more important came. Not a try.
     Interrupted,
     /// Says nothing about the file.
@@ -750,11 +750,11 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-struct Maker<'a> {
-    tools: &'a ToolPaths,
-    dir: &'a Path,
+pub(crate) struct Maker<'a> {
+    pub(crate) tools: &'a ToolPaths,
+    pub(crate) dir: &'a Path,
     /// For catching up: lowest priority, and a limit on the reading.
-    gently: bool,
+    pub(crate) gently: bool,
 }
 
 impl Maker<'_> {
@@ -827,7 +827,7 @@ impl Maker<'_> {
         self.ffmpeg_and_log(args, timeout, read).map(|(answer, _)| answer)
     }
 
-    fn ffmpeg_and_log<T: Send + 'static>(
+    pub(crate) fn ffmpeg_and_log<T: Send + 'static>(
         &self,
         args: &[String],
         timeout: Duration,
@@ -974,7 +974,7 @@ fn read_sound(mut pipe: impl Read, duration_ms: i64, rate: Option<u32>) -> Sound
     }
 }
 
-fn secs(ms: i64) -> String {
+pub(crate) fn secs(ms: i64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
@@ -994,7 +994,7 @@ fn thumb_moments(from: i64, to: i64) -> Vec<i64> {
 /// Both fields of an interlaced picture as one full picture, without combing.
 /// Progressive pictures pass untouched. It looks at one picture at a time and is
 /// the dearest step, so it comes after the choice of pictures.
-const NO_COMBING: &str = "estdif=mode=frame:deint=interlaced";
+pub(crate) const NO_COMBING: &str = "estdif=mode=frame:deint=interlaced";
 
 fn thumb_args(path: &str, from: i64, length: i64, shown: i64, jpeg: &Path) -> Vec<String> {
     let graph = format!(
