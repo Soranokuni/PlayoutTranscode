@@ -2859,21 +2859,55 @@ pub async fn purge_single_asset_with_context(
     managed_target_dir: Option<&Path>,
     watch_dir: Option<&Path>,
 ) -> Result<StructuredPurgeResult, sqlx::Error> {
-    let asset = find_by_uuid_raw(pool, uuid).await?;
-    let Some(a) = asset else {
-        return Ok(StructuredPurgeResult {
-            operation: "purge_asset".to_string(),
-            rows_deleted: 0,
-            media_removed: false,
-            sidecar_removed: false,
-            skipped_referenced_files: Vec::new(),
-            cleanup_failures: Vec::new(),
-            warnings: vec!["asset_not_found".to_string()],
-        });
+    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, false).await
+}
+
+/// The same, unless the asset has left the recycle bin since it was seen
+/// there. Then nothing is deleted, and the only warning is `not_in_bin`.
+pub async fn purge_binned_asset_with_context(
+    pool: &SqlitePool,
+    uuid: &str,
+    mode: PurgeMode,
+    managed_target_dir: Option<&Path>,
+    watch_dir: Option<&Path>,
+) -> Result<StructuredPurgeResult, sqlx::Error> {
+    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, true).await
+}
+
+async fn purge_asset(
+    pool: &SqlitePool,
+    uuid: &str,
+    mode: PurgeMode,
+    managed_target_dir: Option<&Path>,
+    watch_dir: Option<&Path>,
+    only_binned: bool,
+) -> Result<StructuredPurgeResult, sqlx::Error> {
+    let nothing = |why: &str| StructuredPurgeResult {
+        operation: "purge_asset".to_string(),
+        rows_deleted: 0,
+        media_removed: false,
+        sidecar_removed: false,
+        skipped_referenced_files: Vec::new(),
+        cleanup_failures: Vec::new(),
+        warnings: vec![why.to_string()],
+    };
+    let Some(a) = find_by_uuid_raw(pool, uuid).await? else {
+        return Ok(nothing("asset_not_found"));
     };
 
     let path = a.current_path.clone();
-    purge_row_by_uuid(pool, uuid).await?;
+    if only_binned {
+        // In the DELETE itself: a restore may come at any moment before it.
+        let gone = sqlx::query("DELETE FROM media_assets WHERE uuid = ?1 AND deleted_at IS NOT NULL")
+            .bind(uuid)
+            .execute(pool)
+            .await?;
+        if gone.rows_affected() == 0 {
+            return Ok(nothing("not_in_bin"));
+        }
+    } else {
+        purge_row_by_uuid(pool, uuid).await?;
+    }
 
     let remaining_refs = count_rows_by_path(pool, &path).await?;
     crate::previews::forget(pool, uuid, &path, remaining_refs == 0).await;
@@ -3010,7 +3044,7 @@ pub async fn purge_folder_with_context(
     let mut all_warnings = Vec::new();
 
     for a in assets {
-        let res = purge_single_asset_with_context(
+        let res = purge_binned_asset_with_context(
             pool,
             &a.uuid,
             mode,
@@ -3053,7 +3087,7 @@ pub async fn purge_recycle_bin_with_context(
     let mut all_warnings = Vec::new();
 
     for a in trashed {
-        let res = purge_single_asset_with_context(
+        let res = purge_binned_asset_with_context(
             pool,
             &a.uuid,
             mode,
@@ -3118,7 +3152,7 @@ pub async fn auto_purge_expired_with_context(
     let mut all_warnings = Vec::new();
 
     for a in expired {
-        let res = purge_single_asset_with_context(
+        let res = purge_binned_asset_with_context(
             pool,
             &a.uuid,
             mode,

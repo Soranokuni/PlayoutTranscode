@@ -747,6 +747,37 @@ async fn a_file_can_be_renamed_binned_and_purged_while_it_plays() {
 }
 
 /// Everything this test binary logs, from the first call on.
+/// Emptying the bin takes a while, and somebody may take a clip back meanwhile.
+#[tokio::test]
+async fn a_clip_that_was_restored_is_not_purged_with_the_bin() {
+    let s = spawn_test_server().await;
+    let confirm = [("X-Confirm-Destructive", "yes")];
+    let (back, kept) = media(&s, "back.mp4", b"back").await;
+    let (gone, lost) = media(&s, "gone.mp4", b"gone").await;
+    for uuid in [&back, &gone] {
+        assert_eq!(call(&s, Method::POST, &format!("/api/assets/{uuid}/trash"), &[], None).await.status(), 200);
+    }
+    assert_eq!(call(&s, Method::POST, &format!("/api/assets/{back}/restore"), &[], None).await.status(), 200);
+
+    let purge = |uuid: &str| format!("/api/assets/{uuid}/purge?delete_file=true&only_binned=true");
+    let r = call(&s, Method::DELETE, &purge(&back), &confirm, None).await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(json_of(r).await["error"], "not_in_bin");
+    assert!(kept.exists());
+    assert_eq!(s.get(&format!("/api/assets/{back}")).await.status(), 200);
+
+    let r = call(&s, Method::DELETE, &purge(&gone), &confirm, None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(json_of(r).await["media_removed"], true);
+    assert!(!lost.exists());
+    assert_eq!(call(&s, Method::DELETE, &purge(&gone), &confirm, None).await.status(), 404);
+
+    // What cannot be read is not taken for "no condition".
+    let odd = format!("/api/assets/{back}/purge?delete_file=true&only_binned=1");
+    assert_eq!(call(&s, Method::DELETE, &odd, &confirm, None).await.status(), 400);
+    assert!(kept.exists());
+}
+
 fn log() -> &'static parking_lot::Mutex<Vec<u8>> {
     static LOG: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
     static ONCE: std::sync::Once = std::sync::Once::new();

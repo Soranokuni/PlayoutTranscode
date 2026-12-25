@@ -41,7 +41,7 @@ Status codes used: `200 OK`, `201 Created`, `404`, `409 Conflict`, `422 Unproces
 | `/api/service/install` | POST | — | `{"success": true, "message"}` or `{"success": false, "error"}` |
 | `/api/service/uninstall` | POST | — | `{"success": true, "message"}` or `{"success": false, "error"}` |
 | `/api/assets?status=` | GET | optional `status` query | `AssetResponse[]` |
-| `/api/assets/{uuid}/purge?delete_file=` | DELETE | `delete_file=true\|false` | `StructuredPurgeResult` |
+| `/api/assets/{uuid}/purge?delete_file=&only_binned=` | DELETE | `delete_file=true\|false`; `only_binned=true` deletes nothing when the asset is no longer in the recycle bin | `StructuredPurgeResult`; `409` `not_in_bin` |
 | `/api/assets/{uuid}/clear-verdict` | POST | — | `{"cleared": bool, "detail": string}` |
 | `/api/jobs/{id}` | DELETE | — | `{"dismissed": 1, "id": string}` |
 | `/api/jobs/finished?state=` | DELETE | `failed\|completed\|cancelled`, comma-separated | `{"dismissed": n, "ids": string[]}` |

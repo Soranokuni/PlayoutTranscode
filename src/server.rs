@@ -839,6 +839,7 @@ const AUDIT_FIELDS: &[&str] = &[
     "max_age_days",
     "input_path",
     "delete_file",
+    "only_binned",
     "state",
     "filename",
     "size_bytes",
@@ -4346,6 +4347,10 @@ struct PurgeQuery {
     /// `true` removes both. Omitted keeps the historical behaviour, so existing
     /// callers -- PlayOut among them -- are unaffected.
     delete_file: Option<bool>,
+    /// `true` deletes nothing, 409 `not_in_bin`, when somebody has restored
+    /// the asset since the caller saw it in the recycle bin.
+    #[serde(default)]
+    only_binned: bool,
 }
 
 /// Clear the recorded QC verdict on an asset, so its source is examined again.
@@ -4413,9 +4418,20 @@ async fn delete_purge_asset(
         None
     };
 
-    match db::purge_single_asset_with_context(&state.pool, &uuid, mode, target_dir, watch_dir).await {
+    let purged = if q.only_binned {
+        db::purge_binned_asset_with_context(&state.pool, &uuid, mode, target_dir, watch_dir).await
+    } else {
+        db::purge_single_asset_with_context(&state.pool, &uuid, mode, target_dir, watch_dir).await
+    };
+    match purged {
         Ok(result) => {
-            if result.rows_deleted == 0 {
+            if result.warnings == ["not_in_bin"] {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": "not_in_bin", "result": result})),
+                )
+                    .into_response()
+            } else if result.rows_deleted == 0 {
                 (
                     StatusCode::NOT_FOUND,
                     Json(serde_json::json!({"error": "asset not found", "result": result})),
