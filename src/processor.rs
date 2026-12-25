@@ -4905,8 +4905,9 @@ mod tests {
                     assert!(ready[0] == before[0].0 && told == ready[1]);
                 }
                 _ => {
-                    // What a panic leaves is swept at the next start.
-                    let left = usize::from(first == First::Panics);
+                    // What a panic leaves is found by its hash, or swept at the
+                    // next start when the hash was not there yet.
+                    let left = after.iter().filter(|r| first == First::Panics && r.1 == "processing").count();
                     assert_eq!((after.len() - left, ready.len(), files), (1, 1, 1), "{first:?} {after:?}");
                     assert_eq!((of_b.phase, &told), (jobs::JobPhase::Completed, &ready[0]), "{first:?}");
                     let row = db::find_by_uuid(&pool, &told).await.unwrap().unwrap();
