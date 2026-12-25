@@ -2859,7 +2859,7 @@ pub async fn purge_single_asset_with_context(
     managed_target_dir: Option<&Path>,
     watch_dir: Option<&Path>,
 ) -> Result<StructuredPurgeResult, sqlx::Error> {
-    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, false).await
+    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, None).await
 }
 
 /// The same, unless the asset has left the recycle bin since it was seen
@@ -2871,16 +2871,20 @@ pub async fn purge_binned_asset_with_context(
     managed_target_dir: Option<&Path>,
     watch_dir: Option<&Path>,
 ) -> Result<StructuredPurgeResult, sqlx::Error> {
-    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, true).await
+    purge_asset(pool, uuid, mode, managed_target_dir, watch_dir, Some(ANY_TIME)).await
 }
 
+/// After every `deleted_at`, which are compared as text.
+const ANY_TIME: &str = "9999";
+
+/// `binned_by`: only if it went into the bin by then, and is still there.
 async fn purge_asset(
     pool: &SqlitePool,
     uuid: &str,
     mode: PurgeMode,
     managed_target_dir: Option<&Path>,
     watch_dir: Option<&Path>,
-    only_binned: bool,
+    binned_by: Option<&str>,
 ) -> Result<StructuredPurgeResult, sqlx::Error> {
     let nothing = |why: &str| StructuredPurgeResult {
         operation: "purge_asset".to_string(),
@@ -2896,10 +2900,11 @@ async fn purge_asset(
     };
 
     let path = a.current_path.clone();
-    if only_binned {
+    if let Some(by) = binned_by {
         // In the DELETE itself: a restore may come at any moment before it.
-        let gone = sqlx::query("DELETE FROM media_assets WHERE uuid = ?1 AND deleted_at IS NOT NULL")
+        let gone = sqlx::query("DELETE FROM media_assets WHERE uuid = ?1 AND deleted_at <= ?2")
             .bind(uuid)
+            .bind(by)
             .execute(pool)
             .await?;
         if gone.rows_affected() == 0 {
@@ -3152,14 +3157,8 @@ pub async fn auto_purge_expired_with_context(
     let mut all_warnings = Vec::new();
 
     for a in expired {
-        let res = purge_binned_asset_with_context(
-            pool,
-            &a.uuid,
-            mode,
-            managed_target_dir,
-            watch_dir,
-        )
-        .await?;
+        // Taken back and binned again since: its days begin anew.
+        let res = purge_asset(pool, &a.uuid, mode, managed_target_dir, watch_dir, Some(&cutoff)).await?;
         total_rows += res.rows_deleted;
         any_media = any_media || res.media_removed;
         any_sidecar = any_sidecar || res.sidecar_removed;
@@ -5790,6 +5789,24 @@ mod tests {
         assert!(!sidecar_file.exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_binned_asset_is_purged_only_if_it_went_there_in_time() {
+        let (pool, _dir) = setup_test_pool().await;
+        for (i, uuid) in ["live", "new", "old"].iter().enumerate() {
+            insert_processing(&pool, uuid, i as i64, None, &format!("/m/{uuid}.mp4"), "a").await.unwrap();
+        }
+        for (uuid, at) in [("new", "2026-02-02T00:00:00+00:00"), ("old", "2026-01-01T00:00:00+00:00")] {
+            sqlx::query("UPDATE media_assets SET deleted_at = ?2 WHERE uuid = ?1").bind(uuid).bind(at).execute(&pool).await.unwrap();
+        }
+        let purge = |uuid, by| purge_asset(&pool, uuid, PurgeMode::KeepMedia, None, None, Some(by));
+        let by = "2026-01-15T00:00:00+00:00";
+        for (uuid, by, gone) in [("live", by, 0), ("new", by, 0), ("old", by, 1), ("live", ANY_TIME, 0), ("new", ANY_TIME, 1)] {
+            let r = purge(uuid, by).await.unwrap();
+            assert_eq!(r.rows_deleted, gone, "{uuid} {by}");
+            assert_eq!(r.warnings, if gone == 1 { vec![] } else { vec!["not_in_bin".to_string()] });
+        }
     }
 
     #[tokio::test]
