@@ -49,6 +49,16 @@
       </button>
     </div>
 
+    <!-- A pause nobody remembers looks like an ingest that hangs, so it is
+         said on every tab, with the way out next to it. -->
+    <div v-if="queueStatus?.paused" class="restart-banner" role="status">
+      <span class="restart-glyph" aria-hidden="true">⚠</span>
+      <span>{{ queuePausedText }}</span>
+      <button class="btn restart-btn" :disabled="queueBusy" @click="onPauseQueue(false)">
+        Resume
+      </button>
+    </div>
+
     <nav class="tab-bar" role="tablist" aria-label="Sections" @keydown="onTabKeydown">
       <button
         v-for="t in tabs"
@@ -160,6 +170,9 @@
             :cancel="onCancelJob"
             :dismiss="onDismissJob"
             :clear-all="onClearAllFailed"
+            :paused="queueStatus?.paused ?? false"
+            :pause="onPauseQueue"
+            :set-priority="onSetPriority"
             @retry-all="askRetryAll"
           />
           <AssetRegistryGrid
@@ -410,7 +423,7 @@
 
 <script setup lang="ts">
 import { ref, watch, nextTick, onMounted, onUnmounted, computed, defineAsyncComponent } from 'vue'
-import { useEventStream, type ConfigPayload } from './composables/useEventStream'
+import { useEventStream, type ConfigPayload, type JobPriority } from './composables/useEventStream'
 import BroadcastTopBar from './components/BroadcastTopBar.vue'
 import IngestQueuePanel from './components/IngestQueuePanel.vue'
 import AssetRegistryGrid from './components/AssetRegistryGrid.vue'
@@ -435,7 +448,9 @@ const activeTab = ref('dashboard')
 const {
   jobs, assets, watchfolder, stats, config, toolchain,
   serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs, health,
-  fetchConfig, putConfig, startService, stopService, releaseAirGuard, waitForStopped, downloadFFmpeg,
+  fetchConfig, putConfig, startService, stopService, releaseAirGuard,
+  setQueuePaused,
+  setJobPriority, waitForStopped, downloadFFmpeg,
   setLogPolling, clearLogs, retryJob, cancelJob, retryAllFailed, dismissJob, dismissFinishedJobs,
   trashAsset, purgeAsset, clearAssetVerdict,
   fetchServiceStatus, refreshAsset,
@@ -605,6 +620,43 @@ async function onFullSpeed() {
     }
   } finally {
     serviceBusy.value = false
+  }
+}
+
+const queueStatus = computed(() => serviceStatus.value?.queue)
+const queueBusy = ref(false)
+const queuePausedText = computed(() => {
+  const q = queueStatus.value
+  if (!q) return ''
+  const since = q.paused_since ? new Date(q.paused_since) : null
+  const when = since && !Number.isNaN(since.getTime())
+    ? ` since ${since.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`
+    : ''
+  // From the list, which is live; the status comes with the next poll.
+  const n = [...jobs.value.values()].filter((j) => j.state === 'Pending').length
+  const files = n === 0 ? '' : n === 1 ? ' 1 file waits.' : ` ${n} files wait.`
+  return `The queue is paused${when}.${files} No new file starts until you resume it.`
+})
+
+async function onPauseQueue(paused: boolean) {
+  if (queueBusy.value) return
+  queueBusy.value = true
+  try {
+    const r = await setQueuePaused(paused)
+    if (r && !r.success) ingestPanelRef.value?.showRetryMsg(r.error || 'Failed', false)
+  } catch (e: unknown) {
+    ingestPanelRef.value?.showRetryMsg(e instanceof Error ? e.message : String(e), false)
+  } finally {
+    queueBusy.value = false
+  }
+}
+
+async function onSetPriority(id: string, priority: JobPriority) {
+  try {
+    const r = await setJobPriority(id, priority)
+    if (r && !r.success) ingestPanelRef.value?.showRetryMsg(r.error || 'Failed', false)
+  } catch (e: unknown) {
+    ingestPanelRef.value?.showRetryMsg(e instanceof Error ? e.message : String(e), false)
   }
 }
 

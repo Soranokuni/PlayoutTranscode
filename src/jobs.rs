@@ -1,4 +1,5 @@
 use chrono::Utc;
+use crate::air_guard::Priority;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -260,6 +261,9 @@ pub struct JobRecord {
     /// [`JobQueue::push_waiting`]. Never persisted or serialised.
     #[serde(skip)]
     pub waiting_for_slot: bool,
+    /// Only while the job waits for its turn, and not kept over a restart.
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
 }
 
 impl JobRecord {
@@ -297,6 +301,7 @@ impl JobRecord {
             current_time_ms: 0,
             duration_ms: 0,
             waiting_for_slot: false,
+            priority: Priority::default(),
         }
     }
 
@@ -928,6 +933,22 @@ impl JobQueue {
         job.current_stage = "Waiting for a free slot".into();
         self.jobs.write().push(job.clone());
         self.announce(&job);
+    }
+
+    /// Show the priority of a job that waits. `false` when it does not.
+    pub fn set_priority(&self, id: &str, priority: Priority) -> bool {
+        let mut jobs = self.jobs.write();
+        let Some(job) = jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.phase == JobPhase::Queued)
+        else {
+            return false;
+        };
+        job.priority = priority;
+        let job = job.clone();
+        drop(jobs);
+        self.announce(&job);
+        true
     }
 
     /// Is anyone subscribed to the SSE stream right now?

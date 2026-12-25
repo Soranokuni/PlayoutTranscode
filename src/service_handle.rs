@@ -977,6 +977,9 @@ fn dispatch_one(
         });
     }
 
+    // The queue knows a waiting job by its record, which every one of them has.
+    let waits_as = existing.as_ref().map(|j| j.id.clone()).unwrap_or_default();
+
     tokio::spawn(async move {
         // Dropped on every way out of this task, including the runtime
         // dropping it mid-wait at a stop: a record still only waiting then
@@ -985,7 +988,7 @@ fn dispatch_one(
         // Wait for an available concurrency slot without blocking the main event loop
         let permit = match ready_permit {
             Some(p) => p,
-            None => match gate.slots.acquire().await {
+            None => match gate.slots.acquire(&waits_as).await {
                 Some(p) => p,
                 None => return,
             },

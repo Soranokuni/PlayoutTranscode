@@ -1543,6 +1543,7 @@ fn process_file_inner(
                 Some("Probing".to_string()),
                 |j| {
                     j.waiting_for_slot = false;
+                    j.priority = Default::default();
                     j.uuid = Some(uuid);
                     j.fingerprint = Some(fingerprint);
                     j.error = None;

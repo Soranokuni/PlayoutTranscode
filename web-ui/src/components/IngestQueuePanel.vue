@@ -4,6 +4,13 @@
       <span class="panel-title">ACTIVE INGEST QUEUE</span>
       <span class="panel-badge">{{ processing.length + queued.length + failed.length + held.length }}</span>
       <button
+        class="btn btn-clear-all"
+        :title="paused
+          ? 'Start the waiting files again'
+          : 'Let what runs finish and start no other file. It stays so after a restart, until you resume.'"
+        @click="pause(!paused)"
+      >{{ paused ? 'Resume queue' : 'Pause queue' }}</button>
+      <button
         v-if="failed.length"
         class="btn btn-retry-all"
         :disabled="retryingAll"
@@ -86,8 +93,29 @@
             ⟳ #{{ job.attempt }}<span v-if="job.max_attempts">/{{ job.max_attempts }}</span>
           </span>
           <span class="queue-filename">{{ shortFileName(job.input_path) }}</span>
-          <span class="queue-phase queued">queued</span>
-          <span class="queue-note">{{ job.current_stage }}</span>
+          <span class="queue-phase queued">{{ job.priority === 'now' ? 'next' : paused ? 'paused' : 'queued' }}</span>
+          <span class="queue-note">{{
+            paused && job.priority !== 'now' ? 'Waits until the queue is resumed' : job.current_stage
+          }}</span>
+          <select
+            class="queue-priority"
+            :value="job.priority ?? 'normal'"
+            :disabled="busy.has(job.id)"
+            :aria-label="`Priority of ${shortFileName(job.input_path)}`"
+            @change="onPriority(job.id, $event)"
+          >
+            <option value="high">High</option>
+            <option value="normal">Normal</option>
+            <option value="low">Low</option>
+            <option v-if="job.priority === 'now'" value="now">Next</option>
+          </select>
+          <button
+            class="btn btn-mini"
+            :disabled="busy.has(job.id) || job.priority === 'now'"
+            :aria-label="`Ingest ${shortFileName(job.input_path)} next`"
+            title="Take the next free slot, also while the queue is paused"
+            @click="run(job.id, () => setPriority(job.id, 'now'))"
+          >Now</button>
           <button
             class="btn btn-mini btn-cancel"
             :disabled="busy.has(job.id)"
@@ -233,7 +261,7 @@
 
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue'
-import type { JobRecord } from '../composables/useEventStream'
+import type { JobPriority, JobRecord } from '../composables/useEventStream'
 import { describeErrorCategory } from '../lib/errorCategories'
 import ProgressBar from './ProgressBar.vue'
 
@@ -249,7 +277,21 @@ const props = defineProps<{
   cancel: (id: string) => Promise<unknown>
   dismiss: (id: string) => Promise<unknown>
   clearAll: () => Promise<unknown>
+  paused: boolean
+  pause: (paused: boolean) => Promise<unknown>
+  setPriority: (id: string, priority: JobPriority) => Promise<unknown>
 }>()
+
+const RANK: Record<JobPriority, number> = { now: 0, high: 1, normal: 2, low: 3 }
+
+function rank(job: JobRecord): number {
+  return RANK[job.priority ?? 'normal']
+}
+
+function onPriority(id: string, e: Event) {
+  const priority = (e.target as HTMLSelectElement).value as JobPriority
+  void run(id, () => props.setPriority(id, priority))
+}
 
 const emit = defineEmits<{
   (e: 'retry-all'): void
@@ -283,7 +325,7 @@ const buckets = computed(() => {
     else if (job.phase === 'skipped' && job.error_category === 'held_after_cancel') held.push(job)
     else finished.push(job)
   }
-  queued.sort((a, b) => a.created_at.localeCompare(b.created_at))
+  queued.sort((a, b) => rank(a) - rank(b) || a.created_at.localeCompare(b.created_at))
   held.sort((a, b) => (a.input_path || '').localeCompare(b.input_path || ''))
   return { processing, queued, failed, held, finished }
 })

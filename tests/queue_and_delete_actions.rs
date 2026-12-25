@@ -400,3 +400,81 @@ async fn a_cancel_is_remembered_and_a_retry_forgets_it() {
         db::CancelHold::None
     );
 }
+
+/// A job that waits for a slot, as the dispatcher leaves it.
+async fn waiting_job(s: &common::TestServer, path: &str) -> String {
+    let job = playout_transcode::jobs::JobRecord::new(path, "pending");
+    let id = job.id.clone();
+    s.jobs.push_waiting(job);
+    let (slots, of) = (s.service_handle.slots.clone(), id.clone());
+    tokio::spawn(async move {
+        let _slot = slots.acquire(&of).await;
+        std::future::pending::<()>().await
+    });
+    while !s.service_handle.slots.order().contains(&id) {
+        tokio::task::yield_now().await;
+    }
+    id
+}
+
+/// Every route of the queue, as the web UI uses it. The pause is on disk
+/// before it is confirmed; `startup_bind` restarts the program.
+#[tokio::test]
+async fn the_queue_can_be_paused_and_a_waiting_job_moved() {
+    let s = spawn_test_server().await;
+    let send = |method: reqwest::Method, path: &str, body: serde_json::Value| {
+        let r = s.client().request(method, s.url(path)).json(&body).send();
+        async move {
+            let r = r.await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    let (get, put, post) = (reqwest::Method::GET, reqwest::Method::PUT, reqwest::Method::POST);
+    let none = serde_json::json!(null);
+
+    // Nothing starts: the ingest of this server is off, so there is no slot.
+    let (a, b) = (waiting_job(&s, "D:/w/a.mxf").await, waiting_job(&s, "D:/w/b.mxf").await);
+    let (_, q) = send(get.clone(), "/api/v2/queue", none.clone()).await;
+    assert_eq!((&q["paused"], &q["waiting"]), (&serde_json::json!(false), &serde_json::json!(2)));
+    assert_eq!(q["order"], serde_json::json!([a, b]));
+
+    let (code, first) = send(post.clone(), "/api/v2/queue/pause", none.clone()).await;
+    assert_eq!((code, &first["queue"]["paused"]), (200, &serde_json::json!(true)));
+    let saved = playout_transcode::db::meta_get(&s.pool, playout_transcode::db::META_QUEUE_PAUSED)
+        .await
+        .unwrap();
+    assert_eq!(saved.as_deref(), first["queue"]["paused_since"].as_str());
+    let (_, again) = send(post.clone(), "/api/queue/pause", none.clone()).await;
+    assert_eq!(again["queue"]["paused_since"], first["queue"]["paused_since"], "since the first");
+    let (_, status) = send(get.clone(), "/api/service/status", none.clone()).await;
+    assert_eq!(status["queue"]["paused"], true);
+
+    let path = |id: &str| format!("/api/v2/jobs/{id}/priority");
+    let to = |p: &str| serde_json::json!({ "priority": p });
+    let (code, _) = send(put.clone(), &path(&b), to("high")).await;
+    assert_eq!(code, 200);
+    let (_, q) = send(get.clone(), "/api/v2/queue", none.clone()).await;
+    assert_eq!(q["order"], serde_json::json!([b, a]));
+    let (_, job) = send(get.clone(), &format!("/api/v2/jobs/{b}"), none.clone()).await;
+    assert_eq!(job["priority"], "high");
+    let (_, job) = send(get.clone(), &format!("/api/v2/jobs/{a}"), none.clone()).await;
+    assert!(job.get("priority").is_none(), "as before for a job nobody touched");
+
+    // Refused: no such job, one that does not wait, a word that is none.
+    assert_eq!(send(put.clone(), &path("3f2504e0-4f89-41d3-9a0c-0305e82c3301"), to("now")).await.0, 404);
+    let done = playout_transcode::jobs::JobRecord::new("D:/w/c.mxf", "ProfileA");
+    let done_id = done.id.clone();
+    s.jobs.push(done);
+    assert_eq!(send(put.clone(), &path(&done_id), to("now")).await.0, 409);
+    let r = s.client().put(s.url(&path(&a))).json(&to("fastest")).send().await.unwrap();
+    assert!(r.status().is_client_error());
+
+    let (_, q) = send(post, "/api/v2/queue/resume", none).await;
+    assert_eq!((&q["queue"]["paused"], &q["queue"]["paused_since"]), (&serde_json::json!(false), &serde_json::json!(null)));
+
+    // Not saved, not done.
+    s.pool.close().await;
+    let r = s.client().post(s.url("/api/v2/queue/pause")).send().await.unwrap();
+    assert_eq!(r.status(), 500);
+    assert!(s.service_handle.slots.paused_since().is_none());
+}

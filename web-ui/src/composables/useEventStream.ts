@@ -30,6 +30,8 @@ export interface JobRecord {
   max_attempts?: number
   worker_id?: string
   cancel_requested?: boolean
+  /** Only while the job waits, and absent when it is `normal`. */
+  priority?: JobPriority
   created_at: string
   finished_at?: string
   source_frame_count: number
@@ -113,7 +115,16 @@ export interface ServiceStatusPayload {
   /** Why the ingest is not running although it was asked to. */
   start_error?: string | null
   air_guard?: AirGuardStatus
+  queue?: QueueStatus
 }
+
+export interface QueueStatus {
+  paused: boolean
+  paused_since: string | null
+  waiting: number
+}
+
+export type JobPriority = 'low' | 'normal' | 'high' | 'now'
 
 /** The limit while Aether is on air on the same computer. */
 export interface AirGuardStatus {
@@ -1016,6 +1027,10 @@ export function useEventStream() {
     sseConnection.addEventListener('air_guard', () => {
       void fetchServiceStatus()
     })
+    // Somebody paused or resumed the queue.
+    sseConnection.addEventListener('queue', () => {
+      void fetchServiceStatus()
+    })
     // Another tab (or this one) dismissed job records.
     sseConnection.addEventListener('job_removed', (e) => {
       try { handleSSEEvent('job_removed', JSON.parse(e.data)) } catch { /* nothing to remove */ }
@@ -1131,6 +1146,16 @@ export function useEventStream() {
     return r
   }
 
+  async function setQueuePaused(paused: boolean) {
+    const r = await apiPost<{ success: boolean; error?: string }>(paused ? '/queue/pause' : '/queue/resume')
+    await fetchServiceStatus()
+    return r
+  }
+
+  async function setJobPriority(id: string, priority: JobPriority) {
+    return apiPut<{ success: boolean; error?: string }>(`/jobs/${id}/priority`, { priority })
+  }
+
   async function stopService() {
     const r = await apiPost<{ success?: boolean; error?: string }>('/service/stop', true)
     serviceRunning.value = false
@@ -1239,6 +1264,8 @@ export function useEventStream() {
     startService,
     stopService,
     releaseAirGuard,
+    setQueuePaused,
+    setJobPriority,
     waitForStopped,
     downloadFFmpeg,
     clearLogs,

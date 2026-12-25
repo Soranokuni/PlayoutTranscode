@@ -515,10 +515,10 @@ async fn an_ingest_whose_folders_come_late_starts_by_itself() {
     assert!(claimed, "the folder is claimed before anything is published into it");
 }
 
-/// The on-air limit of a service that was restarted while Aether was on air,
-/// and what the hints leave in the audit log.
+/// The on-air limit and the pause of the queue in a service that was restarted
+/// with them on, and what the hints leave in the audit log.
 #[tokio::test]
-async fn the_on_air_limit_survives_a_restart_of_the_service() {
+async fn the_on_air_limit_and_the_pause_survive_a_restart_of_the_service() {
     use serde_json::json;
     let dir = temp_dir("on-air");
     let port = free_port();
@@ -568,6 +568,7 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
         ]
     };
     let live = call("POST", "/api/v2/host-hint/release", json!({})).await;
+    let paused = call("POST", "/api/v2/queue/pause", json!({})).await;
     // The save goes on behind the answer.
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Killed, as in a crash or a power cut: nothing is saved on the way out.
@@ -576,6 +577,7 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
 
     let mut child = start();
     let after = call("GET", "/api/health", json!(null)).await.1["air_guard"].clone();
+    let still_paused = call("GET", "/api/v2/queue", json!(null)).await.1;
     let too_soon = call("POST", "/api/v2/host-hint/release", json!({})).await;
     let off = call("PUT", "/api/v2/host-hint", json!({"on_air": false})).await;
     let end = call("GET", "/api/v2/host-hint", json!(null)).await.1;
@@ -597,6 +599,8 @@ async fn the_on_air_limit_survives_a_restart_of_the_service() {
     assert_eq!((live.0, &live.1["error"]), (409, &json!("aether_is_on_air")));
     assert_eq!(after["mode"], "guarded", "{after}");
     assert_eq!(after["cpu_percent"], 20);
+    assert_eq!((paused.0, &still_paused["paused"]), (200, &json!(true)));
+    assert_eq!(still_paused["paused_since"], paused.1["queue"]["paused_since"]);
     assert_eq!(after["contact_lost"], false, "Aether has 15 s to be heard again");
     assert_eq!(after["cpu_limit"], if cfg!(windows) { "applied" } else { "refused" });
     assert_eq!(anonymous, [401, 401]);

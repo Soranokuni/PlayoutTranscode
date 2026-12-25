@@ -41,6 +41,8 @@ pub struct ServerState {
     db_check_cache: Arc<Cached<String>>,
     /// One save of the on-air state at a time, so the newest is written last.
     air_guard_save: Arc<tokio::sync::Mutex<()>>,
+    /// One pause or resume at a time, so that what is saved is what holds.
+    queue_save: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Everything `build_router` and `run_server` need, so the argument list stays
@@ -161,6 +163,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         )),
         db_check_cache: Arc::new(Cached::new(DB_CHECK_TTL)),
         air_guard_save: Arc::default(),
+        queue_save: Arc::default(),
     };
 
     let api = Router::new()
@@ -172,6 +175,10 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/jobs/pending", get(list_pending_jobs))
         .route("/jobs/{id}/retry", post(post_retry_job))
         .route("/jobs/{id}/cancel", post(post_cancel_job))
+        .route("/jobs/{id}/priority", put(put_job_priority))
+        .route("/queue", get(get_queue))
+        .route("/queue/pause", post(post_pause_queue))
+        .route("/queue/resume", post(post_resume_queue))
         .route("/jobs/retry-failed", post(post_retry_all_failed))
         .route("/jobs/finished", delete(delete_finished_jobs))
         .route("/jobs/{id}", delete(delete_job))
@@ -234,6 +241,10 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/jobs/finished", delete(delete_finished_jobs))
         .route("/jobs/{id}/cancel", post(post_cancel_job))
         .route("/jobs/{id}/retry", post(post_retry_job))
+        .route("/jobs/{id}/priority", put(put_job_priority))
+        .route("/queue", get(get_queue))
+        .route("/queue/pause", post(post_pause_queue))
+        .route("/queue/resume", post(post_resume_queue))
         .route("/assets", get(list_assets))
         .route("/assets/{uuid}", get(get_asset))
         .route("/assets/{uuid}/trash", post(post_trash_asset))
@@ -1724,6 +1735,7 @@ async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "service_running": state.service_handle.is_running(),
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
+        "queue": queue_status(&state),
         "uptime_ms": uptime_ms,
     }))
 }
@@ -1740,6 +1752,7 @@ async fn health_v2(State(state): State<ServerState>) -> impl IntoResponse {
         "service_running": state.service_handle.is_running(),
         "ingest_error": ingest_error(&state.service_handle),
         "air_guard": state.service_handle.air_guard.status(),
+        "queue": queue_status(&state),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -2679,6 +2692,7 @@ async fn get_service_status(State(state): State<ServerState>) -> Json<serde_json
         // service keeps looking and starts by itself.
         "waiting_for_folder": state.service_handle.is_waiting_for_folder(),
         "air_guard": state.service_handle.air_guard.status(),
+        "queue": queue_status(&state),
     }))
 }
 
@@ -2715,6 +2729,7 @@ async fn post_release_host_hint(State(state): State<ServerState>) -> impl IntoRe
                 Json(serde_json::json!({
                     "success": true,
                     "air_guard": state.service_handle.air_guard.status(),
+        "queue": queue_status(&state),
                 })),
             )
         }
@@ -3051,6 +3066,91 @@ async fn post_cancel_job(
         )
             .into_response(),
     }
+}
+
+fn queue_status(state: &ServerState) -> serde_json::Value {
+    let slots = &state.service_handle.slots;
+    let since = slots.paused_since();
+    serde_json::json!({
+        "paused": since.is_some(),
+        "paused_since": since,
+        "waiting": slots.order().len(),
+    })
+}
+
+/// The pause, and the waiting jobs in the order they will start.
+async fn get_queue(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let mut status = queue_status(&state);
+    status["order"] = serde_json::json!(state.service_handle.slots.order());
+    Json(status)
+}
+
+async fn post_pause_queue(State(state): State<ServerState>) -> Response {
+    // Pausing again keeps the time of the first.
+    let since = state.service_handle.slots.paused_since();
+    set_queue_pause(state, since.or_else(|| Some(chrono::Utc::now().to_rfc3339()))).await
+}
+
+async fn post_resume_queue(State(state): State<ServerState>) -> Response {
+    set_queue_pause(state, None).await
+}
+
+/// Saved first: a pause that a restart forgets would start encodes nobody
+/// expects, so one that cannot be saved is refused.
+async fn set_queue_pause(state: ServerState, since: Option<String>) -> Response {
+    // To its end even if the client hangs up in between.
+    let done = tokio::spawn(async move {
+        let _one_at_a_time = state.queue_save.lock().await;
+        let saved = since.clone().unwrap_or_default();
+        db::meta_set(&state.pool, db::META_QUEUE_PAUSED, &saved).await?;
+        state.service_handle.slots.pause(since);
+        let status = queue_status(&state);
+        state.jobs.broadcast("queue", &status.to_string());
+        Ok::<_, sqlx::Error>(status)
+    });
+    match done.await {
+        Ok(Ok(queue)) => Json(serde_json::json!({ "success": true, "queue": queue })).into_response(),
+        other => {
+            tracing::error!("Could not save the pause of the queue: {:?}", other);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "The change could not be saved, so nothing changed",
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PriorityUpdate {
+    priority: crate::air_guard::Priority,
+}
+
+/// Only a job that waits has a priority. `now` takes the next free slot, also
+/// while the queue is paused, but never a slot more than there are.
+async fn put_job_priority(
+    State(state): State<ServerState>,
+    AssetId(id): AssetId,
+    Json(body): Json<PriorityUpdate>,
+) -> Response {
+    // Shown first: with "now" the job may start inside the second call, and a
+    // job that has started shows no priority.
+    let shown = state.jobs.set_priority(&id, body.priority);
+    if shown && state.service_handle.slots.set_priority(&id, body.priority) {
+        return Json(serde_json::json!({ "success": true })).into_response();
+    }
+    if shown {
+        state.jobs.set_priority(&id, Default::default());
+    }
+    let (status, error) = if state.jobs.get(&id).is_some() {
+        (StatusCode::CONFLICT, "The job is not waiting in the queue")
+    } else {
+        (StatusCode::NOT_FOUND, "There is no such job")
+    };
+    (status, Json(serde_json::json!({ "success": false, "error": error }))).into_response()
 }
 
 async fn post_retry_all_failed(State(state): State<ServerState>) -> impl IntoResponse {
