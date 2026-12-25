@@ -46,7 +46,7 @@ function asset(n: number, over: Json = {}): Json {
             ...(n % 5 === 1 ? { suggested_in_ms: 1400, suggested_out_ms: duration } : {}),
           },
           qc_report: { passed: true, findings: [] },
-          loudness: { integrated_lufs: -23.1 },
+          loudness: { integrated_lufs: -18.9, output_lufs: -23.1 },
         } : {}),
     retry_suppressed: status === 'error',
     ...over,

@@ -68,6 +68,7 @@ import { bytes, clock } from '../../lib/format'
 import { go } from '../../lib/route'
 import {
   addUploads, clearUploads, dropUpload, pauseUpload, resumeUpload, uploads, type Upload,
+  reason,
 } from '../../composables/useUploads'
 
 defineProps<{ folders: string[] }>()
@@ -100,9 +101,9 @@ function say(u: Upload): string {
       return [`${percent(u)}%`, u.speed && `${bytes(u.speed)}/s`, left && t('queue.left', { time: left })].filter(Boolean).join(' · ')
     }
     case 'failed':
-      return u.why ?? ''
+      return u.why ? reason(u.why) : ''
     case 'paused':
-      return u.why ? `${percent(u)}% · ${u.why}` : t('upload.state.paused')
+      return u.why ? `${percent(u)}% · ${reason(u.why)}` : t('upload.state.paused')
     case 'lost':
       return t('upload.state.lost', { percent: percent(u) })
     default:

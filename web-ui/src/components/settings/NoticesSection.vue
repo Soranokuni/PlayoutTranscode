@@ -55,7 +55,10 @@
         <div class="grid">
           <div class="field">
             <label class="field-label" :for="urlId">{{ t('tell.url') }}</label>
-            <input :id="urlId" v-model="url" class="input" spellcheck="false" autocomplete="off" :placeholder="form.webhook.url_set ? t('tell.kept') : 'https://'" />
+            <div class="line">
+              <input :id="urlId" v-model="url" class="input" spellcheck="false" autocomplete="off" :placeholder="form.webhook.url_set ? t('tell.kept') : 'https://'" />
+              <button v-if="form.webhook.url_set" type="button" class="btn btn--sm btn--ghost" @click="stay(forgetWebhook)">{{ t('tell.forgetUrl') }}</button>
+            </div>
             <p v-if="form.webhook.url_set" class="hint">{{ t('tell.urlKept', { host: form.webhook.host ?? '' }) }}</p>
             <p class="hint">{{ t('tell.where') }}</p>
           </div>
@@ -93,7 +96,7 @@ import { stayNear } from '../../lib/focus'
 import { canNotify, notifying, setNotifying } from '../../lib/notify'
 import { KINDS, useNotifications } from '../../composables/useNotifications'
 
-const { form, to, password, url, secret, error, busy, unknown, dirty, forgets, load, discard, save, forget, test, last, why } = useNotifications()
+const { form, to, password, url, secret, error, busy, unknown, dirty, forgets, load, discard, save, forget, forgetWebhook, test, last, why } = useNotifications()
 
 const all = ref<HTMLElement | null>(null)
 const stay = (work: () => unknown) => stayNear(work, () => all.value)
@@ -120,6 +123,15 @@ onMounted(load)
 }
 .stack:focus {
   outline: none;
+}
+/* The field and what can be done with it. */
+.field .line {
+  display: flex;
+  gap: var(--space-2);
+}
+.field .line .input {
+  flex: 1;
+  min-width: 0;
 }
 small {
   display: block;

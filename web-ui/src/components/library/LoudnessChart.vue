@@ -100,8 +100,11 @@ const at = ref<number | null>(null)
 const timeOf = (i: number) => Math.min(props.clip.duration_ms, i * stepMs.value)
 const readout = computed(() => {
   if (at.value === null) {
-    const all = props.clip.loudness?.integrated_lufs
-    return typeof all === 'number' ? t('loud.average', { n: number(all, 1) }) : ''
+    const { output_lufs: all, integrated_lufs: source } = props.clip.loudness ?? {}
+    return [
+      typeof all === 'number' && t('loud.average', { n: number(all, 1) }),
+      typeof source === 'number' && t('loud.source', { n: number(source, 1) }),
+    ].filter(Boolean).join(' · ')
   }
   const v = points.value[at.value]
   return `${clock(timeOf(at.value))} · ${typeof v === 'number' ? `${number(v, 1)} LUFS` : t('loud.quiet')}`

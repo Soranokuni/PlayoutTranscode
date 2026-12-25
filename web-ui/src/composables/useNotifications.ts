@@ -134,6 +134,10 @@ function create() {
   const forget = (channel: Channel) => run('save', async () => {
     if (await put(channel === 'email' ? { email: { password: '' } } : { webhook: { secret: '' } })) toast('success', t('tell.forgotten'))
   })
+  /** Address and secret, and with them the channel. */
+  const forgetWebhook = () => run('save', async () => {
+    if (await put({ webhook: { enabled: false, url: '' } })) toast('success', t('tell.forgotten'))
+  })
   /** Tries what is saved, so what was typed is saved first. */
   const test = (channel: Channel) => run(channel, async () => {
     if (dirty.value && !(await put())) return
@@ -149,7 +153,7 @@ function create() {
   }
 
   const last = (channel: Channel) => form.value?.last.find((x) => x.channel === channel)
-  return { form, to, password, url, secret, error, busy, unknown, dirty, forgets, load, discard, save, forget, test, last, why }
+  return { form, to, password, url, secret, error, busy, unknown, dirty, forgets, load, discard, save, forget, forgetWebhook, test, last, why }
 }
 
 let shared: ReturnType<typeof create> | null = null

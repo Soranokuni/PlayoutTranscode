@@ -85,7 +85,8 @@ export function useTroubles() {
 
   function ofFailed(job: JobRecord): Trouble {
     const asset = job.uuid ? byUuid.value.get(job.uuid) : undefined
-    const fault = job.error_category === 'validation_failure' || job.error_category === 'transcode_failure' ? faultOf(asset) : null
+    const own = job.error_category && !['validation_failure', 'transcode_failure'].includes(job.error_category)
+    const fault = own ? null : faultOf(asset)
     const said = fault ? sayFinding(fault) : null
     const about = describeErrorCategory(job.error_category)
     const helps = way(fault?.code ?? '', job.input_path) ?? way(job.error_category ?? '', job.input_path)
@@ -143,7 +144,11 @@ export function useTroubles() {
       why: t('trouble.folder.hint'),
       fixes: [{ label: t('fix.folders'), run: () => go('settings', 'folders') }],
     }))
-    const latest = [...failed.value].sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
+    // Another copy of a file that failed: it was not looked at again.
+    const known = finished.value.filter((j) => j.phase === 'skipped' && j.uuid && byUuid.value.get(j.uuid)?.status === 'error')
+    const told = new Set(failed.value.map((j) => j.uuid))
+    const copies = known.filter((j) => !told.has(j.uuid) && told.add(j.uuid))
+    const latest = [...failed.value, ...copies].sort((a, b) => (b.finished_at || '').localeCompare(a.finished_at || ''))
     out.push(...latest.map(ofFailed))
 
     const gone = assets.value.filter((a) => a.status === 'missing')

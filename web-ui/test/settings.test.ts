@@ -187,6 +187,16 @@ it('goes on with the keyboard after a new key and after a question', async () =>
   expect(document.activeElement).toBe(button('Αποθήκευση'))
 })
 
+it('forgets the webhook and turns it off', async () => {
+  const kept = notices({ webhook: { enabled: true, url_set: true, host: 'x.test' } })
+  await mountApp({ 'GET /api/v2/notifications': kept, 'PUT /api/v2/notifications': notices() })
+  await open('/settings/notices')
+  button('Σβήσε την').click()
+  await settle()
+  const put = calls.find((c) => c.method === 'PUT')!
+  expect(JSON.parse(put.body).webhook).toEqual({ enabled: false, url: '' })
+})
+
 it('a hidden page listens for notices alone, and only when Windows may show them', async () => {
   const shown: { title: string; body?: string; silent?: boolean }[] = []
   class FakeNotification {

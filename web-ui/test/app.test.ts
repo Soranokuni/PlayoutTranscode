@@ -178,6 +178,8 @@ it('says that the service is gone, and recovers when it is back', async () => {
 
 it('does nothing while nobody sees it, and catches up afterwards', async () => {
   await mountApp()
+  FakeEvents.last.say('connected')
+  await settle()
   vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] })
   const see = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
   try {
@@ -193,6 +195,8 @@ it('does nothing while nobody sees it, and catches up afterwards', async () => {
     FakeEvents.last.say('connected')
     await vi.advanceTimersByTimeAsync(10)
     expect(calls.map((c) => c.path)).toContain('/api/jobs')
+    // It may be another run of the service, with settings that waited for it.
+    expect(calls.map((c) => c.path)).toContain('/api/config')
   } finally {
     vi.useRealTimers()
   }

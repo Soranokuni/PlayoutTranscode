@@ -197,6 +197,22 @@ it('puts whoever asked for more troubles on the first new one', async () => {
   window.innerHeight = 1080
 })
 
+it('does not call it well when a file was skipped because the same one failed', async () => {
+  await mountApp({
+    'GET /api/jobs': [
+      job(1, 'Completed', { phase: 'skipped', uuid: 'uuid-1' }),
+      job(2, 'Completed', { phase: 'skipped', uuid: 'uuid-1' }),
+      job(3, 'Completed', { phase: 'skipped', uuid: 'uuid-3' }),
+    ],
+    'GET /api/assets': [asset(1, { status: 'error', warnings: ['source_probe_failed'] }), asset(3)],
+  })
+  expect(trouble()).toHaveLength(1)
+  expect(trouble()[0]!.textContent).toContain('.mov')
+  await open('/queue')
+  const chips = [...document.querySelectorAll('.history .chip')].map((c) => c.textContent!.trim())
+  expect(chips.sort()).toEqual(['Είχε ήδη αποτύχει', 'Είχε ήδη αποτύχει', 'Υπάρχει ήδη'])
+})
+
 it('lays the progress over the film of the file, asked for once, and stays a plain bar without one', async () => {
   vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:film')
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
