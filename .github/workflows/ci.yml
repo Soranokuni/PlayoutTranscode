@@ -161,6 +161,51 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
+  ffmpeg:
+    name: tests with a real FFmpeg
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v6
+        id: tools
+        with:
+          path: ffmpeg-tools
+          key: ffmpeg-tools-${{ hashFiles('src/bootstrap.rs', '.github/workflows/ci.yml') }}
+
+      # The FFmpeg that the service itself downloads, checked as it checks it.
+      # The samples are from FFmpeg's own FATE suite.
+      - name: Get FFmpeg and the samples
+        if: steps.tools.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Checked($url, $to, $sha) {
+            Invoke-WebRequest $url -OutFile $to -MaximumRetryCount 5 -RetryIntervalSec 10
+            if ((Get-FileHash $to).Hash -ne $sha) { throw "$url is not the file that was expected" }
+          }
+          New-Item -ItemType Directory ffmpeg-tools/fate | Out-Null
+          $code = Get-Content src/bootstrap.rs -Raw
+          $url = [regex]::Match($code, '(?s)FFMPEG_DOWNLOAD_URL: &str =\s*"([^"]+)"').Groups[1].Value
+          $sha = [regex]::Match($code, '(?s)FFMPEG_DOWNLOAD_SHA256: &str =\s*"([^"]+)"').Groups[1].Value
+          Get-Checked $url ffmpeg.zip $sha
+          Expand-Archive ffmpeg.zip unpacked
+          Move-Item (Get-ChildItem unpacked -Recurse -Directory -Filter bin).FullName ffmpeg-tools/bin
+          $fate = 'https://fate-suite.ffmpeg.org'
+          Get-Checked "$fate/sub/Closedcaption_rollup.m2v" ffmpeg-tools/fate/Closedcaption_rollup.m2v d03cfbc04957d8672ffb4910de0f3fcee22e2b204d76b848d1473f1ba9ae9afa
+          Get-Checked "$fate/h264/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF" ffmpeg-tools/fate/SonyXAVC_LongGOP_green_pixelation_early_Frames.MXF 5a2e2183c487d948f434eaf49f5caac00ecb04e49e2a844e55be22a6f60194ca
+
+      # One after the other: they encode, and some have a time limit. The one
+      # that is skipped writes to the real Credential Manager.
+      - name: cargo test (ignored ones)
+        shell: pwsh
+        run: |
+          $env:PLAYOUT_TEST_FFMPEG = "$pwd\ffmpeg-tools\bin"
+          $env:PLAYOUT_TEST_FATE = "$pwd\ffmpeg-tools\fate"
+          cargo test --lib --test t4_film --locked -- --ignored --test-threads=1 --skip notify::secrets
+
   service:
     name: Windows service smoke test
     runs-on: windows-latest
