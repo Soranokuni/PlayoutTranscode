@@ -582,6 +582,8 @@ async fn the_on_air_limit_and_the_pause_survive_a_restart_of_the_service() {
     let off = call("PUT", "/api/v2/host-hint", json!({"on_air": false})).await;
     let end = call("GET", "/api/v2/host-hint", json!(null)).await.1;
     let bad = call("PUT", "/api/v2/host-hint", json!({"headroom": "ok"})).await.0;
+    // The audit log is written behind the answer too.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let _ = child.kill();
     let _ = child.wait();
     let audit: String = std::fs::read_dir(dir.join("data").join("logs"))
