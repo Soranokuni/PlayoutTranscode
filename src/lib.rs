@@ -7,6 +7,7 @@
 //! contract tests used to build by hand (F-31).
 
 pub mod air_guard;
+pub mod analysis;
 pub mod app;
 pub mod bootstrap;
 pub mod child;

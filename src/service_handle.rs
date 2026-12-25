@@ -631,6 +631,7 @@ pub fn runtime_config_hash(config: &AppConfig) -> u64 {
     config.ingestion.include_extensions.hash(&mut h);
     config.ingestion.exclude_extensions.hash(&mut h);
     config.ingestion.auto_retry_on_start.hash(&mut h);
+    config.performance.hash(&mut h);
     config.encoding.cpu_cores.hash(&mut h);
     config.encoding.ffmpeg_threads.hash(&mut h);
 
@@ -820,7 +821,9 @@ pub fn start_processing_loop(
             if let Ok(mut slot) = handle_for_thread.retry_tx.lock() {
                 *slot = Some(retry_tx);
             }
-            handle_for_thread.slots.set_max(cfg.ingestion.max_concurrency);
+            handle_for_thread
+                .slots
+                .set_max(cfg.performance.jobs_at_once(cfg.ingestion.max_concurrency));
 
             let excl_ext = cfg.ingestion.exclude_extensions.clone();
             let incl_ext = cfg.ingestion.include_extensions.clone();
@@ -916,6 +919,19 @@ fn spawn_reaper(
     });
 }
 
+/// Whether a job that is alone may take every core. If Aether goes on air
+/// meanwhile, the CPU share holds for the running encode too.
+fn may_take_every_core(
+    profile: config::PerformanceProfile,
+    guard: &crate::air_guard::AirGuard,
+) -> bool {
+    match profile {
+        config::PerformanceProfile::Light => false,
+        config::PerformanceProfile::Normal => guard.aether_is_off_air(),
+        config::PerformanceProfile::Full => guard.aether_is_not_known_on_air(),
+    }
+}
+
 /// Dispatches one input file through the concurrency semaphore into the processor.
 /// The semaphore permit is acquired asynchronously and held inside the blocking task
 /// until processing completes, strictly enforcing max_concurrency.
@@ -989,13 +1005,13 @@ fn dispatch_one(
         let run_gate = gate.clone();
         let still_running: crate::processor::StillRunning =
             Arc::new(move || run_gate.is_current_run(generation));
-        // More threads than the settings give, only where it costs nobody
-        // anything: no other job, and Aether there and off air. If it goes on
-        // air meanwhile, the CPU share holds for the running encode too.
+        // More threads than the settings give, only where no other job needs
+        // them.
         let alone_gate = gate.clone();
+        let profile = c.performance.profile;
         let runner = crate::processor::RealTranscodeRunner {
             alone: Arc::new(move || {
-                alone_gate.slots.quiet() && alone_gate.air_guard.aether_is_off_air()
+                alone_gate.slots.quiet() && may_take_every_core(profile, &alone_gate.air_guard)
             }),
         };
         let _ = tokio::task::spawn_blocking(move || {
@@ -1206,6 +1222,20 @@ mod pid_tests {
 mod lifecycle_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn who_may_take_every_core() {
+        use config::PerformanceProfile::{Full, Light, Normal};
+        // Not the guard of a handle: that one limits the whole test process.
+        let guard = &AirGuard::new(Slots::default(), Box::new(|_| Ok(())));
+        let may = || [Light, Normal, Full].map(|p| may_take_every_core(p, guard));
+        assert_eq!(may(), [false, false, true], "an Aether that does not report");
+        let say = |on_air| guard.hint(crate::air_guard::HostHint { on_air, headroom: None }, true);
+        say(false);
+        assert_eq!(may(), [false, true, true]);
+        say(true);
+        assert_eq!(may(), [false; 3]);
+    }
 
     #[test]
     fn only_what_fixes_a_start_error_takes_it_away() {

@@ -277,6 +277,24 @@
           <div class="panel config-section">
             <div class="panel-header"><span class="panel-title" style="color:var(--text-secondary)">SERVICE</span></div>
             <div class="form-row">
+              <label for="f-performance">Performance</label>
+              <select id="f-performance" v-model="editPerformance">
+                <option value="light">Light (one file at a time)</option>
+                <option value="normal">Normal</option>
+                <option value="full">Full (all cores, unless Aether is on air)</option>
+              </select>
+              <span class="text-muted field-note">Every check of a file runs in all three.</span>
+            </div>
+            <div class="form-row">
+              <label for="f-analysis">Black, silence, freeze</label>
+              <select id="f-analysis" v-model="editAnalysis">
+                <option value="auto">Auto (only in Full)</option>
+                <option value="on">Look for them</option>
+                <option value="off">Do not look</option>
+              </select>
+              <span class="text-muted field-note">Kept with the clip. A file is never refused for them.</span>
+            </div>
+            <div class="form-row">
               <label for="f-max-concurrent">Max concurrent</label>
               <input id="f-max-concurrent" type="number" min="1" max="16" v-model.number="editConcurrency" class="input" style="width:70px" />
               <label style="margin-left:16px" for="f-poll-interval-s">Poll interval (s)</label>
@@ -467,6 +485,8 @@ const editBufsizeAB = ref('30M')
 const editMaxrateC = ref('8M')
 const editBufsizeC = ref('12M')
 const editConcurrency = ref(2)
+const editPerformance = ref<'light' | 'normal' | 'full'>('normal')
+const editAnalysis = ref<'auto' | 'on' | 'off'>('auto')
 const editPollSecs = ref('10')
 const editSettleSecs = ref('5')
 const editStablePolls = ref(2)
@@ -749,6 +769,8 @@ function populateFromConfig(cfg: ConfigPayload) {
   editMaxrateC.value = cfg.profiles.c.maxrate || '8M'
   editBufsizeC.value = cfg.profiles.c.bufsize || '12M'
   editConcurrency.value = cfg.ingestion.max_concurrency
+  editPerformance.value = cfg.performance?.profile ?? 'normal'
+  editAnalysis.value = cfg.performance?.analysis ?? 'auto'
   editPollSecs.value = String(cfg.ingestion.poll_secs)
   editSettleSecs.value = String(cfg.ingestion.settle_secs)
   editStablePolls.value = cfg.ingestion.stable_polls_min
@@ -792,6 +814,7 @@ function editSnapshot(): string {
     editCleanSourceAfterSuccess.value,
     editAudioMode.value, editAudioTargetLufs.value, editAudioTruePeak.value,
     editAudioLra.value, editAudioDualMono.value,
+    editPerformance.value, editAnalysis.value,
   ])
 }
 
@@ -871,6 +894,7 @@ async function saveConfig() {
         retry_delay_ms: editRetryDelayMs.value,
         clean_source_after_success: editCleanSourceAfterSuccess.value,
       },
+      performance: { profile: editPerformance.value, analysis: editAnalysis.value },
     } as unknown as Partial<ConfigPayload>)
     saveMsg.value = 'Configuration saved'
     saveOk.value = true

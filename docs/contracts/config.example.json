@@ -38,6 +38,11 @@
   "logging": {
     "level": "info"
   },
+  "performance": {
+    "profile": "normal",
+    "analysis": "auto",
+    "analysis_active": false
+  },
   "system": {
     "available_logical_cores": 8
   },

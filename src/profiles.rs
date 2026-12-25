@@ -1750,6 +1750,30 @@ mod tests {
         }
     }
 
+    /// The detectors of `analysis.rs` go into whatever arguments come out here.
+    #[test]
+    fn every_profile_and_audio_layout_takes_the_detectors() {
+        for id in [ProfileId::ProfileA, ProfileId::ProfileB, ProfileId::ProfileC] {
+            for streams in [&[(2, "stereo")][..], &[(6, "5.1")], &[(1, "mono"), (1, "mono")], &[]] {
+                let mut src = with_streams(source(1920, 1080, (25, 1), "tt"), streams);
+                if streams.is_empty() {
+                    (src.audio_channels, src.audio_sample_rate) = (0, 0);
+                }
+                let plain = args_for(id, &src, &ebu());
+                let mut args = plain.clone();
+                let silent = crate::analysis::add_detectors(&mut args).finish(9_000).silence;
+                let changed: Vec<_> = (0..args.len()).filter(|&i| args[i] != plain[i]).collect();
+                let audio = usize::from(!streams.is_empty());
+                assert_eq!(changed.len(), 1 + audio, "{id:?} {streams:?}: {args:?}");
+                assert_eq!(silent.len(), 1 - audio, "{id:?} {streams:?}");
+                assert!(value_of(&args, "-vf").ends_with("freezedetect=n=-60dB:d=2"));
+                if audio == 1 {
+                    assert!(value_of(&args, "-filter_complex").ends_with(",silencedetect=n=-60dB:d=1[aout]"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn multichannel_preservation_keeps_the_channel_count() {
         let src = with_streams(source(1920, 1080, (25, 1), "progressive"), &[(6, "5.1")]);

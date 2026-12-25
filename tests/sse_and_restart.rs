@@ -171,6 +171,10 @@ fn the_runtime_hash_covers_what_the_loop_captures_and_nothing_else() {
     c.encoding.cpu_cores += 1;
     assert_ne!(runtime_config_hash(&c), baseline, "cpu_cores");
 
+    let mut c = base.clone();
+    c.performance.profile = playout_transcode::config::PerformanceProfile::Light;
+    assert_ne!(runtime_config_hash(&c), baseline, "performance");
+
     // Fields read per request or per job, which take effect immediately.
     // Hashing these would report a restart as needed for a change that has
     // already applied -- a flag that cries wolf is worse than no flag.

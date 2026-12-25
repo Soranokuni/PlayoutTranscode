@@ -2412,6 +2412,12 @@ fn process_file_inner(
                 .as_ref()
                 .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
 
+            // Within the length of the output, which is what the trims use too.
+            let analysis_json = result
+                .detected
+                .clone()
+                .and_then(|d| serde_json::to_string(&d.finish(duration_ms)).ok());
+
             let validation_report = identity::ValidationReport {
                 mezzanine_ok,
                 duration_ms,
@@ -2519,6 +2525,7 @@ fn process_file_inner(
                         Some(db::PublishedQc {
                             report_json: qc_report_json.as_deref(),
                             loudness_json: loudness_json.as_deref(),
+                            analysis_json: analysis_json.as_deref(),
                         }),
                     ))
                 },
@@ -4262,6 +4269,7 @@ mod tests {
                     error: Some("Mock empty response".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    detected: None,
                 }
             }
         }
@@ -4318,6 +4326,7 @@ mod tests {
                 error: None,
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                detected: None,
             }
         }
     }
@@ -5300,6 +5309,7 @@ mod tests {
                     error: Some("file locked by another process".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    detected: None,
                 },
                 encoder::EncodeResult {
                     output_path: PathBuf::from("staged1.mp4"),
@@ -5307,6 +5317,7 @@ mod tests {
                     error: Some("file locked by another process".into()),
                     stderr_tail: Vec::new(),
                     exit_pid: None,
+                    detected: None,
                 },
             ]),
             attempts_seen: std::sync::atomic::AtomicUsize::new(0),

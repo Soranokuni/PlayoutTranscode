@@ -88,6 +88,9 @@ pub struct EncodeResult {
     pub stderr_tail: Vec<String>,
     #[allow(dead_code)]
     pub exit_pid: Option<u32>,
+    /// Black, silence and freeze, when they were looked for and the whole log
+    /// was read.
+    pub detected: Option<crate::analysis::Reader>,
 }
 
 /// Reduce a stderr buffer to a single human-readable summary line.
@@ -147,6 +150,41 @@ fn threads_for_now(
     }
 }
 
+/// The last lines of FFmpeg's log, and what its detectors said in all of it.
+fn read_log(
+    mut log: impl BufRead,
+    mut detected: Option<crate::analysis::Reader>,
+) -> (Vec<String>, Option<crate::analysis::Reader>) {
+    const STDERR_RING_SIZE: usize = 200;
+    let mut lines: Vec<String> = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // Bytes, because FFmpeg prints the metadata of the source as it is: a
+        // Greek title of an old AVI is not UTF-8, and is no reason to miss the
+        // rest of the log.
+        match log.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Error reading ffmpeg stderr: {}", e);
+                detected = None;
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.is_empty() || detected.as_mut().is_some_and(|d| d.take(line)) {
+            continue;
+        }
+        lines.push(line.to_string());
+        if lines.len() > STDERR_RING_SIZE {
+            lines.remove(0);
+        }
+    }
+    (lines, detected)
+}
+
 pub fn transcode_file(
     tools: &ToolPaths,
     config: &AppConfig,
@@ -194,9 +232,15 @@ pub fn transcode_file(
                 error: Some(format!("Failed to build FFmpeg arguments: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                detected: None,
             };
         }
     };
+
+    let detected = config
+        .performance
+        .finds_black_silence_freeze()
+        .then(|| crate::analysis::add_detectors(&mut args));
 
     let output_path_str = output_path.to_string_lossy();
     let insert_pos = args
@@ -228,6 +272,7 @@ pub fn transcode_file(
                 error: Some(format!("Failed to spawn ffmpeg: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: None,
+                detected: None,
             };
         }
     };
@@ -264,6 +309,7 @@ pub fn transcode_file(
                 error: Some("Failed to pipe stderr from ffmpeg process".to_string()),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                detected: None,
             };
         }
     };
@@ -277,40 +323,15 @@ pub fn transcode_file(
                 error: Some("Failed to pipe stdout from ffmpeg process".to_string()),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                detected: None,
             };
         }
     };
 
-    const STDERR_RING_SIZE: usize = 200;
-
     // stderr is now diagnostics only -- warnings and the failure reason. It has
     // to be drained on its own thread regardless: a full pipe blocks FFmpeg,
     // and a verbose encode fills 64 KiB long before it finishes.
-    let stderr_thread = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut lines: Vec<String> = Vec::new();
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            match reader.read_line(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("Error reading ffmpeg stderr: {}", e);
-                    break;
-                }
-            }
-            let line = buf.trim_end_matches(|c| c == '\n' || c == '\r');
-            if line.is_empty() {
-                continue;
-            }
-            lines.push(line.to_string());
-            if lines.len() > STDERR_RING_SIZE {
-                lines.remove(0);
-            }
-        }
-        lines
-    });
+    let stderr_thread = std::thread::spawn(move || read_log(BufReader::new(stderr), detected));
 
     // stdout carries the `-progress` blocks: newline-terminated key=value, one
     // block every half second, ending with `progress=end`.
@@ -368,7 +389,7 @@ pub fn transcode_file(
         };
     }
 
-    let stderr_lines = stderr_thread.join().unwrap_or_default();
+    let (stderr_lines, detected) = stderr_thread.join().unwrap_or_default();
 
     let status = match child.wait() {
         Ok(s) => s,
@@ -384,6 +405,7 @@ pub fn transcode_file(
                 error: Some(format!("Failed to wait on ffmpeg: {}", e)),
                 stderr_tail: Vec::new(),
                 exit_pid: Some(pid),
+                detected: None,
             };
         }
     };
@@ -422,6 +444,7 @@ pub fn transcode_file(
             error: None,
             stderr_tail: Vec::new(),
             exit_pid: Some(pid),
+            detected,
         }
     } else {
         let tail_len = stderr_lines.len().min(50);
@@ -435,6 +458,7 @@ pub fn transcode_file(
             error: Some(short),
             stderr_tail: tail,
             exit_pid: Some(pid),
+            detected: None,
         }
     }
 }
@@ -593,6 +617,18 @@ mod progress_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_that_is_not_utf8_hides_nothing_of_the_log() {
+        let mut log = b"    title : \xc5\xe9\xe4\xde\xf3\xe5\xe9\xf2\r\n".to_vec();
+        log.extend_from_slice(b"[Parsed_blackdetect_1 @ 0] black_start:0 black_end:3.96 black_duration:3.96\r\nConversion failed!\r\n");
+        let (lines, detected) = read_log(&log[..], Some(Default::default()));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], "Conversion failed!");
+        assert_eq!(detected.unwrap().finish(4_000).black, [[0, 3_960]]);
+        let (lines, detected) = read_log(&log[..], None);
+        assert_eq!((lines.len(), detected.is_none()), (3, true), "not looked for: a line like any other");
+    }
 
     #[test]
     fn a_job_that_has_the_computer_for_itself_gets_more_threads() {

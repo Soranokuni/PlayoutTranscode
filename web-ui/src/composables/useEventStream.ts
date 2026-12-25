@@ -177,6 +177,11 @@ export interface ConfigPayload {
     clean_source_after_success: boolean
   }
   logging: { level: string }
+  performance?: {
+    profile: 'light' | 'normal' | 'full'
+    /** Black, silence and freeze; `auto` is as the profile has it. */
+    analysis: 'auto' | 'on' | 'off'
+  }
   system?: { available_logical_cores?: number }
   initialized: boolean
 }

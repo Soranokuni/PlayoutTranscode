@@ -1262,6 +1262,13 @@ you require from an asset, change the mirror there too.
 
 Nothing renamed, removed or added to the payload; no new status.
 
+### 15.0 `analysis` (4.0.0)
+
+An asset can carry `analysis: { black, silence, freeze }`, each a list of `[in_ms, out_ms]` from the
+start of the file, the same milliseconds as the trims. It is absent on assets ingested before 4.0.0
+and whenever the service does not look for them (`[performance] analysis`). An empty list means
+looked for and not found. Nothing in it says the file is bad.
+
 ### 15.1 `qc_report` arrives with `ready`
 
 The QC report and loudness are written in the same transaction that makes an

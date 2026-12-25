@@ -67,6 +67,10 @@ pub struct MediaAsset {
     /// no loudness pass ran.
     #[sqlx(default)]
     pub loudness_json: Option<String>,
+    /// Black, silence and freeze, as [`crate::analysis::Analysis`] JSON. `None`
+    /// when they were not looked for.
+    #[sqlx(default)]
+    pub analysis_json: Option<String>,
 }
 
 /// The loudness measurement on the asset payload (C-13), in the field names
@@ -133,6 +137,10 @@ pub struct AssetResponse {
     /// C-13. Absent when no loudness pass ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness: Option<AssetLoudness>,
+    /// Spans of black, silence and freeze in milliseconds of the file. Absent
+    /// when they were not looked for, which is not the same as none found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<crate::analysis::Analysis>,
 }
 
 impl From<MediaAsset> for AssetResponse {
@@ -173,6 +181,10 @@ impl From<MediaAsset> for AssetResponse {
                 .loudness_json
                 .as_deref()
                 .and_then(|j| serde_json::from_str(j).ok()),
+            analysis: a
+                .analysis_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok()),
         }
     }
 }
@@ -182,7 +194,7 @@ impl From<MediaAsset> for AssetResponse {
 /// `SUBCLIP_PREDICATE`, fixed table and column names, WHERE clauses picked from
 /// a fixed set) and runs of `?`. Whatever comes from a caller is bound. Keep it
 /// so: a value that is formatted into a statement needs a `bind` instead.
-const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json";
+const SELECT_COLS: &str = "uuid, fingerprint, source_sha256, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, deleted_at, original_virtual_folder, parent_uuid, qc_verdict_key, qc_report_json, loudness_json, analysis_json";
 
 /// Find all assets with a given status. Used for startup recovery scans.
 pub async fn find_all_with_status(
@@ -942,6 +954,7 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         // sidecars by `processor::backfill_qc_from_sidecars`.
         ("qc_report_json", "TEXT", "NULL"),
         ("loudness_json", "TEXT", "NULL"),
+        ("analysis_json", "TEXT", "NULL"),
     ] {
         let sql = if default == "NULL" {
             format!(
@@ -1162,6 +1175,7 @@ pub async fn mark_ready(
 pub struct PublishedQc<'a> {
     pub report_json: Option<&'a str>,
     pub loudness_json: Option<&'a str>,
+    pub analysis_json: Option<&'a str>,
 }
 
 /// [`mark_ready`], plus the QC report and loudness in the same transaction.
@@ -1300,6 +1314,16 @@ pub async fn mark_ready_with_qc(
     }
     if let Some(qc) = qc {
         write_qc_and_loudness(&mut *tx, uuid, qc.report_json, qc.loudness_json).await?;
+        // Its own statement: the sidecar backfill writes the other two and
+        // knows nothing of this one.
+        sqlx::query(
+            "UPDATE media_assets SET analysis_json = ?1
+             WHERE uuid = ?2 OR (parent_uuid = ?2 AND deleted_at IS NULL)",
+        )
+        .bind(qc.analysis_json)
+        .bind(uuid)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(())
@@ -1905,8 +1929,8 @@ pub async fn create_subclip(
     let parent = find_by_uuid(pool, parent_uuid).await?;
     if let Some(p) = parent {
         sqlx::query(
-            "INSERT INTO media_assets (uuid, fingerprint, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, parent_uuid, qc_report_json, loudness_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+            "INSERT INTO media_assets (uuid, fingerprint, current_path, duration_ms, trim_in_ms, trim_out_ms, rating, tp, status, display_name, virtual_folder, mezzanine_ok, fps, fps_num, fps_den, total_frames, gop_frames, keyframe_safe_start_ms, warnings, keyframe_offsets_json, parent_uuid, qc_report_json, loudness_json, analysis_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
         )
         .bind(new_uuid)
         .bind(p.fingerprint)
@@ -1936,6 +1960,7 @@ pub async fn create_subclip(
         // C-13: the same file, so the same QC report and loudness.
         .bind(&p.qc_report_json)
         .bind(&p.loudness_json)
+        .bind(&p.analysis_json)
         .execute(pool)
         .await?;
 
@@ -5836,6 +5861,7 @@ mod tests {
         let qc = PublishedQc {
             report_json: Some(r#"{"passed":true,"blocking_errors":0,"warnings_count":0,"findings":[]}"#),
             loudness_json: Some(r#"{"integrated_lufs":-23.0,"true_peak_dbtp":-1.0,"lra_lu":5.0,"mode":"ebu_r128"}"#),
+            analysis_json: Some(r#"{"black":[[0,1000]],"silence":[],"freeze":[]}"#),
         };
         mark_ready_with_qc(
             &pool, "parent", "D:/target/p2.mp4", 60_000, true, 25.0, 25, 1, 1500, 50, 0, &[], "[]", None,
@@ -5847,6 +5873,8 @@ mod tests {
             let a = find_by_uuid(&pool, uuid).await.unwrap().unwrap();
             assert_eq!(a.qc_report_json.as_deref(), qc.report_json, "{uuid}");
             assert_eq!(a.loudness_json.as_deref(), qc.loudness_json, "{uuid}");
+            assert_eq!(a.analysis_json.as_deref(), qc.analysis_json, "{uuid}");
+            assert_eq!(AssetResponse::from(a).analysis.unwrap().black, [[0, 1000]]);
         }
 
         mark_ready(&pool, "parent", "D:/target/p3.mp4", 60_000, true, 25.0, 25, 1, 1500, 50, 0, &[], "[]", None)
