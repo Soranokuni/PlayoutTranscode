@@ -292,7 +292,7 @@ pub struct RecoveryOutcome {
 /// dead rows are kept (their source file is no longer reachable). Returns counts for logging.
 pub async fn recover_failed_assets(
     pool: &SqlitePool,
-    watch_folder: &Path,
+    watch_folders: &[std::path::PathBuf],
     auto_retry: bool,
     verdict_key_for: impl Fn(&str) -> String,
 ) -> Result<RecoveryOutcome, sqlx::Error> {
@@ -300,20 +300,15 @@ pub async fn recover_failed_assets(
     if !auto_retry {
         return Ok(out);
     }
-    let canonical_watch = watch_folder
-        .canonicalize()
-        .unwrap_or_else(|_| watch_folder.to_path_buf());
+    // A folder that is away now says nothing about the files in it: their rows
+    // wait until it is back.
+    let (watched, away): (Vec<_>, Vec<_>) =
+        watch_folders.iter().map(|w| w.canonicalize().map_err(|_| w)).partition(|w| w.is_ok());
+    let watched: Vec<_> = watched.into_iter().flatten().collect();
+    let away: Vec<_> = away.into_iter().filter_map(|w| w.err().cloned()).collect();
     for status in ["error", "processing"] {
         let rows = find_all_with_status(pool, status).await?;
         for a in rows {
-            let src_path = std::path::Path::new(&a.current_path);
-            let still_in_watch = src_path
-                .canonicalize()
-                .ok()
-                .map(|c| c.starts_with(&canonical_watch))
-                .unwrap_or(false);
-            let exists = src_path.exists();
-
             // T-5 put a new kind of row into `error`: a mezzanine that encoded
             // cleanly and then failed QC. Its `current_path` is the *published*
             // file, not a source in the watch folder, and it carries the
@@ -356,10 +351,23 @@ pub async fn recover_failed_assets(
                 continue;
             }
 
+            // Each question to a share that does not answer can take long, and
+            // this is before the first file of the others is looked at.
+            let src_path = std::path::Path::new(&a.current_path);
+            if crate::config::is_in_any(src_path, &away) {
+                out.kept_dead += 1;
+                continue;
+            }
+            let still_in_watch = src_path
+                .canonicalize()
+                .ok()
+                .map(|c| watched.iter().any(|w| c.starts_with(w)))
+                .unwrap_or(false);
+
             if still_in_watch {
                 purge_row_by_uuid(pool, &a.uuid).await?;
                 out.purged_for_retry += 1;
-            } else if !exists {
+            } else if !src_path.exists() {
                 purge_row_by_uuid(pool, &a.uuid).await?;
                 out.purged_dead += 1;
             } else {
@@ -6410,8 +6418,19 @@ mod tests {
             }
         };
 
+        // A row of a folder that is away waits for it, whatever is wrong with it.
+        let away = dir.join("away");
+        let there = away.join("a.mxf").to_string_lossy().to_string();
+        insert_processing(&pool, "far", 910_011, Some("sha-far"), &there, "Far").await.unwrap();
+        mark_error_permanent(&pool, "far", "an older key", "no_video_stream").await.unwrap();
+        recover_failed_assets(&pool, &[watch.clone(), away.clone()], true, key_for).await.unwrap();
+        assert!(find_by_uuid(&pool, "far").await.unwrap().is_some());
+        std::fs::create_dir_all(&away).unwrap();
+        recover_failed_assets(&pool, &[watch.clone(), away], true, key_for).await.unwrap();
+        assert!(find_by_uuid(&pool, "far").await.unwrap().is_none(), "its folder is there and it is not");
+
         // Restart: the sweep leaves it alone instead of handing it back.
-        let out = recover_failed_assets(&pool, &watch, true, key_for)
+        let out = recover_failed_assets(&pool, std::slice::from_ref(&watch), true, key_for)
             .await
             .unwrap();
         assert_eq!(out.kept_permanent, 1);
@@ -6419,7 +6438,7 @@ mod tests {
         assert!(find_by_uuid(&pool, "bad").await.unwrap().is_some());
 
         // ...and again, and again.
-        let again = recover_failed_assets(&pool, &watch, true, key_for)
+        let again = recover_failed_assets(&pool, std::slice::from_ref(&watch), true, key_for)
             .await
             .unwrap();
         assert_eq!(again.kept_permanent, 1);
@@ -6485,7 +6504,7 @@ mod tests {
         // ...the other failed transiently and carries no verdict at all.
         mark_error(&pool, "transient").await.unwrap();
 
-        let out = recover_failed_assets(&pool, &watch, true, |_| "key-new".to_string())
+        let out = recover_failed_assets(&pool, std::slice::from_ref(&watch), true, |_| "key-new".to_string())
             .await
             .unwrap();
         assert_eq!(out.kept_permanent, 0);
@@ -6535,7 +6554,7 @@ mod tests {
             .unwrap();
         mark_error(&pool, "debris").await.unwrap();
 
-        let out = recover_failed_assets(&pool, &watch, true, |_| "unused".to_string())
+        let out = recover_failed_assets(&pool, std::slice::from_ref(&watch), true, |_| "unused".to_string())
             .await
             .unwrap();
         assert_eq!(out.purged_dead, 1, "the debris goes");

@@ -1186,7 +1186,6 @@ fn process_file_inner(
         }
     }
 
-    let watch_root = std::path::Path::new(&config.paths.watch_folder);
     // Both sides must end up spelled the same way or the containment check is
     // meaningless.
     //
@@ -1206,13 +1205,11 @@ fn process_file_inner(
     // `canonicalize_existing_prefix` resolves the deepest ancestor that exists
     // -- normally the watch folder itself -- and re-joins the rest, so both
     // sides are canonical even when the file is gone.
-    let canonical_input = crate::paths::canonicalize_existing_prefix(input_path);
-    let canonical_watch = crate::paths::canonicalize_existing_prefix(watch_root);
-    if !canonical_input.starts_with(&canonical_watch) {
+    let Some(watch_root) = config.watch_root_of(input_path) else {
         tracing::warn!("Rejected path traversal attempt: {}", input_path.display());
         close_job("path_outside_watch_folder", "Input is outside the watch folder");
         return;
-    }
+    };
 
     let initial_source_meta = std::fs::metadata(input_path).ok();
     let initial_source_size = initial_source_meta.as_ref().map(|m| m.len());
@@ -1538,7 +1535,7 @@ fn process_file_inner(
         );
         return;
     }
-    label_from_its_origin(pool, &handle, input_path, &metadata_uuid);
+    label_from_its_origin(pool, &handle, config, input_path, &metadata_uuid);
 
     // Reuse the adopted record where there is one. Creating a fresh JobRecord
     // for a retry is what left the old one behind as a permanent ghost (F-13);
@@ -2583,7 +2580,7 @@ fn process_file_inner(
             let storage_policy = config.effective_storage_policy();
             let cleanup_result = validate_and_cleanup_source(
                 input_path,
-                Path::new(&config.paths.watch_folder),
+                &watch_root,
                 Path::new(&config.paths.target_folder),
                 &final_output_path,
                 initial_source_size,
@@ -3293,13 +3290,84 @@ fn intake_of(pool: &SqlitePool, handle: &tokio::runtime::Handle, input_path: &Pa
     })
 }
 
-/// What the sender of an upload said about the file goes to its new asset. A
-/// failure costs the label and not the ingest.
-fn label_from_its_origin(pool: &SqlitePool, handle: &tokio::runtime::Handle, input_path: &Path, uuid: &str) {
-    let Some(intake) = intake_of(pool, handle, input_path) else { return };
-    let (rating, folder) = (intake.rating.as_deref(), intake.virtual_folder.as_deref());
-    if let Err(e) = handle.block_on(db::label_new_asset(pool, uuid, rating, folder, Some(&intake))) {
+/// What the sender of an upload said about the file goes to its new asset, and
+/// what they did not say comes from the rule of the folder. A failure costs the
+/// label and not the ingest.
+fn label_from_its_origin(
+    pool: &SqlitePool,
+    handle: &tokio::runtime::Handle,
+    config: &config::AppConfig,
+    input_path: &Path,
+    uuid: &str,
+) {
+    let rule = config.rule_for(input_path);
+    let rule_rating = rule.and_then(|r| crate::upload::rating_for(r.content_type.as_deref()?));
+    let rule_folder = rule.and_then(|r| r.folder.clone());
+    let intake = intake_of(pool, handle, input_path);
+    let said = intake.as_ref();
+    let rating = said.and_then(|i| i.rating.clone()).or(rule_rating);
+    let folder = said.and_then(|i| i.virtual_folder.clone()).or(rule_folder);
+    if rating.is_none() && folder.is_none() && said.is_none() {
+        return;
+    }
+    if let Err(e) = handle.block_on(db::label_new_asset(pool, uuid, rating.as_deref(), folder.as_deref(), said)) {
         tracing::error!("Could not label {}: {}", input_path.display(), e);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_upload_says_goes_before_the_rule_of_the_folder() {
+        let dir = std::env::temp_dir().join(format!("pt-origin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = db::init_pool(&dir.join("r.db")).await.unwrap();
+        let mut config = config::AppConfig::default();
+        config.paths.watch_folder = dir.to_string_lossy().into_owned();
+        config.input_folders = vec![config::InputFolder {
+            path: config.paths.watch_folder.clone(),
+            content_type: Some("spot".into()),
+            folder: Some("/Spots".into()),
+            ..Default::default()
+        }];
+        let ask = |name: &'static str| {
+            let (pool, config, file) = (pool.clone(), config.clone(), dir.join(name));
+            async move {
+                std::fs::write(&file, name).unwrap();
+                db::insert_processing(&pool, name, 1, None, &file.to_string_lossy(), name).await.unwrap();
+                (pool, config, file)
+            }
+        };
+        let label = |(pool, config, file): (SqlitePool, config::AppConfig, std::path::PathBuf), uuid: &'static str| async move {
+            let (handle, p) = (tokio::runtime::Handle::current(), pool.clone());
+            tokio::task::spawn_blocking(move || label_from_its_origin(&p, &handle, &config, &file, uuid)).await.unwrap();
+            let a = db::find_by_uuid(&pool, uuid).await.unwrap().unwrap();
+            (a.rating, a.virtual_folder, a.ingest_source)
+        };
+        let dropped = ask("dropped.mp4").await;
+        assert_eq!(label(dropped, "dropped.mp4").await, ("NONE|NONE|SPOT|[]".into(), "/Spots".into(), None));
+
+        let sent = ask("sent.mp4").await;
+        let meta = std::fs::metadata(&sent.2).unwrap();
+        let intake = db::Intake {
+            upload_id: "u".into(),
+            input_path: sent.2.to_string_lossy().into_owned(),
+            size_bytes: meta.len() as i64,
+            mtime_secs: crate::upload::mtime_secs(&meta),
+            rating: crate::upload::rating_for("promo"),
+            virtual_folder: None,
+            source: Some("studio".into()),
+            asset_uuid: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            moved: false,
+        };
+        db::save_intake(&pool, &intake).await.unwrap();
+        let want = ("NONE|NONE|PROMO|[]".into(), "/Spots".into(), Some("studio".into()));
+        assert_eq!(label(sent, "sent.mp4").await, want, "what it did not say comes from the rule");
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

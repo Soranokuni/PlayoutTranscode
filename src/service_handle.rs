@@ -190,6 +190,8 @@ pub struct ServiceHandle {
     pub air_guard: AirGuard,
     pub previews: Arc<crate::previews::Progress>,
     pub uploads: crate::upload::Uploads,
+    /// Input folders that could not be reached at the last look.
+    pub missing_folders: Arc<parking_lot::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl ServiceHandle {
@@ -213,6 +215,7 @@ impl ServiceHandle {
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
             previews: Arc::default(),
             uploads: Default::default(),
+            missing_folders: Default::default(),
         }
     }
 
@@ -637,6 +640,7 @@ pub fn runtime_config_hash(config: &AppConfig) -> u64 {
 
     config.paths.watch_folder.hash(&mut h);
     config.paths.target_folder.hash(&mut h);
+    config.input_folders.hash(&mut h);
     config.ingestion.max_concurrency.hash(&mut h);
     config.ingestion.settle_secs.hash(&mut h);
     config.ingestion.poll_secs.hash(&mut h);
@@ -718,7 +722,6 @@ pub fn start_processing_loop(
         return Err(other(CALLED_OFF.to_string()));
     }
 
-    let watch = PathBuf::from(&config.paths.watch_folder);
     let target = PathBuf::from(&config.paths.target_folder);
     let tools = tools.clone();
     let jobs = job_queue.clone();
@@ -784,9 +787,12 @@ pub fn start_processing_loop(
             // Recovery sweep: purge DB rows whose source is still in the watch folder so the
             // watcher re-queues them; also purge rows whose source is gone. This is the
             // "auto-purge + retry on start" behaviour.
+            let cfg = cfg.for_a_run();
+            let roots = cfg.watch_roots();
+            let folders = cfg.input_dirs();
             match db::recover_failed_assets(
                 &pool,
-                &watch,
+                &folders,
                 cfg.ingestion.auto_retry_on_start,
                 |sha| crate::processor::qc_verdict_key(sha, &cfg),
             )
@@ -843,15 +849,23 @@ pub fn start_processing_loop(
             let settle_secs = cfg.ingestion.settle_secs;
             let poll_secs = cfg.ingestion.poll_secs;
             let stable_polls_min = cfg.ingestion.stable_polls_min;
-            let w_root = watch.clone();
-
-            tokio::spawn(async move {
-                crate::watcher::watch_loop(
-                    w_root, settle_secs, poll_secs, stable_polls_min,
-                    incl_ext, excl_ext, file_tx,
-                )
-                .await;
-            });
+            // Each on its own, so that one that does not answer holds up nobody.
+            for root in roots {
+                tokio::spawn(crate::watcher::watch_loop(
+                    root, settle_secs, poll_secs, stable_polls_min,
+                    incl_ext.clone(), excl_ext.clone(), file_tx.clone(),
+                ));
+            }
+            drop(file_tx);
+            let (c, jq) = (cfg.clone(), jobs.clone());
+            tokio::spawn(watch_for_missing_folders(
+                handle_for_thread.clone(), folders, std::time::Duration::from_secs(30),
+                move |back| {
+                    // What could not be known while it was away.
+                    c.find_other_names();
+                    crate::ingest_start::fail_jobs_without_source(&jq, &c.input_dirs(), Some(back));
+                },
+            ));
 
             let gate = handle_for_thread.clone();
 
@@ -1009,7 +1023,8 @@ fn dispatch_one(
     let ready_permit = gate.slots.try_acquire();
     let mut forget_on_exit = None;
     if ready_permit.is_none() && existing.is_none() {
-        let job = crate::jobs::JobRecord::new(&path.to_string_lossy(), "pending");
+        let mut job = crate::jobs::JobRecord::new(&path.to_string_lossy(), "pending");
+        job.priority = cfg.rule_by_name(&path).and_then(|r| r.priority).unwrap_or_default();
         let id = job.id.clone();
         jobs.push_waiting(job);
         existing = jobs.get(&id);
@@ -1088,6 +1103,93 @@ fn dispatch_one(
         })
         .await;
     });
+}
+
+/// Keeps [`ServiceHandle::missing_folders`], and says when a folder goes away
+/// or comes back. Ends with the runtime of its run.
+/// `is_there` is told of each one that answers, the first time too: it may have
+/// been away until a moment ago.
+async fn watch_for_missing_folders(
+    handle: ServiceHandle,
+    folders: Vec<PathBuf>,
+    every: std::time::Duration,
+    is_there: impl Fn(&Path) + Clone + Send + 'static,
+) {
+    // What an earlier run found says nothing about these.
+    handle.missing_folders.lock().clear();
+    let looks = folders.into_iter().map(|folder| {
+        let (handle, is_there) = (handle.clone(), is_there.clone());
+        async move {
+            let name = folder.to_string_lossy().into_owned();
+            let mut was_there = None;
+            loop {
+                let f = folder.clone();
+                let there = tokio::task::spawn_blocking(move || f.is_dir()).await.unwrap_or(false);
+                if was_there != Some(there) {
+                    if there {
+                        handle.missing_folders.lock().remove(&name);
+                        if was_there.is_some() {
+                            handle.add_log("info", &format!("Input folder {name} is there again"));
+                        }
+                        let (is_there, f) = (is_there.clone(), folder.clone());
+                        let _ = tokio::task::spawn_blocking(move || is_there(&f)).await;
+                    } else {
+                        handle.missing_folders.lock().insert(name.clone());
+                        handle.add_log("warn", &format!("Input folder {name} cannot be reached"));
+                    }
+                    was_there = Some(there);
+                }
+                tokio::time::sleep(every).await;
+            }
+        }
+    });
+    let mut all: tokio::task::JoinSet<()> = looks.collect();
+    all.join_next().await;
+}
+
+#[cfg(test)]
+mod input_folder_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_folder_that_is_away_is_named_until_it_is_back() {
+        let dir = std::env::temp_dir().join(format!("pt-away-{}", uuid::Uuid::new_v4()));
+        let (here, away) = (dir.join("here"), dir.join("away"));
+        std::fs::create_dir_all(&here).unwrap();
+        let handle = ServiceHandle::new();
+        handle.missing_folders.lock().insert("from an earlier run".into());
+        let folders = vec![here.clone(), away.clone()];
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        let is_there = move |dir: &Path| t.lock().push(dir.to_path_buf());
+        let task = tokio::spawn(watch_for_missing_folders(handle.clone(), folders, Duration::from_millis(20), is_there));
+        let becomes = |want: Vec<PathBuf>| {
+            let handle = handle.clone();
+            async move {
+                let want: std::collections::BTreeSet<String> =
+                    want.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                for _ in 0..500 {
+                    if *handle.missing_folders.lock() == want {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("{:?} and not {want:?}", handle.missing_folders.lock());
+            }
+        };
+        becomes(vec![away.clone()]).await;
+        std::fs::create_dir(&away).unwrap();
+        becomes(vec![]).await;
+        std::fs::remove_dir(&here).unwrap();
+        becomes(vec![here.clone()]).await;
+        while told.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*told.lock(), [here, away], "at the start, and when it came back");
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Takes a waiting-for-a-slot record off the queue when its dispatch task
@@ -1293,9 +1395,15 @@ mod lifecycle_tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         let tools = bootstrap::ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() };
         let pids: ActivePids = Default::default();
+        let mut cfg = config::AppConfig::default();
+        cfg.input_folders.push(config::InputFolder {
+            path: "D:/news".into(),
+            priority: Some(Priority::High),
+            ..Default::default()
+        });
         let offer = |path: &str, id: Option<String>| {
             dispatch_one(
-                &tools, &Default::default(), &jobs, "target".as_ref(), &pool, &pids,
+                &tools, &cfg, &jobs, "target".as_ref(), &pool, &pids,
                 path.into(), id, &handle, generation,
             )
         };
@@ -1329,6 +1437,15 @@ mod lifecycle_tests {
         }
         assert!(jobs.get(&id).unwrap().priority.is_normal());
         assert!(!has_task(&id), "a later offer is a new ingest");
+
+        // A new file of a folder with a rule waits before the others.
+        offer("D:/news/a.mxf", None);
+        let of_the_rule = jobs.pending().into_iter().find(|j| j.input_path.ends_with("a.mxf")).unwrap();
+        assert!(jobs.get(&of_the_rule.id).unwrap().priority == Priority::High);
+        offer("D:/newsroom/b.mxf", None);
+        let order = handle.slots.order();
+        assert!(order.len() == 2 && order[0] == of_the_rule.id, "{order:?}");
+        order.iter().for_each(|id| handle.slots.forget(id));
 
         // A cancel that came just before the dispatch.
         let gone = crate::jobs::JobRecord::new("gone.mxf", "ProfileA");

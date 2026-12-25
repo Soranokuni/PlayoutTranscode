@@ -64,32 +64,37 @@ impl Refusal {
 pub struct Deferred {
     /// Row migrations and backfills, which wait for the target folder's claim.
     pub target: bool,
-    /// Failing the recovered jobs whose source is gone. With the watch folder
+    /// Failing the recovered jobs whose source is gone. In a folder that is
     /// away, every source looks gone.
     pub watch: bool,
 }
 
 /// What the folders looked like when the service started.
 pub struct StartupFolders {
-    pub watch_ready: bool,
+    /// The input folders that did not answer in time.
+    pub away: Vec<PathBuf>,
     /// `None`: the target folder did not answer in time.
     pub target: Option<Result<media_root::RegistryMarker, ClaimError>>,
 }
 
-/// Look at both folders, each on its own thread so that one that hangs hides
-/// nothing about the other.
+/// Look at the folders, each on its own thread so that one that hangs hides
+/// nothing about the others.
 ///
 /// Plain threads and not `spawn_blocking`: a Tokio runtime waits for its
 /// blocking tasks when it goes away, and a stop would then wait for the network.
 pub async fn look_at_folders(config: &AppConfig, registry_id: &str) -> StartupFolders {
-    let (watch_tx, watch_rx) = tokio::sync::oneshot::channel();
     let (target_tx, target_rx) = tokio::sync::oneshot::channel();
-    let watch = PathBuf::from(config.paths.watch_folder.trim());
     let target = PathBuf::from(config.paths.target_folder.trim());
     let id = registry_id.to_string();
-    std::thread::spawn(move || {
-        let _ = watch_tx.send(watch.is_dir());
+    let inputs = config.input_dirs().into_iter().map(|dir| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(d.is_dir());
+        });
+        (dir, rx)
     });
+    let inputs: Vec<_> = inputs.collect();
     // An empty path is the working directory, which nobody asked us to claim.
     if !target.as_os_str().is_empty() {
         std::thread::spawn(move || {
@@ -97,15 +102,52 @@ pub async fn look_at_folders(config: &AppConfig, registry_id: &str) -> StartupFo
         });
     }
     let deadline = tokio::time::Instant::now() + PROBE_LIMIT;
+    let mut away = Vec::new();
+    for (dir, there) in inputs {
+        if !matches!(tokio::time::timeout_at(deadline, there).await, Ok(Ok(true))) {
+            away.push(dir);
+        }
+    }
     StartupFolders {
-        watch_ready: matches!(
-            tokio::time::timeout_at(deadline, watch_rx).await,
-            Ok(Ok(true))
-        ),
+        away,
         target: tokio::time::timeout_at(deadline, target_rx)
             .await
             .ok()
             .and_then(|r| r.ok()),
+    }
+}
+
+/// Fail the waiting jobs whose file is gone: of all of them, or of those in the
+/// folder that is back. A file in a folder that does not answer is not gone.
+/// Blocking.
+pub fn fail_jobs_without_source(jobs: &JobQueue, inputs: &[PathBuf], back: Option<&Path>) {
+    // One question for each: it can take long where nobody answers.
+    let mut answers = std::collections::HashMap::new();
+    let mut gone = Vec::new();
+    for job in jobs.pending() {
+        let file = Path::new(&job.input_path);
+        let around: Vec<_> = inputs.iter().filter(|d| crate::config::is_in_any(file, std::slice::from_ref(d))).collect();
+        if back.is_some_and(|b| around.iter().all(|d| *d != b)) {
+            continue;
+        }
+        if !around.iter().all(|d| *answers.entry(*d).or_insert_with(|| d.is_dir())) || !matches!(file.try_exists(), Ok(false)) {
+            continue;
+        }
+        // Again: it may have gone away just now.
+        if let Some(away) = around.into_iter().find(|d| !d.is_dir()) {
+            answers.insert(away, false);
+            continue;
+        }
+        gone.push(job.id);
+    }
+    for id in &gone {
+        let _ = jobs.transition(id, JobPhase::Failed, Some("Failed".into()), |j| {
+            j.error = Some("Source file no longer exists".into());
+            j.error_category = Some("source_missing_on_recovery".into());
+        });
+    }
+    if !gone.is_empty() {
+        tracing::warn!("{} pending job(s) failed, source file no longer exists", gone.len());
     }
 }
 
@@ -257,27 +299,8 @@ impl IngestStarter {
             );
         }
         if deferred.watch {
-            let gone: Vec<String> = self
-                .jobs
-                .pending()
-                .into_iter()
-                .filter(|j| !Path::new(&j.input_path).exists())
-                .map(|j| j.id)
-                .collect();
-            for id in &gone {
-                let _ = self
-                    .jobs
-                    .transition(id, JobPhase::Failed, Some("Failed".into()), |j| {
-                        j.error = Some("Source file no longer exists".into());
-                        j.error_category = Some("source_missing_on_recovery".into());
-                    });
-            }
-            if !gone.is_empty() {
-                tracing::warn!(
-                    "{} pending job(s) failed, source file no longer exists",
-                    gone.len()
-                );
-            }
+            // Those still away have their turn when they are back.
+            fail_jobs_without_source(&self.jobs, &config.input_dirs(), None);
         }
         self.handle.set_deferred(Deferred::default());
         Ok(())
@@ -471,7 +494,10 @@ mod tests {
         let here = f.root.join("watch").join("here.mov");
         std::fs::write(&here, b"x").unwrap();
         let gone = f.root.join("watch").join("gone.mov");
-        for p in [&here, &gone] {
+        // On a NAS that is still starting: nobody can say that it is gone.
+        let away = f.root.join("nas");
+        let far = away.join("far.mov");
+        for p in [&here, &gone, &far] {
             f.starter
                 .jobs
                 .push(JobRecord::new(&p.to_string_lossy(), "pending"));
@@ -496,7 +522,13 @@ mod tests {
         .unwrap();
         assert_eq!(trim_out().await, 0);
         let starter = f.starter.clone();
-        let config = f.starter.config.lock().clone();
+        let mut config = f.starter.config.lock().clone();
+        config.input_folders = vec![crate::config::InputFolder {
+            path: away.to_string_lossy().into_owned(),
+            ..Default::default()
+        }];
+        let folders = look_at_folders(&config, "nobody").await;
+        assert_eq!(folders.away, std::slice::from_ref(&away), "and the other one is there");
         tokio::task::spawn_blocking(move || starter.do_deferred(&config))
             .await
             .unwrap()
@@ -509,6 +541,18 @@ mod tests {
         };
         assert_eq!(state(&here).state, JobState::Pending);
         assert_eq!(state(&gone).state, JobState::Failed);
+        assert_eq!(state(&far).state, JobState::Pending);
+        // The other folder is back: that says nothing about this one.
+        let inputs = [f.root.join("watch"), away.clone()];
+        fail_jobs_without_source(&f.starter.jobs, &inputs, Some(&inputs[0]));
+        fail_jobs_without_source(&f.starter.jobs, &inputs, Some(&away));
+        assert_eq!(state(&far).state, JobState::Pending, "it does not answer");
+        std::fs::create_dir(&away).unwrap();
+        fail_jobs_without_source(&f.starter.jobs, &inputs, Some(&inputs[0]));
+        assert_eq!(state(&far).state, JobState::Pending, "not asked about");
+        fail_jobs_without_source(&f.starter.jobs, &inputs, Some(&away));
+        assert_eq!(state(&far).state, JobState::Failed, "its folder is back, and it is not in it");
+        assert_eq!(state(&here).state, JobState::Pending);
         assert_eq!(trim_out().await, 5000, "the migrations ran");
         assert_eq!(f.starter.handle.deferred(), Deferred::default(), "once is enough");
     }

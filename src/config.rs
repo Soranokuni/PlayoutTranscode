@@ -108,6 +108,13 @@ fn is_within(child: &str, parent: &str) -> bool {
     child == parent || child.starts_with(&format!("{}/", parent))
 }
 
+/// Whether a file is in one of these, by name alone: for folders that do not
+/// answer.
+pub fn is_in_any(file: &Path, dirs: &[PathBuf]) -> bool {
+    let name = normalize_dir(file);
+    dirs.iter().any(|d| !d.as_os_str().is_empty() && is_within(&name, &normalize_dir(d)))
+}
+
 /// Directories the service must never be pointed at, as `(root, exact_only)`
 /// pairs.
 ///
@@ -943,7 +950,34 @@ pub struct AppConfig {
     pub air_guard: AirGuardConfig,
     #[serde(default)]
     pub performance: PerformanceConfig,
+    /// Last, because TOML wants a list of tables after everything else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_folders: Vec<InputFolder>,
+    /// What [`Self::find_other_names`] found.
+    #[serde(skip)]
+    other_names: OtherNames,
 }
+
+/// The name an input folder has inside a watched one, and its own.
+type OtherNames = std::sync::Arc<parking_lot::Mutex<Vec<(String, String)>>>;
+
+/// One more folder files arrive in, or a rule for a folder that is inside one
+/// already. What is not said stays as for any other file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InputFolder {
+    pub path: String,
+    /// One of Aether's content types.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Library folder of the new assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Place in the queue: `low`, `normal` or `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<crate::air_guard::Priority>,
+}
+
+const MAX_INPUT_FOLDERS: usize = 50;
 
 /// How much of the computer the ingest may take. No profile leaves out a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
@@ -1066,6 +1100,8 @@ impl Default for AppConfig {
             storage_policy: None,
             retry_policy_v2: None,
             toolchain_policy: None,
+            input_folders: Vec::new(),
+            other_names: Default::default(),
             air_guard: AirGuardConfig::default(),
             performance: PerformanceConfig::default(),
         }
@@ -1177,7 +1213,7 @@ impl AppConfig {
     /// documentation failure rather than silently at an operator's site.
     pub fn known_keys() -> &'static [(&'static str, &'static [&'static str])] {
         &[
-            ("", &["version", "initialized"]),
+            ("", &["version", "initialized", "input_folders"]),
             ("paths", &["watch_folder", "target_folder"]),
             (
                 "server",
@@ -1316,6 +1352,11 @@ impl AppConfig {
                 }
             } else if !root_scalars.contains(&key.as_str()) {
                 out.push(key.clone());
+            } else if key == "input_folders" {
+                let folders = val.as_array().into_iter().flatten().filter_map(|f| f.as_table());
+                let known = ["path", "content_type", "folder", "priority"];
+                let odd = folders.flat_map(|f| f.keys()).filter(|k| !known.contains(&k.as_str()));
+                out.extend(odd.map(|k| format!("input_folders.{k}")));
             }
         }
 
@@ -1474,8 +1515,12 @@ impl AppConfig {
 
     /// Apart from [`Self::check_settings`] because the answer can change by
     /// itself: a NAS that is still starting is not a wrong setting.
+    ///
+    /// One of several is enough: a folder that is away must not stop the others.
     pub fn check_watch_folder(&self) -> Result<(), String> {
-        if Path::new(self.paths.watch_folder.trim()).is_dir() {
+        let more = self.input_folders.iter().map(|f| f.path.as_str());
+        let mut all = std::iter::once(self.paths.watch_folder.as_str()).chain(more);
+        if all.any(|f| Path::new(f.trim()).is_dir()) {
             Ok(())
         } else {
             Err(format!(
@@ -1483,6 +1528,144 @@ impl AppConfig {
                 self.paths.watch_folder
             ))
         }
+    }
+
+    /// The folders to watch: all input folders but those inside another one,
+    /// which is walked with its subfolders.
+    pub fn watch_roots(&self) -> Vec<PathBuf> {
+        let more = self.input_folders.iter().map(|f| PathBuf::from(f.path.trim()));
+        let all: Vec<PathBuf> = std::iter::once(PathBuf::from(&self.paths.watch_folder)).chain(more).collect();
+        // By where they really are: a link inside a watched folder is not walked
+        // into. One that leads nowhere now looks as if it were in that folder.
+        let real: Vec<String> = all.iter().map(|p| real_dir(p)).collect();
+        let is_link = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+        let lost: Vec<bool> = all.iter().map(|p| p.canonicalize().is_err() && p.ancestors().any(is_link)).collect();
+        let mut roots: Vec<usize> = Vec::new();
+        for i in 0..all.len() {
+            let covered = (0..all.len()).any(|k| {
+                // Two names of one folder cover each other: the first stays.
+                k != i && !lost[i] && is_within(&real[i], &real[k]) && (k < i || !is_within(&real[k], &real[i]))
+            });
+            if !covered {
+                roots.push(i);
+            }
+        }
+        roots.into_iter().map(|i| all[i].clone()).collect()
+    }
+
+    /// An input folder can be inside a watched one and be written another way:
+    /// `//nas/in/spots`, where the watched one is `Z:/in`. Its files arrive by the
+    /// name of the outer one, and the rules have to know that. Asks the disks, so
+    /// it is for the start of a run and for a folder that is back.
+    pub fn find_other_names(&self) {
+        let roots: Vec<_> = self.watch_roots().iter().map(|r| (normalize_dir(r), real_dir(r))).collect();
+        let names = self.input_folders.iter().flat_map(|f| {
+            let path = Path::new(f.path.trim());
+            let (own, real) = (normalize_dir(path), real_dir(path));
+            let inside = roots.iter().filter(|(_, root)| is_within(&real, root));
+            let names: Vec<_> = inside.map(|(name, root)| (format!("{name}{}", &real[root.len()..]), own.clone())).collect();
+            names.into_iter().filter(|(name, own)| name != own)
+        });
+        // More than one folder can come back at a time, and each may still see
+        // the other away: nothing that was found is dropped.
+        let names: Vec<_> = names.collect();
+        let mut known = self.other_names.lock();
+        for name in names {
+            if !known.contains(&name) {
+                known.push(name);
+            }
+        }
+    }
+
+    /// For one run: what it finds is not told to the copies the settings page has.
+    pub fn for_a_run(mut self) -> Self {
+        self.other_names = Default::default();
+        self.find_other_names();
+        self
+    }
+
+    /// Every input folder by the name it was given, the main one first.
+    pub fn input_dirs(&self) -> Vec<PathBuf> {
+        let more = self.input_folders.iter().map(|f| f.path.trim());
+        std::iter::once(self.paths.watch_folder.trim()).chain(more).map(PathBuf::from).collect()
+    }
+
+    /// The input folder that has this file, by where both really are. `None`
+    /// for a file outside of all.
+    pub fn watch_root_of(&self, file: &Path) -> Option<PathBuf> {
+        let name = normalize_dir(file);
+        // A folder that does not answer can take long. The one the watcher found
+        // the file in is asked first, and is mostly the only one.
+        let mut roots = std::iter::once(PathBuf::from(&self.paths.watch_folder))
+            .chain(self.input_folders.iter().map(|f| PathBuf::from(f.path.trim())))
+            .collect::<Vec<_>>();
+        roots.sort_by_key(|r| !is_within(&name, &normalize_dir(r)));
+        let real = crate::paths::canonicalize_existing_prefix(file);
+        roots
+            .into_iter()
+            .find(|r| !r.as_os_str().is_empty() && real.starts_with(crate::paths::canonicalize_existing_prefix(r)))
+    }
+
+    /// The rule for a file: of the input folders around it, the closest one. By
+    /// name, as the watcher found it, so it asks no disk.
+    pub fn rule_by_name(&self, file: &Path) -> Option<&InputFolder> {
+        let name = normalize_dir(file);
+        let others = self.other_names.lock();
+        let around = self.input_folders.iter().filter_map(|f| {
+            let own = normalize_dir(Path::new(f.path.trim()));
+            let also = others.iter().filter(|(_, of)| *of == own).map(|(name, _)| name);
+            let around = also.chain([&own]).filter(|dir| is_within(&name, dir));
+            around.map(|dir| dir.len()).max().map(|len| (len, f))
+        });
+        around.max_by_key(|(len, _)| *len).map(|(_, f)| f)
+    }
+
+    /// As [`Self::rule_by_name`], also for a file that came by another name of
+    /// the same place. Can wait for a folder that does not answer.
+    pub fn rule_for(&self, file: &Path) -> Option<&InputFolder> {
+        let name = normalize_dir(file);
+        if self.input_folders.is_empty() || is_within(&name, &normalize_dir(Path::new(self.paths.watch_folder.trim()))) {
+            return self.rule_by_name(file);
+        }
+        self.rule_by_name(file).or_else(|| self.closest_rule(real_dir(file), real_dir))
+    }
+
+    fn closest_rule(&self, name: String, dir: fn(&Path) -> String) -> Option<&InputFolder> {
+        let around = self.input_folders.iter().filter_map(|f| {
+            let dir = dir(Path::new(f.path.trim()));
+            is_within(&name, &dir).then_some((dir.len(), f))
+        });
+        around.max_by_key(|(len, _)| *len).map(|(_, f)| f)
+    }
+
+    fn check_input_folders(&self, target: &[String; 2]) -> Result<(), String> {
+        if self.input_folders.len() > MAX_INPUT_FOLDERS {
+            return Err(format!("input_folders: at most {MAX_INPUT_FOLDERS}"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for f in &self.input_folders {
+            let path = f.path.trim();
+            let norm = validate_media_root("input_folders", path)?;
+            let real = real_dir(Path::new(path));
+            for (a, b) in [(&norm, &target[0]), (&real, &target[1])] {
+                if is_within(a, b) || is_within(b, a) {
+                    return Err(format!("input_folders: '{path}' and target_folder must not overlap"));
+                }
+            }
+            if !seen.insert(norm) {
+                return Err(format!("input_folders: '{path}' is there twice"));
+            }
+            if let Some(c) = f.content_type.as_deref().filter(|c| crate::upload::rating_for(c).is_none()) {
+                return Err(format!("input_folders: '{c}' is not a content type"));
+            }
+            if let Some(v) = f.folder.as_deref().filter(|v| !crate::db::is_valid_virtual_folder(v)) {
+                return Err(format!("input_folders: '{v}' is not a library folder, e.g. /Spots"));
+            }
+            if f.priority == Some(crate::air_guard::Priority::Now) {
+                return Err("input_folders: priority is low, normal or high".into());
+            }
+        }
+        Ok(())
     }
 
     /// The settings themselves, whether or not the folders answer right now.
@@ -1546,6 +1729,7 @@ impl AppConfig {
         if is_within(&ct, &cw) || is_within(&cw, &ct) {
             return Err("watch_folder and target_folder resolve to overlapping directories".into());
         }
+        self.check_input_folders(&[target_norm, ct])?;
         // `validate()` is pure: the target directory is created by
         // `start_processing_loop`, not as a side effect of validating an
         // unauthenticated `PUT /api/config` body.
@@ -2567,6 +2751,115 @@ codec = \"aac\"
         let reloaded: AppConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(reloaded.paths.watch_folder, cfg.paths.watch_folder);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_input_folders_with_rules() {
+        let dir = std::env::temp_dir().join(format!("pt-inputs-{}", uuid::Uuid::new_v4()));
+        let mut cfg = good_config(&dir);
+        let folder = |path: PathBuf| InputFolder { path: path.to_string_lossy().into_owned(), ..Default::default() };
+        let main = PathBuf::from(&cfg.paths.watch_folder);
+        let nas = dir.join("nas");
+        assert_eq!(cfg.watch_roots(), std::slice::from_ref(&main));
+        assert_eq!(cfg.rule_for(&main.join("a.mov")), None);
+
+        cfg.input_folders = vec![
+            InputFolder { content_type: Some("spot".into()), ..folder(main.join("spots")) },
+            InputFolder { priority: Some(crate::air_guard::Priority::High), ..folder(main.join("spots").join("urgent")) },
+            InputFolder { folder: Some("/Series".into()), ..folder(nas.clone()) },
+        ];
+        cfg.check_settings().unwrap();
+        assert_eq!(cfg.watch_roots(), [main.clone(), nas.clone()], "a subfolder is walked already");
+        let rule = |p: PathBuf| cfg.rule_for(&p).map(|r| r.path.clone());
+        assert_eq!(rule(main.join("a.mov")), None);
+        assert_eq!(rule(main.join("spots").join("x").join("a.mov")).as_ref(), Some(&cfg.input_folders[0].path));
+        assert_eq!(rule(main.join("spots").join("urgent").join("a.mov")).as_ref(), Some(&cfg.input_folders[1].path));
+        assert_eq!(rule(main.join("spots2").join("a.mov")), None);
+        assert_eq!(rule(nas.join("a.mov")).as_ref(), Some(&cfg.input_folders[2].path));
+        assert_eq!(cfg.watch_root_of(&nas.join("a.mov")).as_ref(), Some(&nas));
+        assert_eq!(cfg.watch_root_of(&main.join("spots").join("a.mov")).as_ref(), Some(&main));
+        assert_eq!(cfg.watch_root_of(&dir.join("else").join("a.mov")), None);
+
+        // One that is away does not stop the others, the main one included.
+        assert!(!nas.exists());
+        cfg.check_watch_folder().unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        std::fs::remove_dir_all(&main).unwrap();
+        cfg.check_watch_folder().unwrap();
+        std::fs::remove_dir_all(&nas).unwrap();
+        cfg.check_watch_folder().unwrap_err();
+
+        // It survives the file, and a file without it reads as before.
+        let toml = toml::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&toml).unwrap();
+        assert_eq!(back.input_folders, cfg.input_folders);
+        assert!(AppConfig::unknown_keys(&toml::from_str(&toml).unwrap()).is_empty());
+        let typo = toml::from_str("[[input_folders]]\npath = 'D:/a'\ncontent-type = 'spot'\n").unwrap();
+        assert_eq!(AppConfig::unknown_keys(&typo), ["input_folders.content-type"]);
+        cfg.input_folders.clear();
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("input_folders"));
+
+        let target = PathBuf::from(&cfg.paths.target_folder);
+        for bad in [
+            folder(target.join("in")),
+            folder(target.parent().unwrap().to_path_buf()),
+            folder("relative".into()),
+            InputFolder { content_type: Some("SPOT".into()), ..folder(nas.clone()) },
+            InputFolder { folder: Some("Spots".into()), ..folder(nas.clone()) },
+            InputFolder { priority: Some(crate::air_guard::Priority::Now), ..folder(nas.clone()) },
+        ] {
+            cfg.input_folders = vec![bad.clone()];
+            assert!(cfg.check_settings().is_err(), "{bad:?}");
+        }
+        cfg.input_folders = vec![folder(nas.clone()), folder(nas)];
+        assert!(cfg.check_settings().is_err(), "twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The walk of a folder does not enter a junction in it, which is how a
+    /// share or another disk gets a place inside the watch folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_inside_a_watched_folder_is_watched_by_itself() {
+        let dir = std::env::temp_dir().join(format!("pt-junction-{}", uuid::Uuid::new_v4()));
+        let mut cfg = good_config(&dir);
+        let main = PathBuf::from(&cfg.paths.watch_folder);
+        let (far, link, again) = (dir.join("far"), main.join("nas"), main.join("again"));
+        std::fs::create_dir_all(&far).unwrap();
+        for l in [&link, &again] {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(l).arg(&far).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        let folder = |path: &Path| InputFolder { path: path.to_string_lossy().into_owned(), ..Default::default() };
+        cfg.input_folders = vec![folder(&link), folder(&again)];
+        assert_eq!(cfg.watch_roots(), [main.clone(), link.clone()], "two names of one folder are one");
+        assert_eq!(cfg.rule_by_name(&link.join("a.mov")), Some(&cfg.input_folders[0]));
+        assert!(cfg.rule_for(&far.join("a.mov")).is_some(), "by its own name");
+
+        // The folder the watched one leads to, by its own name: its files arrive as
+        // files of the watched one, and the closest rule is still the one.
+        cfg.input_folders = vec![folder(&link), folder(&far.join("spots"))];
+        std::fs::create_dir(far.join("spots")).unwrap();
+        let file = link.join("spots").join("a.mov");
+        assert_eq!(cfg.rule_by_name(&file), Some(&cfg.input_folders[0]), "nobody has looked yet");
+        let run = cfg.clone().for_a_run();
+        assert_eq!(run.watch_roots(), [main.clone(), link.clone()]);
+        assert_eq!(run.rule_by_name(&file), Some(&cfg.input_folders[1]));
+        assert_eq!(run.rule_by_name(&link.join("b.mov")), Some(&cfg.input_folders[0]));
+        assert_eq!(run.rule_by_name(&link.join("spots2").join("b.mov")), Some(&cfg.input_folders[0]));
+        assert_eq!(cfg.rule_by_name(&file), Some(&cfg.input_folders[0]), "the settings page has its own copy");
+        std::fs::remove_dir(far.join("spots")).unwrap();
+        cfg.input_folders.pop();
+        std::fs::remove_dir(&far).unwrap();
+        assert_eq!(cfg.watch_roots(), [main.clone(), link.clone()], "away now");
+
+        // Another way to write a folder is no second one.
+        cfg.input_folders = vec![folder(&PathBuf::from(main.to_string_lossy().to_uppercase().replace('\\', "/") + "/"))];
+        assert_eq!(cfg.watch_roots(), [main]);
+        for l in [link, again] {
+            std::fs::remove_dir(l).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -58,6 +58,9 @@ written from this list.
   An upload that broke goes on where it stopped; one that nobody finishes is removed after a day. The largest
   file is 200 GB (`upload_max_gb` under `[ingestion]` in `config.toml`). While a file arrives it is in the hidden
   folder `.playout-upload` in the watch folder: leave that alone.
+- Settings, File paths: **More input folders**. Each can be a folder of its own or one inside the watch folder,
+  and can give its files a content type, a library folder and a place in the queue. One that cannot be reached
+  does not stop the others: the page names it, and it goes on by itself when it is back.
 - Web UI, ingest queue: **Pause queue** lets what runs finish and starts no other file. It stays paused after
   a restart, and an amber line on every tab says since when, with **Resume** next to it. A waiting file can be
   given a high or low priority, and **Now** makes it the next one, also while the queue is paused.

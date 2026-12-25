@@ -361,6 +361,31 @@ async fn regenerating_a_subclips_sidecar_is_refused_and_writes_nothing() {
     );
 }
 
+/// The list goes as a whole, stays when nobody names it, and a bad one changes
+/// nothing.
+#[tokio::test]
+async fn input_folders_are_saved_as_a_whole_and_bad_ones_refused() {
+    let s = common::spawn_test_server().await;
+    let put = |body: serde_json::Value| s.client().put(s.url("/api/v2/config")).header("X-Confirm-Destructive", "yes").json(&body).send();
+    let list = || async { s.get_json("/api/v2/config").await["paths"]["input_folders"].clone() };
+    assert_eq!(list().await, serde_json::json!([]));
+    let nas = s.watch_dir.with_file_name("nas").to_string_lossy().into_owned();
+    let good = serde_json::json!([{ "path": nas, "content_type": "spot", "folder": "/Spots", "priority": "high" }]);
+    let r = put(serde_json::json!({ "paths": { "input_folders": good } })).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(list().await, good);
+    assert!(std::fs::read_to_string(&s.config_path).unwrap().contains("[[input_folders]]"));
+
+    let target = s.get_json("/api/v2/config").await["paths"]["target_folder"].clone();
+    for bad in [serde_json::json!([{ "path": target }]), serde_json::json!([{ "path": nas, "content_type": "x" }])] {
+        let r = put(serde_json::json!({ "paths": { "input_folders": bad } })).await.unwrap();
+        assert!(r.status().is_client_error());
+        assert!(r.text().await.unwrap().contains("input_folders"));
+    }
+    let r = put(serde_json::json!({ "performance": { "profile": "full" } })).await.unwrap();
+    assert_eq!((r.status().as_u16(), list().await), (200, good));
+}
+
 /// The profile and the analysis switch: saved and given back.
 #[tokio::test]
 async fn the_performance_profile_is_saved_and_a_wrong_one_refused() {
