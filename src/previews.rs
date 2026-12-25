@@ -1612,7 +1612,6 @@ mod tests {
     }
 
     /// The worker with the real FFmpeg, whose folder is in PLAYOUT_TEST_FFMPEG.
-    /// The CI has none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
     async fn the_worker_makes_them_keeps_up_with_changes_and_lets_go() {

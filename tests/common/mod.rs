@@ -63,7 +63,11 @@ impl Drop for TestServer {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        // The database is often still open, which ends the last of these early.
+        // Some tests have large films: those go first.
+        for dir in [&self.target_dir, &self.watch_dir, &self.root] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 

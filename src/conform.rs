@@ -902,7 +902,7 @@ mod tests {
     // --- With the real FFmpeg -------------------------------------------
 
     fn ffmpeg(tools: &ToolPaths, args: &str) {
-        let args = args.split_whitespace().map(|a| a.replace('~', " "));
+        let args = args.split_whitespace();
         let out = Command::new(&tools.ffmpeg).args(["-v", "error", "-y"]).args(args.clone()).output().unwrap();
         assert!(out.status.success(), "{:?}: {}", args.collect::<Vec<_>>(), String::from_utf8_lossy(&out.stderr));
     }

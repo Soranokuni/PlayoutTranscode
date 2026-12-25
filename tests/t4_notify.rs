@@ -573,6 +573,11 @@ async fn a_receiver_that_never_answers_holds_up_nobody() {
     s.set(json!({ "email": email(smtp.port), "webhook": webhook(&http) })).await;
     s.fail("first.mov");
     until("both hang", || smtp.was_told("(connected)") == 1 && http.count() == 1).await;
+    // Before the job queue has 500 of its own to write: on a slow disk another
+    // write can wait for those longer than SQLite does.
+    let start = Instant::now();
+    db::meta_set(&s.base.pool, "of_this_test", "x").await.unwrap();
+    let writing = start.elapsed();
 
     // Far more than the queue holds, all at once.
     let start = Instant::now();
@@ -580,9 +585,6 @@ async fn a_receiver_that_never_answers_holds_up_nobody() {
         s.fail(&format!("more{i}.mov"));
     }
     let failing = start.elapsed();
-    let start = Instant::now();
-    db::meta_set(&s.base.pool, "of_this_test", "x").await.unwrap();
-    let writing = start.elapsed();
     // The job queue has 500 of its own to write.
     s.jobs.flush_persister().await;
     let start = Instant::now();
