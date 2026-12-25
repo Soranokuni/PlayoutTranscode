@@ -959,6 +959,11 @@ fn dispatch_one(
     gate: &ServiceHandle,
     generation: u64,
 ) {
+    // Has its place already: the watcher offered the file between the request
+    // for a retry and here.
+    if existing_job_id.as_deref().is_some_and(|id| gate.slots.waits(id)) {
+        return;
+    }
     let t = tools.clone();
     let c = cfg.clone();
     let jq = jobs.clone();
@@ -1276,6 +1281,8 @@ mod lifecycle_tests {
         assert!(jobs.set_priority(&id, Priority::High));
         offer("retried.mxf", Some(id.clone()));
         assert_eq!(handle.slots.order(), [id.clone(), new.clone()]);
+        offer("retried.mxf", Some(id.clone()));
+        assert_eq!(handle.slots.order(), [id.clone(), new.clone()], "a retry of what waits already");
         // What the loop asks before it dispatches an offered file.
         let has_task = |id: &str| has_a_task(&jobs.get(id).unwrap(), &handle.slots);
         assert!(has_task(&id) && has_task(&new));
@@ -1301,6 +1308,77 @@ mod lifecycle_tests {
         jobs.request_cancel(&gone_id).unwrap();
         offer("gone.mxf", Some(gone_id));
         assert!(handle.slots.order().is_empty());
+    }
+
+    /// A file whose processing thread panics before it shows a phase -- while it
+    /// is hashed, say -- must not stay in the queue as waiting: every later offer
+    /// of it would then be refused until a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_is_taken_again_after_a_panic_while_it_is_still_queued() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let root = std::env::temp_dir().join(format!("pt-panic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("watch")).unwrap();
+        let input = root.join("watch").join("new.mxf");
+        std::fs::write(&input, vec![7u8; 4096]).unwrap();
+        let db = root.join("jobs.db");
+        crate::db::init_pool(&db).await.unwrap().close().await;
+
+        // The first thing the processor asks the registry panics.
+        static ARMED: AtomicBool = AtomicBool::new(true);
+        static PANICS: AtomicUsize = AtomicUsize::new(0);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .before_acquire(|_, _| {
+                Box::pin(async {
+                    if ARMED.load(SeqCst) {
+                        PANICS.fetch_add(1, SeqCst);
+                        panic!("made up by the test");
+                    }
+                    Ok(true)
+                })
+            })
+            .connect(&format!("sqlite:{}", db.display()))
+            .await
+            .unwrap();
+
+        let handle = ServiceHandle::new();
+        handle.slots.set_max(1);
+        handle.slots.pause(Some("now".into()));
+        let generation = handle.begin_start(0).unwrap();
+        handle.run_state.lock().state = ServiceState::Running;
+        let jobs = JobQueue::new(tokio::sync::broadcast::channel(16).0, None);
+        let tools = bootstrap::ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() };
+        let pids: ActivePids = Default::default();
+        let mut cfg = config::AppConfig::default();
+        cfg.paths.watch_folder = root.join("watch").to_string_lossy().into_owned();
+        cfg.paths.target_folder = root.join("target").to_string_lossy().into_owned();
+        let target = root.join("target");
+        let offer = || {
+            dispatch_one(
+                &tools, &cfg, &jobs, &target, &pool, &pids, input.clone(), None, &handle, generation,
+            )
+        };
+        let pending = || jobs.find_pending_by_input_path(&input.to_string_lossy());
+
+        offer();
+        let id = pending().expect("it waits").id;
+        assert!(has_a_task(&jobs.get(&id).unwrap(), &handle.slots));
+        // Its turn, also during the pause.
+        handle.slots.set_priority(&id, crate::air_guard::Priority::Now);
+        for _ in 0..500 {
+            if jobs.get(&id).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(PANICS.load(SeqCst), 1, "the panic came where the test wants it");
+        assert!(pending().is_none(), "nothing left that refuses the next offer");
+
+        ARMED.store(false, SeqCst);
+        offer();
+        assert_ne!(pending().expect("taken again").id, id);
+        drop(handle);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -2234,15 +2234,26 @@ fn process_file_inner(
             let closed_gop_ok = verify_closed_gop(&keyframe_offsets, gop_frames, fps);
             let faststart_ok = verify_faststart(&result.output_path);
 
+            let validation_policy = config.effective_validation_policy();
+            let judged_source = source_with_its_real_end(
+                &probe_data,
+                duration_ms,
+                validation_policy.max_duration_delta_ms,
+                || probe::video_end_secs(tools, input_path, probe_data.duration_secs),
+            );
+            // Again: that look may have been cut short too.
+            if stop_now() {
+                return;
+            }
             let qc_report = run_qc_evaluation(
                 &output_probe,
-                &probe_data,
+                &judged_source,
                 closed_gop_ok,
                 faststart_ok,
                 keyframe_scan_failed,
                 measured_loudness.as_ref(),
                 &audio_policy,
-                &config.effective_validation_policy(),
+                &validation_policy,
             );
 
             let mezzanine_ok = qc_report.passed;
@@ -2414,10 +2425,8 @@ fn process_file_inner(
                 .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
 
             // Within the length of the output, which is what the trims use too.
-            let analysis_json = result
-                .detected
-                .clone()
-                .and_then(|d| serde_json::to_string(&d.finish(duration_ms)).ok());
+            let analysis = result.detected.clone().map(|d| d.finish(duration_ms));
+            let analysis_json = analysis.as_ref().and_then(|a| serde_json::to_string(a).ok());
 
             let validation_report = identity::ValidationReport {
                 mezzanine_ok,
@@ -2457,6 +2466,7 @@ fn process_file_inner(
                 Some(validation_report),
                 sha256,
                 file_size_bytes,
+                analysis,
             ) {
                 // Used to log and continue to `mark_ready`, which published a
                 // `ready` asset with no sidecar -- and the sidecar is the
@@ -2894,6 +2904,34 @@ fn probe_with_retry(
     } else {
         Err(last_err)
     }
+}
+
+/// The source as the length check judges it. An output that is longer than the
+/// source's container says is not wrong when the source really has that picture,
+/// so then, and only then, the end is looked for in the file. It never makes the
+/// source shorter: an output that lost its end still fails.
+fn source_with_its_real_end<'a>(
+    source: &'a probe::ProbeData,
+    output_ms: i64,
+    tolerance_ms: i64,
+    look: impl FnOnce() -> Option<f64>,
+) -> std::borrow::Cow<'a, probe::ProbeData> {
+    let said_ms = (source.duration_secs * 1000.0).round() as i64;
+    if said_ms > 0 && output_ms - said_ms > tolerance_ms {
+        if let Some(end) = look().filter(|end| *end > source.duration_secs) {
+            tracing::info!(
+                "{}: the container says {:.3} s, its picture ends at {:.3} s",
+                source.input_path,
+                source.duration_secs,
+                end
+            );
+            return std::borrow::Cow::Owned(probe::ProbeData {
+                duration_secs: end,
+                ..source.clone()
+            });
+        }
+    }
+    std::borrow::Cow::Borrowed(source)
 }
 
 /// Evaluate the encoded mezzanine against the operator's validation policy
@@ -3455,6 +3493,13 @@ pub fn backfill_qc_from_sidecars(pool: &SqlitePool, handle: &tokio::runtime::Han
             .loudness
             .as_ref()
             .and_then(|l| serde_json::to_string(&db::AssetLoudness::from(l)).ok());
+        if let Some(json) = payload.analysis.as_ref().and_then(|a| serde_json::to_string(a).ok()) {
+            if let Err(e) = handle.block_on(db::fill_analysis(pool, &uuid, &json)) {
+                // Without its QC report the row is looked at again next start.
+                tracing::warn!(uuid = %uuid, "QC backfill could not write the analysis: {}", e);
+                continue;
+            }
+        }
         match handle.block_on(db::record_qc_and_loudness(
             pool,
             &uuid,
@@ -4683,6 +4728,8 @@ mod tests {
             "target_lufs": -23.0, "target_true_peak_dbtp": -1.0, "normalization_mode": "ebu_r128",
             "linear_applied": true
         });
+        assert!(v.get("analysis").is_none(), "nobody looked, so it is not there");
+        v["analysis"] = serde_json::json!({ "black": [[0, 400]], "silence": [], "freeze": [] });
         std::fs::write(&sidecar, serde_json::to_string(&v).unwrap()).unwrap();
 
         let run = |pool: SqlitePool| {
@@ -4696,6 +4743,20 @@ mod tests {
         assert!(response.qc_report.expect("qc report").passed);
         let loudness = response.loudness.expect("loudness");
         assert_eq!((loudness.integrated_lufs, loudness.lra_lu, loudness.mode.as_str()), (-23.0, 5.0, "ebu_r128"));
+        assert_eq!(response.analysis.expect("analysis").black, [[0, 400]]);
+
+        // One that somebody edited costs itself and not the rest.
+        v["analysis"] = serde_json::json!({ "black": [[0, 400, 7]] });
+        let edited: identity::SidecarPayload = serde_json::from_value(v).unwrap();
+        assert!(edited.analysis.is_none() && edited.qc_report.is_some());
+
+        // What the registry knows wins, and a sidecar made again from it has it.
+        crate::db::fill_analysis(&pool, "old", r#"{"black":[],"silence":[],"freeze":[]}"#).await.unwrap();
+        let asset = crate::db::find_by_uuid(&pool, "old").await.unwrap().unwrap();
+        let sidecar = identity::build_sidecar_from_db_asset_with_probe(&asset, None).unwrap();
+        let again: identity::SidecarPayload =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(again.analysis.expect("in the sidecar").black, [[0, 400]]);
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -4988,6 +5049,31 @@ mod tests {
         };
         assert!(qc(true, true, 44100, false, &p).passed);
         assert!(!qc(false, true, 44100, false, &p).passed);
+    }
+
+    /// A cut made without re-encoding can hold more picture than its container
+    /// says. The output has all of it, and used to fail for that.
+    #[test]
+    fn an_output_longer_than_the_container_says_is_compared_with_the_picture() {
+        let policy = config::ValidationPolicy::default(); // 80 ms
+        let src = probe_at(300.08, 48000);
+        let judge = |out: f64, look: &dyn Fn() -> Option<f64>| {
+            let out_ms = (out * 1000.0).round() as i64;
+            let judged = source_with_its_real_end(&src, out_ms, policy.max_duration_delta_ms, look);
+            run_qc_evaluation(
+                &probe_at(out, 48000), &judged, true, true, false, None,
+                &config::AudioPolicy::default(), &policy,
+            )
+            .passed
+        };
+        assert!(judge(300.2, &|| Some(300.2)), "the source has that picture");
+        assert!(!judge(300.2, &|| None), "nobody could tell");
+        assert!(!judge(300.2, &|| Some(300.08)), "it does not");
+        assert!(!judge(301.0, &|| Some(300.2)), "it has less than that");
+        // A short output is never excused, and the file is not even read.
+        let unread = || -> Option<f64> { panic!("not to be asked") };
+        assert!(!judge(299.0, &unread));
+        assert!(judge(300.12, &unread), "within the tolerance");
     }
 
     #[test]

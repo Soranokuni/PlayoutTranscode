@@ -1362,6 +1362,21 @@ where
     Ok(result.rows_affected())
 }
 
+/// Give a row that has no analysis the one of its sidecar, and its live
+/// sub-clips too. What the registry already knows stays.
+pub async fn fill_analysis(pool: &SqlitePool, uuid: &str, json: &str) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE media_assets SET analysis_json = ?1
+         WHERE analysis_json IS NULL
+           AND (uuid = ?2 OR (parent_uuid = ?2 AND deleted_at IS NULL))",
+    )
+    .bind(json)
+    .bind(uuid)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Published full-length rows with no QC report recorded yet: the sidecar
 /// backfill's work list (C-13).
 pub async fn qc_backfill_targets(pool: &SqlitePool) -> Result<Vec<(String, String)>, sqlx::Error> {

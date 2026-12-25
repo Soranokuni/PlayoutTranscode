@@ -142,6 +142,18 @@ pub struct SidecarPayload {
     pub file_size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_report: Option<ValidationReport>,
+    /// Black, silence and freeze, for a registry that has to be filled again.
+    /// Absent when nobody looked.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "analysis_or_none")]
+    pub analysis: Option<crate::analysis::Analysis>,
+}
+
+/// An `analysis` that does not read must not cost the rest of the sidecar.
+fn analysis_or_none<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::analysis::Analysis>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(None))
 }
 
 impl SidecarPayload {
@@ -219,6 +231,7 @@ impl SidecarPayload {
             sha256: None,
             file_size_bytes: None,
             validation_report: None,
+            analysis: None,
         }
     }
 
@@ -696,6 +709,7 @@ pub fn build_sidecar_from_db_asset_with_probe(
         sha256: None,
         file_size_bytes,
         validation_report: None,
+        analysis: asset.analysis_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
     };
 
     write_sidecar_payload(&sidecar_path, &payload)
@@ -742,6 +756,7 @@ pub fn write_sidecar_next_to_video(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -766,6 +781,7 @@ pub fn write_sidecar_next_to_video_with_validation(
     validation: Option<ValidationReport>,
     sha256: Option<String>,
     file_size_bytes: Option<u64>,
+    analysis: Option<crate::analysis::Analysis>,
 ) -> Result<PathBuf, String> {
     let sidecar_path = sidecar_path_for(output_path);
     let mut payload = SidecarPayload::new(
@@ -794,6 +810,7 @@ pub fn write_sidecar_next_to_video_with_validation(
         payload.sha256 = sha256;
         payload.file_size_bytes = file_size_bytes;
     }
+    payload.analysis = analysis;
 
     write_sidecar_payload(&sidecar_path, &payload)
 }
