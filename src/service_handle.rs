@@ -997,10 +997,20 @@ fn spawn_reaper(
 
 impl ServiceHandle {
     /// Whether CasparCG is known not to need the graphics card: Aether says so,
-    /// and is still there. `without_aether`: also where none ever reported.
-    pub fn card_is_free(&self, without_aether: bool) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    /// and is still there. With `hardware_without_aether` also where none ever
+    /// reported and no CasparCG runs.
+    pub fn card_is_free(&self, encoding: &crate::config::EncodingConfig) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        self.card_is_free_beside(encoding, crate::card::no_casparcg(crate::card::casparcg_runs, std::time::Duration::from_secs(1)))
+    }
+
+    pub(crate) fn card_is_free_beside(
+        &self,
+        encoding: &crate::config::EncodingConfig,
+        no_casparcg: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
         let guard = self.air_guard.clone();
-        Arc::new(move || guard.aether_is_off_air() || (without_aether && guard.is_without_aether()))
+        let without_aether = encoding.hardware_without_aether && !encoding.hardware_encoder.is_off();
+        Arc::new(move || guard.aether_is_off_air() || (without_aether && guard.is_without_aether() && no_casparcg()))
     }
 }
 
@@ -1103,7 +1113,7 @@ fn dispatch_one(
             alone: Arc::new(move || {
                 alone_gate.slots.quiet() && may_take_every_core(profile, &alone_gate.air_guard)
             }),
-            card_is_free: card_gate.card_is_free(c.encoding.hardware_without_aether),
+            card_is_free: card_gate.card_is_free(&c.encoding),
         };
         // PL-02. The processor used to have no idea the service was stopping:
         // a stop killed ffmpeg, the processor read that as a retryable

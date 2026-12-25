@@ -156,6 +156,63 @@ fn cards_and_drivers() -> String {
     std::fs::read_to_string("/proc/driver/nvidia/version").unwrap_or_default().trim().to_string()
 }
 
+/// Whether a CasparCG runs on this computer, whoever started it. An Aether of
+/// an older version never says that it is on air. `None`: cannot tell.
+#[cfg(target_os = "windows")]
+pub fn casparcg_runs() -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: the entry says its own size, and the snapshot is closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        let mut more = Process32FirstW(all, &mut entry) != 0;
+        while more && !found {
+            let name = &entry.szExeFile;
+            let long = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            found = is_casparcg(&String::from_utf16_lossy(&name[..long]));
+            more = Process32NextW(all, &mut entry) != 0;
+        }
+        let whole = found || GetLastError() == ERROR_NO_MORE_FILES;
+        CloseHandle(all);
+        whole.then_some(found)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn casparcg_runs() -> Option<bool> {
+    let mut processes = std::fs::read_dir("/proc").ok()?.flatten().map(|p| p.path().join("comm"));
+    Some(processes.any(|comm| std::fs::read_to_string(comm).is_ok_and(|name| is_casparcg(name.trim()))))
+}
+
+fn is_casparcg(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("casparcg")
+}
+
+/// Whether `runs` says for sure that there is none. Asked again when the last
+/// answer is older than `every`: this is called many times a second.
+pub fn no_casparcg(runs: impl Fn() -> Option<bool> + Send + Sync, every: Duration) -> impl Fn() -> bool + Send + Sync {
+    let last = parking_lot::Mutex::new(None::<(std::time::Instant, bool)>);
+    move || {
+        let mut last = last.lock();
+        match *last {
+            Some((when, none)) if when.elapsed() < every => none,
+            _ => {
+                let none = runs() == Some(false);
+                *last = Some((std::time::Instant::now(), none));
+                none
+            }
+        }
+    }
+}
+
 /// Where the verdicts are.
 pub fn kept() -> PathBuf {
     crate::paths::data_dir().join("hardware-test.json")
@@ -201,7 +258,7 @@ pub fn may_encode(kept: &Path, tools: &ToolPaths, config: &AppConfig, profile: &
         None => Err("not tested on this computer".into()),
         Some(v) if v.subject != subject => Err("the settings, the driver or FFmpeg changed after the test".into()),
         Some(v) if !v.passed => Err(format!("the test failed: {}", v.why.unwrap_or_default())),
-        Some(_) if !free => Err("Aether is on air, or may be".into()),
+        Some(_) if !free => Err("Aether or CasparCG is on air, or may be".into()),
         Some(_) => Ok(card),
     }
 }
@@ -588,6 +645,50 @@ mod tests {
         assert!(score_from(&log(&scores[..150])).unwrap_err().contains("150"));
         assert!(score_from(b"{}").is_err());
         assert!(score_from(b"nothing").is_err());
+    }
+
+    #[test]
+    fn a_casparcg_that_runs_or_may_run_has_the_card() {
+        use std::sync::atomic::AtomicUsize;
+        assert!(["casparcg.exe", "CasparCG.exe", "casparcg"].iter().all(|n| is_casparcg(n)));
+        assert!(!is_casparcg("PlayoutTranscode.exe"));
+        // Whatever runs here, this can be told.
+        assert!(casparcg_runs().is_some());
+
+        let config = |card: Card, alone: bool| crate::config::EncodingConfig {
+            hardware_encoder: card,
+            hardware_without_aether: alone,
+            ..Default::default()
+        };
+        let service = crate::service_handle::ServiceHandle::new();
+        // 0: none, 1: one, 2: cannot tell.
+        let (now, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let free = |config: &crate::config::EncodingConfig, every: u64| {
+            let (now, asked) = (now.clone(), asked.clone());
+            let runs = move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                [Some(false), Some(true), None][now.load(Ordering::SeqCst)]
+            };
+            service.card_is_free_beside(config, no_casparcg(runs, Duration::from_millis(every)))
+        };
+        let on = config(Card::Nvenc, true);
+        let is_free = free(&on, 0);
+        assert!(is_free());
+        now.store(1, Ordering::SeqCst);
+        assert!(!is_free(), "it started in the middle");
+        assert!(!free(&on, 0)(), "it runs already");
+        now.store(2, Ordering::SeqCst);
+        assert!(!is_free(), "nobody knows");
+        now.store(0, Ordering::SeqCst);
+        assert!(is_free());
+
+        // Seldom, and only with both switches on.
+        asked.store(0, Ordering::SeqCst);
+        let seldom = free(&on, 60_000);
+        assert!((0..50).all(|_| seldom()));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!free(&config(Card::Off, true), 0)() && !free(&config(Card::Nvenc, false), 0)());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

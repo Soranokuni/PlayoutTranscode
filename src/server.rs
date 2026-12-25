@@ -3357,7 +3357,7 @@ fn catch_up(state: &ServerState, on: bool) -> Response {
 /// found.
 async fn get_hardware_test(State(state): State<ServerState>) -> Response {
     let config = state.config.lock().clone();
-    let free = state.service_handle.card_is_free(config.encoding.hardware_without_aether)();
+    let free = state.service_handle.card_is_free(&config.encoding)();
     let read = move || {
         let tools = crate::bootstrap::ensure_toolchain().ok();
         crate::card::status(&crate::card::kept(), tools.as_ref(), &config, free)
@@ -3377,7 +3377,7 @@ async fn post_hardware_test(State(state): State<ServerState>) -> Response {
     if config.encoding.hardware_encoder.is_off() {
         return refuse("hardware_off");
     }
-    let free = state.service_handle.card_is_free(config.encoding.hardware_without_aether);
+    let free = state.service_handle.card_is_free(&config.encoding);
     if !free() {
         return refuse("maybe_on_air");
     }

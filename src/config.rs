@@ -528,7 +528,8 @@ pub struct EncodingConfig {
     #[serde(default, skip_serializing_if = "crate::card::Card::is_off")]
     pub hardware_encoder: crate::card::Card,
     /// Use it as well where no Aether ever reported to this service. Only for a
-    /// computer without CasparCG: nobody would say that it is on air.
+    /// computer without CasparCG: nobody would say that it is on air. While one
+    /// runs, this does not count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hardware_without_aether: bool,
 }

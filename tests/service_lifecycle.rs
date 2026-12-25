@@ -218,6 +218,10 @@ async fn the_card_is_tested_only_where_nothing_is_on_air() {
     assert_eq!(ask(&s).await, (409, json!("maybe_on_air")), "no Aether ever said a word");
 
     let s = common::spawn_test_server_with(with(Card::Nvenc, true)).await;
+    if playout_transcode::card::casparcg_runs() != Some(false) {
+        assert_eq!(ask(&s).await, (409, json!("maybe_on_air")), "a CasparCG runs on this computer");
+        return;
+    }
     assert_eq!(ask(&s).await, (202, json!(null)));
     let mut now = json!(null);
     for _ in 0..200 {

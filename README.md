@@ -319,7 +319,7 @@ copy_conforming_video = false
 # fails, libx264 does the work.
 hardware_encoder = "off"
 # Also where no Aether ever reported to this service. Only for a computer that
-# has no CasparCG.
+# has no CasparCG: while a casparcg.exe runs, this does not count.
 hardware_without_aether = false
 
 # One section per broadcast profile. The profile is chosen automatically from
