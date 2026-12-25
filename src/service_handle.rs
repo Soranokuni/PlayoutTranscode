@@ -850,9 +850,9 @@ pub fn start_processing_loop(
                         // record -- one recovered at startup, or one a retry
                         // re-queued. Adopt it rather than creating a duplicate.
                         let existing = jobs.find_pending_by_input_path(&path.to_string_lossy());
-                        // Already shown as waiting for a slot, with a task
-                        // behind it: a second dispatch would process it twice.
-                        if existing.as_ref().is_some_and(|j| j.waiting_for_slot) {
+                        // Already waiting for a slot, with a task behind it: a
+                        // second dispatch would process it twice.
+                        if existing.as_ref().is_some_and(|j| has_a_task(j, &gate.slots)) {
                             continue;
                         }
                         let existing = existing.map(|j| j.id);
@@ -932,6 +932,14 @@ fn may_take_every_core(
     }
 }
 
+/// Whether a task takes care of this job already. A file that waited for its
+/// first ingest is known by its record until the processor starts to probe,
+/// which can be minutes after its slot came, with a long file to hash. A retried
+/// or recovered one is known only while it waits.
+fn has_a_task(job: &crate::jobs::JobRecord, slots: &Slots) -> bool {
+    job.waiting_for_slot || slots.waits(&job.id)
+}
+
 /// Dispatches one input file through the concurrency semaphore into the processor.
 /// The semaphore permit is acquired asynchronously and held inside the blocking task
 /// until processing completes, strictly enforcing max_concurrency.
@@ -977,18 +985,31 @@ fn dispatch_one(
         });
     }
 
+    // The queue knows a waiting job by its record, which every one of them has.
+    // One that waited in an earlier run keeps the priority it had.
+    let (job_id, priority) = existing
+        .as_ref()
+        .map(|j| (j.id.clone(), j.priority))
+        .unwrap_or_default();
+    // Here and not in the task, so that a second offer of the file sees it.
+    let turn = ready_permit.is_none().then(|| gate.slots.acquire(&job_id, priority));
+    // Cancelled a moment ago, before it had a place to be taken out of.
+    if jobs.get(&job_id).is_some_and(|j| j.phase == crate::jobs::JobPhase::Cancelled) {
+        gate.slots.forget(&job_id);
+    }
+
     tokio::spawn(async move {
         // Dropped on every way out of this task, including the runtime
         // dropping it mid-wait at a stop: a record still only waiting then
         // goes, instead of sitting Queued until the process restarts.
         let _forget_on_exit = forget_on_exit;
         // Wait for an available concurrency slot without blocking the main event loop
-        let permit = match ready_permit {
-            Some(p) => p,
-            None => match gate.slots.acquire().await {
-                Some(p) => p,
-                None => return,
-            },
+        let permit = match turn {
+            Some(turn) => turn.await,
+            None => ready_permit,
+        };
+        let Some(permit) = permit else {
+            return;
         };
 
         // If the service stopped -- or stopped and started again -- while this
@@ -996,6 +1017,7 @@ fn dispatch_one(
         if !gate.is_current_run(generation) {
             return;
         }
+        jq.stops_waiting(&job_id);
 
         // PL-02. The processor used to have no idea the service was stopping:
         // a stop killed ffmpeg, the processor read that as a retryable
@@ -1222,6 +1244,64 @@ mod pid_tests {
 mod lifecycle_tests {
     use super::*;
     use std::time::Duration;
+
+    /// The waiting jobs as the loop makes them, during a pause, where nothing
+    /// runs: each under its own record, once, and gone when it is cancelled.
+    #[tokio::test]
+    async fn a_waiting_job_has_one_place_in_the_queue() {
+        use crate::air_guard::Priority;
+        let handle = ServiceHandle::new();
+        handle.slots.set_max(2);
+        handle.slots.pause(Some("now".into()));
+        let generation = handle.begin_start(0).unwrap();
+        handle.run_state.lock().state = ServiceState::Running;
+        let jobs = JobQueue::new(tokio::sync::broadcast::channel(16).0, None);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let tools = bootstrap::ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() };
+        let pids: ActivePids = Default::default();
+        let offer = |path: &str, id: Option<String>| {
+            dispatch_one(
+                &tools, &Default::default(), &jobs, "target".as_ref(), &pool, &pids,
+                path.into(), id, &handle, generation,
+            )
+        };
+
+        offer("new.mxf", None);
+        let new = jobs.pending()[0].id.clone();
+        // A retry, or one recovered at startup: its record was there before,
+        // with the priority of an earlier run.
+        let retried = crate::jobs::JobRecord::new("retried.mxf", "ProfileA");
+        let id = retried.id.clone();
+        jobs.push(retried);
+        assert!(jobs.set_priority(&id, Priority::High));
+        offer("retried.mxf", Some(id.clone()));
+        assert_eq!(handle.slots.order(), [id.clone(), new.clone()]);
+        // What the loop asks before it dispatches an offered file.
+        let has_task = |id: &str| has_a_task(&jobs.get(id).unwrap(), &handle.slots);
+        assert!(has_task(&id) && has_task(&new));
+        // The slot is there and the file is being hashed.
+        handle.slots.forget(&new);
+        assert!(has_task(&new), "not a second time while it is still Queued");
+
+        // Its slot takes the priority away, so a later retry starts without.
+        handle.slots.set_priority(&id, Priority::Now);
+        for _ in 0..200 {
+            if jobs.get(&id).is_some_and(|j| j.priority.is_normal()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(jobs.get(&id).unwrap().priority.is_normal());
+        assert!(!has_task(&id), "a later offer is a new ingest");
+
+        // A cancel that came just before the dispatch.
+        let gone = crate::jobs::JobRecord::new("gone.mxf", "ProfileA");
+        let gone_id = gone.id.clone();
+        jobs.push(gone);
+        jobs.request_cancel(&gone_id).unwrap();
+        offer("gone.mxf", Some(gone_id));
+        assert!(handle.slots.order().is_empty());
+    }
 
     #[test]
     fn who_may_take_every_core() {

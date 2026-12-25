@@ -148,6 +148,18 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
   "bundled": false, "bin_dir": "D:/app/bin" }
 ```
 
+## 6a. The queue (4.0.0, additive)
+
+| Route (also under `/api`) | What |
+|---|---|
+| `GET /api/v2/queue` | `{ "paused", "paused_since", "waiting", "order" }`. `paused_since` is RFC 3339 or null; `order` has the ids of the waiting jobs as they will start |
+| `POST /api/v2/queue/pause`, `/resume` | `{ "success": true, "queue": { … } }`. What runs goes on to its end. The pause is saved before it is confirmed and holds after a restart; 500 when it cannot be saved, and then nothing changed |
+| `PUT /api/v2/jobs/{id}/priority` | `{ "priority": "low" \| "normal" \| "high" \| "now" }`. `now` takes the next free slot, also while the queue is paused, but never a slot above `max_concurrency` or above the one job at a time while Aether is on air. 404 no such job, 409 it does not wait, 422 another word |
+
+The same object without `order` is `queue` in `/api/health`, `/api/v2/health` and `/api/service/status`, and
+the SSE event `queue` at each change. A waiting job that is not `normal` carries `priority`. It is not kept over
+a restart.
+
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 
 Wire format is a JSON envelope string broadcast on a tokio broadcast channel (`src/jobs.rs:167-170`), re-emitted as an SSE `event`/`data` pair:

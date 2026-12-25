@@ -1,4 +1,5 @@
 use chrono::Utc;
+use crate::air_guard::Priority;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -260,6 +261,9 @@ pub struct JobRecord {
     /// [`JobQueue::push_waiting`]. Never persisted or serialised.
     #[serde(skip)]
     pub waiting_for_slot: bool,
+    /// Only while the job waits for its turn, and not kept over a restart.
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
 }
 
 impl JobRecord {
@@ -297,6 +301,7 @@ impl JobRecord {
             current_time_ms: 0,
             duration_ms: 0,
             waiting_for_slot: false,
+            priority: Priority::default(),
         }
     }
 
@@ -628,6 +633,7 @@ impl JobQueue {
             let _ = job.transition_to(JobPhase::Cancelled, Some("Cancelled".into()));
             job.error = Some("Cancelled by user".into());
             job.error_category = Some("cancelled".into());
+            job.priority = Priority::default();
         } else if job.phase != JobPhase::CancelRequested {
             let _ = job.transition_to(JobPhase::CancelRequested, Some("Cancel requested".into()));
         }
@@ -928,6 +934,34 @@ impl JobQueue {
         job.current_stage = "Waiting for a free slot".into();
         self.jobs.write().push(job.clone());
         self.announce(&job);
+    }
+
+    /// Show the priority of a job that waits. `false` when it does not.
+    pub fn set_priority(&self, id: &str, priority: Priority) -> bool {
+        let mut jobs = self.jobs.write();
+        let Some(job) = jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.phase == JobPhase::Queued)
+        else {
+            return false;
+        };
+        job.priority = priority;
+        let job = job.clone();
+        drop(jobs);
+        self.announce(&job);
+        true
+    }
+
+    /// The job got its slot: its priority has done its work. Kept, it would
+    /// come back with a later retry of the job.
+    pub fn stops_waiting(&self, id: &str) {
+        let mut jobs = self.jobs.write();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == id && !j.priority.is_normal()) {
+            job.priority = Priority::default();
+            let job = job.clone();
+            drop(jobs);
+            self.announce(&job);
+        }
     }
 
     /// Is anyone subscribed to the SSE stream right now?

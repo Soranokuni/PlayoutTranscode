@@ -169,6 +169,14 @@ pub async fn run_service(
         Ok(None) => {}
         Err(e) => tracing::error!("Could not read the saved on-air state: {}", e),
     }
+    match db::meta_get(&pool, db::META_QUEUE_PAUSED).await {
+        Ok(Some(since)) if !since.is_empty() => {
+            tracing::warn!("The queue is paused since {}: no file starts until it is resumed", since);
+            service_handle.slots.pause(Some(since));
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!("Could not read whether the queue is paused: {}", e),
+    }
 
     let (_, toolchain_status) = bootstrap::audit_toolchain();
     tracing::info!("FFmpeg: {:?}", toolchain_status.ffmpeg_version);

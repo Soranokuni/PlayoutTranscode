@@ -46,6 +46,9 @@ written from this list.
   check of a file is made in all three. While Aether is on air, all three hold back the same way.
 - **Black, silence, freeze** can be switched on or off by itself in the same place. What is found is kept with
   the clip, for Aether to show. A file is never refused for it, and old clips do not have it.
+- Web UI, ingest queue: **Pause queue** lets what runs finish and starts no other file. It stays paused after
+  a restart, and an amber line on every tab says since when, with **Resume** next to it. A waiting file can be
+  given a high or low priority, and **Now** makes it the next one, also while the queue is paused.
 - Web UI, Database, Recycle Bin: a **Restore** button puts a clip back in the folder it came from.
 - The "Retry policy" choice left the settings page: it never did anything. How many times an encode
   is tried, the first one included, is "Max attempts". A `config.toml` that still has the old key opens as before.

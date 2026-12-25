@@ -16,7 +16,6 @@
 use crate::config::AirGuardConfig;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -344,13 +343,57 @@ pub struct Slots(Arc<Mutex<SlotState>>);
 struct SlotState {
     max: usize,
     one_at_a_time: bool,
+    /// Since when the operator has the queue paused.
+    paused_since: Option<String>,
     running: usize,
-    waiting: VecDeque<oneshot::Sender<Slot>>,
+    waiting: Vec<Waiter>,
+    /// Counts the arrivals and the "now"s, to order them.
+    clock: i64,
+}
+
+struct Waiter {
+    job_id: String,
+    priority: Priority,
+    /// Within the same priority the highest goes first: who came first, but
+    /// who was asked for last when it is "now".
+    rank: i64,
+    slot: oneshot::Sender<Slot>,
+}
+
+/// When a waiting job gets its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    /// The next free slot, also while the queue is paused.
+    Now,
+}
+
+impl Priority {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
 }
 
 impl SlotState {
     fn has_room(&self) -> bool {
         self.running < if self.one_at_a_time { self.max.min(1) } else { self.max }
+    }
+
+    /// The one whose turn it is, if a slot were free.
+    fn next(&self) -> Option<usize> {
+        let mut open = (0..self.waiting.len()).filter(|&i| {
+            let w = &self.waiting[i];
+            !w.slot.is_closed() && (self.paused_since.is_none() || w.priority == Priority::Now)
+        });
+        let first = open.next()?;
+        Some(open.fold(first, |best, i| {
+            let key = |i: usize| (self.waiting[i].priority, self.waiting[i].rank);
+            if key(i) > key(best) { i } else { best }
+        }))
     }
 }
 
@@ -380,27 +423,102 @@ impl Slots {
         self.hand_out();
     }
 
-    /// Whether at most one job runs and none waits.
+    /// The operator's pause. What runs goes on to its end; what waits stays
+    /// where it is, except a job that is asked for "now".
+    pub fn pause(&self, since: Option<String>) {
+        self.0.lock().paused_since = since;
+        self.hand_out();
+    }
+
+    pub fn paused_since(&self) -> Option<String> {
+        self.0.lock().paused_since.clone()
+    }
+
+    /// `false` when this job does not wait for a slot.
+    pub fn set_priority(&self, job_id: &str, priority: Priority) -> bool {
+        let found = {
+            let mut st = self.0.lock();
+            let clock = st.clock + 1;
+            let waiter = st
+                .waiting
+                .iter_mut()
+                .find(|w| w.job_id == job_id && !w.slot.is_closed());
+            if let Some(w) = waiter {
+                if priority == Priority::Now {
+                    w.rank = clock;
+                } else if w.priority == Priority::Now {
+                    // Its place by arrival is gone; the end of its class.
+                    w.rank = -clock;
+                }
+                w.priority = priority;
+                st.clock = clock;
+                true
+            } else {
+                false
+            }
+        };
+        self.hand_out();
+        found
+    }
+
+    /// The jobs that wait, in the order they will start.
+    pub fn order(&self) -> Vec<String> {
+        let st = self.0.lock();
+        let mut open: Vec<&Waiter> = st.waiting.iter().filter(|w| !w.slot.is_closed()).collect();
+        open.sort_by_key(|w| std::cmp::Reverse((w.priority, w.rank)));
+        open.iter().map(|w| w.job_id.clone()).collect()
+    }
+
+    /// Whether at most one job runs and none is about to start.
     pub fn quiet(&self) -> bool {
         let st = self.0.lock();
-        st.running <= 1 && st.waiting.iter().all(|w| w.is_closed())
+        st.running <= 1 && st.next().is_none()
     }
 
     pub fn try_acquire(&self) -> Option<Slot> {
         let mut st = self.0.lock();
-        let free = st.has_room() && st.waiting.iter().all(|w| w.is_closed());
+        let free = st.has_room() && st.paused_since.is_none() && st.next().is_none();
         free.then(|| {
             st.running += 1;
             Slot(Some(self.clone()))
         })
     }
 
-    /// Wait for a slot, first come first served.
-    pub async fn acquire(&self) -> Option<Slot> {
+    /// Whether this job is in the queue already.
+    pub fn waits(&self, job_id: &str) -> bool {
+        let st = self.0.lock();
+        st.waiting.iter().any(|w| w.job_id == job_id && !w.slot.is_closed())
+    }
+
+    /// Take a cancelled job out of the queue. Its [`Self::acquire`] answers
+    /// `None`.
+    pub fn forget(&self, job_id: &str) {
+        self.0.lock().waiting.retain(|w| w.job_id != job_id);
+    }
+
+    /// Wait for a slot: by priority, and first come first served within one. In
+    /// the queue as soon as this returns, not when it is first awaited.
+    pub fn acquire(
+        &self,
+        job_id: &str,
+        priority: Priority,
+    ) -> impl std::future::Future<Output = Option<Slot>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
-        self.0.lock().waiting.push_back(tx);
+        {
+            let mut st = self.0.lock();
+            // Those of an earlier run, which nobody takes out during a pause.
+            st.waiting.retain(|w| !w.slot.is_closed());
+            st.clock += 1;
+            let rank = -st.clock;
+            st.waiting.push(Waiter {
+                job_id: job_id.to_string(),
+                priority,
+                rank,
+                slot: tx,
+            });
+        }
         self.hand_out();
-        rx.await.ok()
+        async move { rx.await.ok() }
     }
 
     fn hand_out(&self) {
@@ -410,11 +528,11 @@ impl Slots {
                 if !st.has_room() {
                     return;
                 }
-                let Some(next) = st.waiting.pop_front() else {
+                let Some(next) = st.next() else {
                     return;
                 };
                 st.running += 1;
-                next
+                st.waiting.remove(next).slot
             };
             // Outside the lock, which a receiver dropping its slot takes. A slot
             // that comes back is not dropped here: after a stop everybody has
@@ -498,7 +616,7 @@ mod tests {
         drop(b);
         let waiting = tokio::spawn({
             let slots = slots.clone();
-            async move { slots.acquire().await }
+            async move { slots.acquire("", Priority::Normal).await }
         });
         tokio::task::yield_now().await;
         assert!(!slots.quiet());
@@ -700,13 +818,13 @@ mod tests {
         let slots = Slots::default();
         slots.set_max(1);
         let running = slots.try_acquire().unwrap();
-        for _ in 0..100_000 {
-            let (tx, _) = oneshot::channel();
-            slots.0.lock().waiting.push_back(tx);
+        for rank in 0..100_000 {
+            let (slot, _) = oneshot::channel();
+            let (job_id, priority) = (String::new(), Priority::Normal);
+            slots.0.lock().waiting.push(Waiter { job_id, priority, rank, slot });
         }
         drop(running);
-        let st = slots.0.lock();
-        assert_eq!((st.running, st.waiting.len()), (0, 0));
+        assert!(slots.try_acquire().is_some(), "none of them is in the way");
     }
 
     #[test]
@@ -734,7 +852,7 @@ mod tests {
         let waiter = |n: u32| {
             let (slots, order) = (slots.clone(), order.clone());
             tokio::spawn(async move {
-                let slot = slots.acquire().await.unwrap();
+                let slot = slots.acquire("", Priority::Normal).await.unwrap();
                 order.lock().push(n);
                 slot
             })
@@ -764,7 +882,7 @@ mod tests {
         let held = slots.try_acquire().unwrap();
         let gone = tokio::spawn({
             let slots = slots.clone();
-            async move { slots.acquire().await }
+            async move { slots.acquire("", Priority::Normal).await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         gone.abort();
@@ -772,5 +890,114 @@ mod tests {
         drop(held);
         let _again = slots.try_acquire().expect("the slot is free");
         assert!(slots.try_acquire().is_none());
+    }
+
+    /// Starts to wait and is in the queue when this returns.
+    async fn wait_in(slots: &Slots, id: &str) -> tokio::task::JoinHandle<Option<Slot>> {
+        let task = tokio::spawn({
+            let (slots, id) = (slots.clone(), id.to_string());
+            async move { slots.acquire(&id, Priority::Normal).await }
+        });
+        while !slots.order().iter().any(|w| w == id) && !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        task
+    }
+
+    #[tokio::test]
+    async fn the_turn_goes_by_priority_and_then_by_arrival() {
+        let slots = Slots::default();
+        slots.set_max(1);
+        let running = slots.try_acquire().unwrap();
+        let mut tasks = std::collections::HashMap::new();
+        for id in ["a", "b", "c", "d", "e"] {
+            tasks.insert(id.to_string(), wait_in(&slots, id).await);
+        }
+        assert_eq!(slots.order(), ["a", "b", "c", "d", "e"]);
+        assert!(slots.set_priority("a", Priority::Low));
+        assert!(slots.set_priority("d", Priority::High));
+        assert!(slots.set_priority("c", Priority::Now));
+        assert!(slots.set_priority("e", Priority::Now));
+        assert!(!slots.set_priority("x", Priority::Now), "not waiting");
+        let order = slots.order();
+        assert_eq!(order, ["e", "c", "d", "b", "a"], "the last \"now\" first");
+        assert_eq!(slots.0.lock().running, 1, "now does not go over max_concurrency");
+        let mut held = running;
+        for id in order {
+            drop(held);
+            held = tasks.remove(&id).unwrap().await.unwrap().unwrap();
+        }
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_paused_queue_starts_nothing_but_what_is_asked_for_now() {
+        let slots = Slots::default();
+        slots.set_max(2);
+        let running = slots.try_acquire().unwrap();
+        slots.pause(Some("now".into()));
+        assert!(slots.try_acquire().is_none());
+        let a = wait_in(&slots, "a").await;
+        let b = wait_in(&slots, "b").await;
+        drop(running);
+        assert_eq!(slots.order(), ["a", "b"], "still there with every slot free");
+        assert!(slots.quiet(), "they are not about to start");
+
+        slots.set_priority("b", Priority::Now);
+        let b = b.await.unwrap().unwrap();
+        drop(b);
+        assert_eq!(slots.order(), ["a"], "the end of one job does not end the pause");
+        slots.pause(None);
+        assert!(a.await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn now_waits_its_turn_while_aether_is_on_air() {
+        let slots = Slots::default();
+        slots.set_max(3);
+        slots.one_at_a_time(true);
+        let running = slots.try_acquire().unwrap();
+        let a = wait_in(&slots, "a").await;
+        slots.set_priority("a", Priority::Now);
+        tokio::task::yield_now().await;
+        assert_eq!(slots.order(), ["a"]);
+        drop(running);
+        assert!(a.await.unwrap().is_some());
+    }
+
+    /// Stop the service with a paused queue, start it: nobody of the first run
+    /// is left in the way.
+    #[tokio::test]
+    async fn waiters_of_a_stopped_run_are_forgotten() {
+        let slots = Slots::default();
+        slots.set_max(1);
+        slots.pause(Some("now".into()));
+        for i in 0..50 {
+            let t = wait_in(&slots, &i.to_string()).await;
+            t.abort();
+            let _ = t.await;
+        }
+        let a = wait_in(&slots, "a").await;
+        assert_eq!(slots.order(), ["a"]);
+        assert_eq!(slots.0.lock().waiting.len(), 1);
+        slots.pause(None);
+        assert!(a.await.unwrap().is_some());
+        assert_eq!(slots.0.lock().running, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_leaves_the_queue_at_once() {
+        let slots = Slots::default();
+        slots.pause(Some("now".into()));
+        slots.set_max(1);
+        let a = slots.acquire("a", Priority::Normal);
+        let b = slots.acquire("b", Priority::High);
+        assert!(slots.waits("a") && slots.waits("b"), "before anybody awaits them");
+        assert_eq!(slots.order(), ["b", "a"]);
+        slots.forget("b");
+        assert!(b.await.is_none());
+        assert_eq!((slots.order(), slots.waits("b")), (vec!["a".to_string()], false));
+        slots.pause(None);
+        assert!(a.await.is_some());
     }
 }

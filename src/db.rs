@@ -1480,6 +1480,8 @@ pub async fn registry_id(pool: &SqlitePool) -> Result<String, sqlx::Error> {
 
 /// `registry_meta` key of what Aether last said about being on air.
 pub const META_AIR_GUARD: &str = "air_guard";
+/// Since when the operator has the queue paused (RFC 3339); empty when not.
+pub const META_QUEUE_PAUSED: &str = "queue_paused_since";
 
 /// A small piece of service state that outlives a restart.
 pub async fn meta_get(pool: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
@@ -3191,6 +3193,7 @@ impl DurableJobRow {
             current_time_ms: self.current_time_ms,
             duration_ms: self.duration_ms,
             waiting_for_slot: false,
+            priority: Default::default(),
         }
     }
 }
