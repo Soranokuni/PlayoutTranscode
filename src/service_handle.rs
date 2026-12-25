@@ -850,9 +850,9 @@ pub fn start_processing_loop(
                         // record -- one recovered at startup, or one a retry
                         // re-queued. Adopt it rather than creating a duplicate.
                         let existing = jobs.find_pending_by_input_path(&path.to_string_lossy());
-                        // Already shown as waiting for a slot, with a task
-                        // behind it: a second dispatch would process it twice.
-                        if existing.as_ref().is_some_and(|j| j.waiting_for_slot) {
+                        // Already waiting for a slot, with a task behind it: a
+                        // second dispatch would process it twice.
+                        if existing.as_ref().is_some_and(|j| gate.slots.waits(&j.id)) {
                             continue;
                         }
                         let existing = existing.map(|j| j.id);
@@ -978,7 +978,13 @@ fn dispatch_one(
     }
 
     // The queue knows a waiting job by its record, which every one of them has.
-    let waits_as = existing.as_ref().map(|j| j.id.clone()).unwrap_or_default();
+    // One that waited in an earlier run keeps the priority it had.
+    let (job_id, priority) = existing
+        .as_ref()
+        .map(|j| (j.id.clone(), j.priority))
+        .unwrap_or_default();
+    // Here and not in the task, so that a second offer of the file sees it.
+    let turn = ready_permit.is_none().then(|| gate.slots.acquire(&job_id, priority));
 
     tokio::spawn(async move {
         // Dropped on every way out of this task, including the runtime
@@ -986,12 +992,12 @@ fn dispatch_one(
         // goes, instead of sitting Queued until the process restarts.
         let _forget_on_exit = forget_on_exit;
         // Wait for an available concurrency slot without blocking the main event loop
-        let permit = match ready_permit {
-            Some(p) => p,
-            None => match gate.slots.acquire(&waits_as).await {
-                Some(p) => p,
-                None => return,
-            },
+        let permit = match turn {
+            Some(turn) => turn.await,
+            None => ready_permit,
+        };
+        let Some(permit) = permit else {
+            return;
         };
 
         // If the service stopped -- or stopped and started again -- while this
@@ -999,6 +1005,7 @@ fn dispatch_one(
         if !gate.is_current_run(generation) {
             return;
         }
+        jq.stops_waiting(&job_id);
 
         // PL-02. The processor used to have no idea the service was stopping:
         // a stop killed ffmpeg, the processor read that as a retryable
@@ -1225,6 +1232,51 @@ mod pid_tests {
 mod lifecycle_tests {
     use super::*;
     use std::time::Duration;
+
+    /// The waiting jobs as the loop makes them, during a pause, where nothing
+    /// runs: each under its own record, once, and gone when it is cancelled.
+    #[tokio::test]
+    async fn a_waiting_job_has_one_place_in_the_queue() {
+        use crate::air_guard::Priority;
+        let handle = ServiceHandle::new();
+        handle.slots.set_max(2);
+        handle.slots.pause(Some("now".into()));
+        let generation = handle.begin_start(0).unwrap();
+        handle.run_state.lock().state = ServiceState::Running;
+        let jobs = JobQueue::new(tokio::sync::broadcast::channel(16).0, None);
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let tools = bootstrap::ToolPaths { ffmpeg: "none".into(), ffprobe: "none".into() };
+        let pids: ActivePids = Default::default();
+        let offer = |path: &str, id: Option<String>| {
+            dispatch_one(
+                &tools, &Default::default(), &jobs, "target".as_ref(), &pool, &pids,
+                path.into(), id, &handle, generation,
+            )
+        };
+
+        offer("new.mxf", None);
+        let new = jobs.pending()[0].id.clone();
+        // A retry, or one recovered at startup: its record was there before,
+        // with the priority of an earlier run.
+        let retried = crate::jobs::JobRecord::new("retried.mxf", "ProfileA");
+        let id = retried.id.clone();
+        jobs.push(retried);
+        assert!(jobs.set_priority(&id, Priority::High));
+        offer("retried.mxf", Some(id.clone()));
+        assert_eq!(handle.slots.order(), [id.clone(), new.clone()]);
+        assert!(handle.slots.waits(&id), "which is what the loop asks before a second dispatch");
+
+        // Its slot takes the priority away, so a later retry starts without.
+        handle.slots.set_priority(&id, Priority::Now);
+        for _ in 0..200 {
+            if jobs.get(&id).is_some_and(|j| j.priority.is_normal()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(jobs.get(&id).unwrap().priority.is_normal());
+        assert_eq!(handle.slots.order(), [new]);
+    }
 
     #[test]
     fn who_may_take_every_core() {

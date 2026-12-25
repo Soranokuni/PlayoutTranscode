@@ -54,6 +54,7 @@
     <div v-if="queueStatus?.paused" class="restart-banner" role="status">
       <span class="restart-glyph" aria-hidden="true">⚠</span>
       <span>{{ queuePausedText }}</span>
+      <span v-if="queueError" class="save-msg save-err">{{ queueError }}</span>
       <button class="btn restart-btn" :disabled="queueBusy" @click="onPauseQueue(false)">
         Resume
       </button>
@@ -170,6 +171,7 @@
             :cancel="onCancelJob"
             :dismiss="onDismissJob"
             :clear-all="onClearAllFailed"
+            :order="queueOrder"
             :paused="queueStatus?.paused ?? false"
             :pause="onPauseQueue"
             :set-priority="onSetPriority"
@@ -449,7 +451,7 @@ const {
   jobs, assets, watchfolder, stats, config, toolchain,
   serviceRunning, serviceStatus, downloading, downloadResult, logs, logLines, linkState, uptimeMs, health,
   fetchConfig, putConfig, startService, stopService, releaseAirGuard,
-  setQueuePaused,
+  setQueuePaused, fetchQueueOrder,
   setJobPriority, waitForStopped, downloadFFmpeg,
   setLogPolling, clearLogs, retryJob, cancelJob, retryAllFailed, dismissJob, dismissFinishedJobs,
   trashAsset, purgeAsset, clearAssetVerdict,
@@ -625,6 +627,27 @@ async function onFullSpeed() {
 
 const queueStatus = computed(() => serviceStatus.value?.queue)
 const queueBusy = ref(false)
+/** Next to the button of the banner, which is on every tab. */
+const queueError = ref('')
+
+const NO_ANSWER = 'The service did not answer.'
+
+// Only the service knows the order in which the waiting files will start.
+const queueOrder = ref<string[]>([])
+const waitingKey = computed(() =>
+  [...jobs.value.values()]
+    .filter((j) => j.state === 'Pending')
+    .map((j) => j.id + (j.priority ?? ''))
+    .join(),
+)
+let orderTimer: ReturnType<typeof setTimeout> | undefined
+watch(waitingKey, () => {
+  clearTimeout(orderTimer)
+  orderTimer = setTimeout(async () => {
+    queueOrder.value = (await fetchQueueOrder()) ?? queueOrder.value
+  }, 300)
+})
+onUnmounted(() => clearTimeout(orderTimer))
 const queuePausedText = computed(() => {
   const q = queueStatus.value
   if (!q) return ''
@@ -641,12 +664,15 @@ const queuePausedText = computed(() => {
 async function onPauseQueue(paused: boolean) {
   if (queueBusy.value) return
   queueBusy.value = true
+  queueError.value = ''
   try {
     const r = await setQueuePaused(paused)
-    if (r && !r.success) ingestPanelRef.value?.showRetryMsg(r.error || 'Failed', false)
+    if (!r?.success) queueError.value = r?.error || NO_ANSWER
   } catch (e: unknown) {
-    ingestPanelRef.value?.showRetryMsg(e instanceof Error ? e.message : String(e), false)
+    queueError.value = e instanceof Error ? e.message : String(e)
   } finally {
+    // The banner is not there yet when it is the pause that failed.
+    if (paused && queueError.value) ingestPanelRef.value?.showRetryMsg(queueError.value, false)
     queueBusy.value = false
   }
 }
@@ -654,7 +680,7 @@ async function onPauseQueue(paused: boolean) {
 async function onSetPriority(id: string, priority: JobPriority) {
   try {
     const r = await setJobPriority(id, priority)
-    if (r && !r.success) ingestPanelRef.value?.showRetryMsg(r.error || 'Failed', false)
+    if (!r?.success) ingestPanelRef.value?.showRetryMsg(r?.error || NO_ANSWER, false)
   } catch (e: unknown) {
     ingestPanelRef.value?.showRetryMsg(e instanceof Error ? e.message : String(e), false)
   }

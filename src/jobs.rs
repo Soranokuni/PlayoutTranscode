@@ -633,6 +633,7 @@ impl JobQueue {
             let _ = job.transition_to(JobPhase::Cancelled, Some("Cancelled".into()));
             job.error = Some("Cancelled by user".into());
             job.error_category = Some("cancelled".into());
+            job.priority = Priority::default();
         } else if job.phase != JobPhase::CancelRequested {
             let _ = job.transition_to(JobPhase::CancelRequested, Some("Cancel requested".into()));
         }
@@ -949,6 +950,18 @@ impl JobQueue {
         drop(jobs);
         self.announce(&job);
         true
+    }
+
+    /// The job got its slot: its priority has done its work. Kept, it would
+    /// come back with a later retry of the job.
+    pub fn stops_waiting(&self, id: &str) {
+        let mut jobs = self.jobs.write();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == id && !j.priority.is_normal()) {
+            job.priority = Priority::default();
+            let job = job.clone();
+            drop(jobs);
+            self.announce(&job);
+        }
     }
 
     /// Is anyone subscribed to the SSE stream right now?

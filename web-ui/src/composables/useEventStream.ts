@@ -1152,6 +1152,11 @@ export function useEventStream() {
     return r
   }
 
+  /** The waiting jobs as they will start. */
+  async function fetchQueueOrder(): Promise<string[] | null> {
+    return (await apiGet<{ order: string[] }>('/queue'))?.order ?? null
+  }
+
   async function setJobPriority(id: string, priority: JobPriority) {
     return apiPut<{ success: boolean; error?: string }>(`/jobs/${id}/priority`, { priority })
   }
@@ -1265,6 +1270,7 @@ export function useEventStream() {
     stopService,
     releaseAirGuard,
     setQueuePaused,
+    fetchQueueOrder,
     setJobPriority,
     waitForStopped,
     downloadFFmpeg,

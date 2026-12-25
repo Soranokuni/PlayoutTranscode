@@ -41,7 +41,8 @@ pub struct ServerState {
     db_check_cache: Arc<Cached<String>>,
     /// One save of the on-air state at a time, so the newest is written last.
     air_guard_save: Arc<tokio::sync::Mutex<()>>,
-    /// One pause or resume at a time, so that what is saved is what holds.
+    /// One change of the queue at a time, so that what is saved and shown is
+    /// what holds.
     queue_save: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -2729,7 +2730,6 @@ async fn post_release_host_hint(State(state): State<ServerState>) -> impl IntoRe
                 Json(serde_json::json!({
                     "success": true,
                     "air_guard": state.service_handle.air_guard.status(),
-        "queue": queue_status(&state),
                 })),
             )
         }
@@ -3040,6 +3040,7 @@ async fn post_cancel_job(
     use crate::jobs::CancelError;
     match state.jobs.request_cancel(&id) {
         Ok(()) => {
+            state.service_handle.slots.forget(&id);
             // Handoff #1: an operator's cancel is remembered for this exact
             // file, so the next start asks before encoding it again. Only
             // here -- a service stop is not a cancel.
@@ -3136,6 +3137,8 @@ async fn put_job_priority(
     AssetId(id): AssetId,
     Json(body): Json<PriorityUpdate>,
 ) -> Response {
+    // One at a time, so that what is shown is what holds.
+    let _one_at_a_time = state.queue_save.lock().await;
     // Shown first: with "now" the job may start inside the second call, and a
     // job that has started shows no priority.
     let shown = state.jobs.set_priority(&id, body.priority);

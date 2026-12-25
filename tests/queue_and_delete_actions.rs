@@ -408,7 +408,7 @@ async fn waiting_job(s: &common::TestServer, path: &str) -> String {
     s.jobs.push_waiting(job);
     let (slots, of) = (s.service_handle.slots.clone(), id.clone());
     tokio::spawn(async move {
-        let _slot = slots.acquire(&of).await;
+        let _slot = slots.acquire(&of, Default::default()).await;
         std::future::pending::<()>().await
     });
     while !s.service_handle.slots.order().contains(&id) {
@@ -467,7 +467,15 @@ async fn the_queue_can_be_paused_and_a_waiting_job_moved() {
     s.jobs.push(done);
     assert_eq!(send(put.clone(), &path(&done_id), to("now")).await.0, 409);
     let r = s.client().put(s.url(&path(&a))).json(&to("fastest")).send().await.unwrap();
-    assert!(r.status().is_client_error());
+    assert_eq!(r.status(), 422);
+
+    // A cancelled file does not wait any more, though nothing runs.
+    let (code, _) = send(post.clone(), &format!("/api/jobs/{b}/cancel"), none.clone()).await;
+    assert_eq!(code, 200);
+    let (_, q) = send(get.clone(), "/api/v2/queue", none.clone()).await;
+    assert_eq!(q["order"], serde_json::json!([a]));
+    let (_, job) = send(get.clone(), &format!("/api/v2/jobs/{b}"), none.clone()).await;
+    assert_eq!((&job["state"], job.get("priority")), (&serde_json::json!("Cancelled"), None));
 
     let (_, q) = send(post, "/api/v2/queue/resume", none).await;
     assert_eq!((&q["queue"]["paused"], &q["queue"]["paused_since"]), (&serde_json::json!(false), &serde_json::json!(null)));

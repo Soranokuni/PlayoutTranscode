@@ -484,8 +484,25 @@ impl Slots {
         })
     }
 
-    /// Wait for a slot: by priority, and first come first served within one.
-    pub async fn acquire(&self, job_id: &str) -> Option<Slot> {
+    /// Whether this job is in the queue already.
+    pub fn waits(&self, job_id: &str) -> bool {
+        let st = self.0.lock();
+        st.waiting.iter().any(|w| w.job_id == job_id && !w.slot.is_closed())
+    }
+
+    /// Take a cancelled job out of the queue. Its [`Self::acquire`] answers
+    /// `None`.
+    pub fn forget(&self, job_id: &str) {
+        self.0.lock().waiting.retain(|w| w.job_id != job_id);
+    }
+
+    /// Wait for a slot: by priority, and first come first served within one. In
+    /// the queue as soon as this returns, not when it is first awaited.
+    pub fn acquire(
+        &self,
+        job_id: &str,
+        priority: Priority,
+    ) -> impl std::future::Future<Output = Option<Slot>> + Send + 'static {
         let (tx, rx) = oneshot::channel();
         {
             let mut st = self.0.lock();
@@ -495,13 +512,13 @@ impl Slots {
             let rank = -st.clock;
             st.waiting.push(Waiter {
                 job_id: job_id.to_string(),
-                priority: Priority::default(),
+                priority,
                 rank,
                 slot: tx,
             });
         }
         self.hand_out();
-        rx.await.ok()
+        async move { rx.await.ok() }
     }
 
     fn hand_out(&self) {
@@ -599,7 +616,7 @@ mod tests {
         drop(b);
         let waiting = tokio::spawn({
             let slots = slots.clone();
-            async move { slots.acquire("").await }
+            async move { slots.acquire("", Priority::Normal).await }
         });
         tokio::task::yield_now().await;
         assert!(!slots.quiet());
@@ -835,7 +852,7 @@ mod tests {
         let waiter = |n: u32| {
             let (slots, order) = (slots.clone(), order.clone());
             tokio::spawn(async move {
-                let slot = slots.acquire("").await.unwrap();
+                let slot = slots.acquire("", Priority::Normal).await.unwrap();
                 order.lock().push(n);
                 slot
             })
@@ -865,7 +882,7 @@ mod tests {
         let held = slots.try_acquire().unwrap();
         let gone = tokio::spawn({
             let slots = slots.clone();
-            async move { slots.acquire("").await }
+            async move { slots.acquire("", Priority::Normal).await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         gone.abort();
@@ -879,7 +896,7 @@ mod tests {
     async fn wait_in(slots: &Slots, id: &str) -> tokio::task::JoinHandle<Option<Slot>> {
         let task = tokio::spawn({
             let (slots, id) = (slots.clone(), id.to_string());
-            async move { slots.acquire(&id).await }
+            async move { slots.acquire(&id, Priority::Normal).await }
         });
         while !slots.order().iter().any(|w| w == id) && !task.is_finished() {
             tokio::task::yield_now().await;
@@ -966,5 +983,21 @@ mod tests {
         slots.pause(None);
         assert!(a.await.unwrap().is_some());
         assert_eq!(slots.0.lock().running, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_leaves_the_queue_at_once() {
+        let slots = Slots::default();
+        slots.pause(Some("now".into()));
+        slots.set_max(1);
+        let a = slots.acquire("a", Priority::Normal);
+        let b = slots.acquire("b", Priority::High);
+        assert!(slots.waits("a") && slots.waits("b"), "before anybody awaits them");
+        assert_eq!(slots.order(), ["b", "a"]);
+        slots.forget("b");
+        assert!(b.await.is_none());
+        assert_eq!((slots.order(), slots.waits("b")), (vec!["a".to_string()], false));
+        slots.pause(None);
+        assert!(a.await.is_some());
     }
 }

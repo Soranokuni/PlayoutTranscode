@@ -277,6 +277,8 @@ const props = defineProps<{
   cancel: (id: string) => Promise<unknown>
   dismiss: (id: string) => Promise<unknown>
   clearAll: () => Promise<unknown>
+  /** Ids of the waiting jobs as they will start. */
+  order: string[]
   paused: boolean
   pause: (paused: boolean) => Promise<unknown>
   setPriority: (id: string, priority: JobPriority) => Promise<unknown>
@@ -325,7 +327,14 @@ const buckets = computed(() => {
     else if (job.phase === 'skipped' && job.error_category === 'held_after_cancel') held.push(job)
     else finished.push(job)
   }
-  queued.sort((a, b) => rank(a) - rank(b) || a.created_at.localeCompare(b.created_at))
+  // By the order of the service. A file it did not list yet, by the same rules.
+  const place = new Map(props.order.map((id, i) => [id, i]))
+  queued.sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      (place.get(a.id) ?? Infinity) - (place.get(b.id) ?? Infinity) ||
+      a.created_at.localeCompare(b.created_at),
+  )
   held.sort((a, b) => (a.input_path || '').localeCompare(b.input_path || ''))
   return { processing, queued, failed, held, finished }
 })
