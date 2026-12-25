@@ -136,7 +136,7 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
 | `retry_suppressed` | `bool`. The service has recorded that this media already failed under the current settings and will skip it rather than encode it again. Additive; see §9. |
 | `parent_uuid` | `string`, only on a sub-clip: the full-length asset it was cut from. Absent on a full-length asset. A sub-clip shares its parent's `current_path`. Additive. |
 | `qc_report` | `{ passed, blocking_errors, warnings_count, findings: [{ severity, code, message, measured?, expected? }] }`, the QC verdict behind `mezzanine_ok`. A sub-clip carries its parent's. Written in the same transaction as the publish, so a newly `ready` asset always has it; absent on older rows until they are filled from their sidecars at startup. Additive. |
-| `loudness` | `{ integrated_lufs, true_peak_dbtp, lra_lu, mode }`. Absent when no loudness pass ran. Additive. |
+| `loudness` | `{ integrated_lufs, true_peak_dbtp, lra_lu, mode }` of the **source**, before it was corrected. Absent when no loudness pass ran. Additive. `output_lufs?` (4.0.0): the finished file, as the check measured it; not on clips from before, nor when it was not measured. |
 | `analysis` | Previews and findings, see §5a. Every key is absent when there is nothing to say, and `analysis` itself when all are. Additive. |
 | `ingest_source` | Who sent the file over `POST /ingest`, in their own words. Absent otherwise. Additive. |
 | `status` | `processing` → `ready` \| `error` \| `missing` (see §9) |

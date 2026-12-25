@@ -32,6 +32,7 @@ export interface Upload {
   /** Bytes a second, lately. */
   speed: number
   id?: string
+  /** The code of the service. The page says it in its language. */
   why?: string
   asset?: string
 }
@@ -119,7 +120,7 @@ const pause = (seconds: number, stop?: AbortSignal) =>
   })
 const path = (id: string) => `/api/v2/ingest/${encodeURIComponent(id)}`
 
-function reason(code: string): string {
+export function reason(code: string): string {
   const key = `upload.${code}`
   return isKey(key) ? t(key) : code
 }
@@ -230,7 +231,7 @@ async function send(key: number) {
   let tries = 0
   let piece = PIECE.first
   const going = () => !stop.signal.aborted && get(key) !== undefined
-  const fail = (code: string) => change(key, { state: 'failed', why: reason(code), speed: 0 })
+  const fail = (code: string) => change(key, { state: 'failed', why: code, speed: 0 })
   /** Waits, and asks how far the service really got. False: it is over. */
   async function again(): Promise<boolean> {
     if (!going()) return false
@@ -306,7 +307,7 @@ async function send(key: number) {
         if (!(await again())) return
       } else if (said.error === 'not_enough_space') {
         // What arrived stays there. It goes on when somebody has made room.
-        return change(key, { state: 'paused', why: reason(said.error), speed: 0 })
+        return change(key, { state: 'paused', why: said.error, speed: 0 })
       } else return fail(said.error)
     }
   } finally {

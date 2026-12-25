@@ -198,7 +198,7 @@
       <summary>{{ t('queue.history', { n: history.length }) }}</summary>
       <ul class="rows">
         <li v-for="job in historyPage" :key="job.id" :data-row="job.id" class="row line">
-          <span :class="['chip', job.state === 'Cancelled' ? '' : job.phase === 'skipped' ? 'tone-busy' : 'tone-ok']">
+          <span :class="['chip', job.state === 'Cancelled' ? '' : noGood(job) ? 'tone-bad' : job.phase === 'skipped' ? 'tone-busy' : 'tone-ok']">
             {{ outcome(job) }}
           </span>
           <span class="name cut" :title="job.input_path">{{ fileName(job.input_path) }}</span>
@@ -249,7 +249,7 @@ import { useQueueOrder } from '../composables/useQueueOrder'
 import { useRowDrag } from '../composables/useRowDrag'
 import { useStream, type JobPriority, type JobRecord } from '../composables/useEventStream'
 
-const { jobs } = useStream()
+const { jobs, assets } = useStream()
 const { paused, retryingAll, setPriority, retry, cancel, dismiss, clearFailed, askRetryAll } = useActions()
 
 const root = ref<HTMLElement | null>(null)
@@ -306,7 +306,8 @@ function attempt(job: JobRecord): string {
 
 function facts(job: JobRecord): string {
   return [
-    job.profile,
+    // Until it was looked at.
+    job.profile === 'pending' ? '' : job.profile,
     job.source_frame_count
       ? t('queue.frame', { now: number(job.current_frame), all: number(job.source_frame_count) })
       : '',
@@ -326,8 +327,12 @@ function firstLine(text: string): string {
 
 function outcome(job: JobRecord): string {
   if (job.state === 'Cancelled') return t('queue.historyCancelled')
+  if (noGood(job)) return t(job.phase === 'skipped' ? 'queue.historyFailed' : 'error.validation_failure')
   return t(job.phase === 'skipped' ? 'queue.historySkipped' : 'queue.historyDone')
 }
+/** Made but not good, or the same as one that is not. */
+const bad = computed(() => new Set(assets.value.filter((a) => a.status === 'error').map((a) => a.uuid)))
+const noGood = (job: JobRecord) => job.state === 'Completed' && !!job.uuid && bad.value.has(job.uuid)
 
 const { busy, run } = useBusy()
 

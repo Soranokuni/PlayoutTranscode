@@ -427,8 +427,8 @@ enabled = false
 
 [toolchain_policy]
 # ffmpeg_path and ffprobe_path can be changed only here, never through the API.
-# Stop the service, edit, start it: it reads this file at startup, and a save
-# from the web UI writes the whole file back as the running service knows it.
+# Stop the service, edit, start it: it reads this file at startup. A save from
+# the web UI changes only its own lines, and keeps a copy of the file as it was.
 # Absolute paths to the toolchain. Leave unset to search <data_dir>/bin, then
 # <exe_dir>/bin, then <exe_dir>/Requirements/ffmpeg/bin. PATH is deliberately
 # NOT searched: a writable directory earlier in PATH would let a local user

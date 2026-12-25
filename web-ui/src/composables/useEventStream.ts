@@ -91,7 +91,7 @@ export interface AssetRecord {
    */
   retry_suppressed?: boolean
   qc_report?: { passed: boolean; findings?: Finding[] }
-  loudness?: { integrated_lufs?: number | null; true_peak_dbtp?: number | null; lra_lu?: number | null; mode?: string }
+  loudness?: { integrated_lufs?: number | null; output_lufs?: number | null; true_peak_dbtp?: number | null; lra_lu?: number | null; mode?: string }
   analysis?: {
     thumb?: string
     filmstrip?: string
@@ -1086,7 +1086,11 @@ export function useEventStream() {
         // `onMounted` already paged the library for the first connection;
         // doing it again here fetched up to 5 000 assets twice on every load.
         // A *re*connect may have missed changes, so that one still re-pages.
-        if (connectedOnce) fetchAssets()
+        if (connectedOnce) {
+          fetchAssets()
+          // The service may have started again, with settings that waited for it.
+          fetchConfig()
+        }
         connectedOnce = true
         break
       }

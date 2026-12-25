@@ -2,7 +2,7 @@ import { nextTick } from 'vue'
 import { expect, it, vi } from 'vitest'
 import { asset, button, calls, FakeEvents, mountApp, open, overview, routes, settle } from './helpers'
 import {
-  addUploads, clearUploads, dropUpload, pauseUpload, recallUploads, resumeUpload, uploads,
+  addUploads, clearUploads, dropUpload, pauseUpload, recallUploads, reason, resumeUpload, uploads,
 } from '../src/composables/useUploads'
 import type { AssetRecord } from '../src/composables/useEventStream'
 import { frameAt, onFrame } from '../src/lib/clips'
@@ -315,7 +315,7 @@ it('goes on with a file of an earlier page once it is picked again', async () =>
   routes['POST /api/v2/ingest'] = () => ({ status: 415, body: { error: 'extension_not_accepted' } })
   addUploads([file(99)], {})
   await vi.waitFor(() => expect(uploads.value[1]?.state).toBe('failed'))
-  expect(uploads.value[1]!.why).toContain('δεν γίνεται δεκτός')
+  expect(reason(uploads.value[1]!.why!)).toContain('δεν γίνεται δεκτός')
   addUploads([file(100)], {})
   await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('done'))
   expect(sent('PUT').map((c) => c.path)).toEqual(['/api/v2/ingest/up-2?offset=40'])
@@ -379,7 +379,7 @@ it('keeps what arrived when the disk fills up, and frees it when the row goes', 
   })
   addUploads([file(10)], {})
   await vi.waitFor(() => expect(uploads.value[0]!.state).toBe('paused'))
-  expect(uploads.value[0]!.why).toContain('Δεν χωράει')
+  expect(reason(uploads.value[0]!.why!)).toContain('Δεν χωράει')
   // Another tab has one too, and it stays in the memory.
   const kept = JSON.parse(localStorage.getItem('playout-transcode.uploads')!)
   localStorage.setItem('playout-transcode.uploads', JSON.stringify([...kept, { id: 'theirs', name: 'x.mov', size: 1, modified: 1 }]))
@@ -425,12 +425,13 @@ it('does not take a full upload queue for a wrong key', async () => {
 
 it('draws the loudness, with gaps, and leads to the moment', async () => {
   await mountApp({
-    'GET /api/assets': [long(1, { analysis: { waveform: '/api/v2/assets/uuid-1/waveform?v=1' }, loudness: { integrated_lufs: -31 } })],
+    'GET /api/assets': [long(1, { analysis: { waveform: '/api/v2/assets/uuid-1/waveform?v=1' }, loudness: { integrated_lufs: -18.9, output_lufs: -23.1 } })],
     'GET /api/v2/assets/uuid-1/waveform': { loudness_step_ms: 1000, loudness: [-23, -24, null, -30, -31] },
   })
   await open('/library')
   const chart = panel().querySelector('.chart')!
-  expect(chart.textContent).toContain('μέση −31,0'.replace('−', '-'))
+  // What is on air first, and what came in after it.
+  expect(chart.querySelector('[role=status]')!.textContent).toBe('μέση -23,1 · στην πηγή -18,9')
   expect(chart.querySelector('path')!.getAttribute('d')!.match(/M/g)!.length).toBe(2)
   const plot = chart.querySelector('.plot')!
   await press(plot, 'ArrowRight')

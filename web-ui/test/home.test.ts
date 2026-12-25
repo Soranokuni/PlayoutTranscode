@@ -197,6 +197,38 @@ it('puts whoever asked for more troubles on the first new one', async () => {
   window.innerHeight = 1080
 })
 
+it('does not call it well when a file was skipped because the same one failed', async () => {
+  await mountApp({
+    'GET /api/jobs': [
+      job(1, 'Completed', { phase: 'skipped', uuid: 'uuid-1' }),
+      job(2, 'Completed', { phase: 'skipped', uuid: 'uuid-1' }),
+      job(3, 'Completed', { phase: 'skipped', uuid: 'uuid-3' }),
+      job(4, 'Completed', { phase: 'completed', uuid: 'uuid-4' }),
+    ],
+    'GET /api/assets': [
+      asset(1, { status: 'error', warnings: ['source_probe_failed'] }),
+      asset(3),
+      asset(4, { status: 'error', warnings: ['output_loudness_off_target'] }),
+    ],
+    'DELETE /api/jobs/job-1': { success: true },
+    'DELETE /api/jobs/job-2': { success: true },
+  })
+  // One card for the file and its copy, one for what was made and is not good.
+  expect(trouble()).toHaveLength(2)
+  expect(said('4.mov').textContent).toContain('Δες το στη βιβλιοθήκη')
+  expect(said('4.mov').textContent).not.toContain('Ξαναδοκίμασε')
+  await open('/queue')
+  const chips = [...document.querySelectorAll('.history .chip')].map((c) => c.textContent!.trim())
+  expect(chips.sort()).toEqual(['Δεν πέρασε τον έλεγχο ποιότητας', 'Είχε ήδη αποτύχει', 'Είχε ήδη αποτύχει', 'Υπάρχει ήδη'])
+  await open('/home')
+  calls.length = 0
+  button(/1\.mov/.test(trouble().map((e) => e.textContent).join()) ? 'Αγνόησέ το: 1.mov' : 'Αγνόησέ το: 2.mov').click()
+  await settle()
+  expect(calls.filter((c) => c.path.startsWith('/api/jobs/job-')).map((c) => c.path).sort()).toEqual(expect.arrayContaining([
+    expect.stringContaining('job-1'), expect.stringContaining('job-2'),
+  ]))
+})
+
 it('lays the progress over the film of the file, asked for once, and stays a plain bar without one', async () => {
   vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:film')
   vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
