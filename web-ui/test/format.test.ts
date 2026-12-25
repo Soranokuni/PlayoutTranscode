@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { bytes, clock, exactClock, fileName, speed, stage } from '../src/lib/format'
+import { bytes, clock, exactClock, fileName, speed, stage, toolVersion } from '../src/lib/format'
 import { describeErrorCategory } from '../src/lib/errorCategories'
 import { closeToast, toast, toasts } from '../src/lib/toast'
 
@@ -33,4 +33,10 @@ it('keeps at most four messages, the newest', () => {
   expect(toasts.value.map((x) => x.title)).toEqual(['2', '3', '4', '5'])
   toasts.value.forEach((x) => closeToast(x.id))
   expect(toasts.value).toEqual([])
+})
+
+it('does not take the version of ffmpeg from the end of the line', () => {
+  expect(toolVersion('ffmpeg version 9.0.2-full Copyright (c) 2000-2026 the FFmpeg developers')).toBe('9.0.2-full')
+  expect(toolVersion('something else')).toBe('something else')
+  expect(toolVersion(null)).toBe('')
 })

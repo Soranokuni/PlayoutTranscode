@@ -314,15 +314,6 @@ fn the_built_in_defaults_validate() {
     }
 }
 
-#[test]
-fn the_top_bar_does_not_take_the_ffmpeg_version_from_the_end_of_the_line() {
-    // `ffmpeg version 9.0.2-... Copyright (c) 2000-2026 the FFmpeg developers`
-    // was shown as "developers".
-    let bar = web_ui_source("components/BroadcastTopBar.vue");
-    assert!(!bar.contains(".pop()"));
-    assert!(bar.contains(r"/version (\S+)/"));
-}
-
 fn web_ui_source(file: &str) -> String {
     std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -336,20 +327,16 @@ fn web_ui_source(file: &str) -> String {
 fn the_settings_form_falls_back_to_the_service_defaults() {
     // The form started SD at 5M/6M while the service uses 8M/12M, so a save
     // made before the config had loaded lowered the bitrate of every SD clip.
-    let form = web_ui_source("App.vue");
+    let form = web_ui_source("composables/useConfigForm.ts");
     let d = AppConfig::default();
     for (field, loaded, value) in [
-        ("editMaxrateAB", "cfg.profiles.a.maxrate", &d.profile_a.maxrate),
-        ("editBufsizeAB", "cfg.profiles.a.bufsize", &d.profile_a.bufsize),
-        ("editMaxrateC", "cfg.profiles.c.maxrate", &d.profile_c.maxrate),
-        ("editBufsizeC", "cfg.profiles.c.bufsize", &d.profile_c.bufsize),
+        ("hd_maxrate", "p?.a.maxrate", &d.profile_a.maxrate),
+        ("hd_bufsize", "p?.a.bufsize", &d.profile_a.bufsize),
+        ("sd_maxrate", "p?.c.maxrate", &d.profile_c.maxrate),
+        ("sd_bufsize", "p?.c.bufsize", &d.profile_c.bufsize),
     ] {
-        for line in [
-            format!("const {field} = ref('{value}')"),
-            format!("{field}.value = {loaded} || '{value}'"),
-        ] {
-            assert!(form.contains(&line), "App.vue must contain: {line}");
-        }
+        let line = format!("{field}: {loaded} || '{value}'");
+        assert!(form.contains(&line), "useConfigForm.ts must contain: {line}");
     }
 }
 
@@ -365,7 +352,7 @@ fn the_web_ui_shows_job_progress_as_the_percentage_it_already_is() {
 #[test]
 fn a_setting_without_effect_is_not_offered_but_still_loads() {
     assert!(
-        !web_ui_source("App.vue").contains("editRetryPolicy"),
+        !web_ui_source("composables/useConfigForm.ts").contains("retry_policy"),
         "ingestion.retry_policy is read by nothing, so the form must not offer it"
     );
 

@@ -80,3 +80,8 @@ export function stage(text?: string | null): string {
   const known = STAGES.find(([pattern]) => pattern.test(text))
   return known ? t(known[1]) : text
 }
+
+/** The version in the first line of a tool. Its last word is "developers". */
+export function toolVersion(line?: string | null): string {
+  return /version (\S+)/.exec(line ?? '')?.[1] ?? line ?? ''
+}

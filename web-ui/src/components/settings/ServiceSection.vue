@@ -34,7 +34,7 @@
       <dd>{{ watchfolder?.max_concurrency ?? '—' }}</dd>
       <dt>{{ t('state.ffmpeg') }}</dt>
       <dd>
-        <span v-if="found" class="mono small">{{ toolchain.ffmpeg_version || t('status.ready') }}</span>
+        <span v-if="found" class="mono small">{{ toolVersion(toolchain.ffmpeg_version) || t('status.ready') }}</span>
         <span v-else-if="toolchainKnown" class="chip tone-bad">{{ t('state.ffmpegMissing') }}</span>
         <button class="btn btn--sm" :disabled="downloading" @click="downloadFfmpeg">
           {{ t(downloading ? 'notice.downloading' : found ? 'state.downloadAgain' : 'state.download') }}
@@ -48,7 +48,7 @@
 import { computed } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import { isKey, t } from '../../i18n'
-import { uptime } from '../../lib/format'
+import { toolVersion, uptime } from '../../lib/format'
 import { useActions } from '../../composables/useActions'
 import { useStream } from '../../composables/useEventStream'
 
