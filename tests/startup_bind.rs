@@ -607,6 +607,7 @@ async fn the_on_air_limit_and_the_pause_survive_a_restart_of_the_service() {
     assert_eq!((too_soon.0, &too_soon.1["error"]), (409, &json!("aether_is_on_air")));
     assert_eq!((off.0, &off.1["mode"]), (200, &json!("normal")));
     assert_eq!(end["on_air"], false);
+    assert_eq!([&before["heard"], &after["heard"], &end["heard"]], [&json!(false), &json!(false), &json!(true)]);
     assert_eq!(bad, 422);
     // Three hints, one change, one line.
     assert_eq!(audit.matches("on_air=true").count(), 1, "{audit}");

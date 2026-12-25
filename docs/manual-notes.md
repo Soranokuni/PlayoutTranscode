@@ -42,8 +42,10 @@ written from this list.
   A copy that is slow or stops half-way is not taken early. A longer wait set in the settings stays as it is.
 - Settings, Service: **Performance** has three choices. Light encodes one file at a time, whatever "Max
   concurrent" says, and never takes the whole computer. Normal is the default. Full takes the whole computer
-  for a single file even when Aether does not report, and also looks for black, silence and freeze. Every
-  check of a file is made in all three. While Aether is on air, all three hold back the same way.
+  for a single file even when Aether does not report, and also looks for black, silence and freeze. **Full is
+  only for a computer that puts no programme on air, or with an Aether that reports when it is on air.** The
+  page says so next to the choice, and says when no Aether has reported since the service started. Every
+  check of a file is made in all three. While Aether reports that it is on air, all three hold back the same way.
 - **Black, silence, freeze** can be switched on or off by itself in the same place. What is found is kept with
   the clip, for Aether to show. A file is never refused for it, and old clips do not have it.
 - Web UI, ingest queue: **Pause queue** lets what runs finish and starts no other file. It stays paused after

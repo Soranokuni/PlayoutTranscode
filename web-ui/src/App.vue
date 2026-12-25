@@ -296,9 +296,15 @@
               <select id="f-performance" v-model="editPerformance">
                 <option value="light">Light (one file at a time)</option>
                 <option value="normal">Normal</option>
-                <option value="full">Full (all cores, unless Aether is on air)</option>
+                <option value="full">Full (all cores, unless Aether reports on air)</option>
               </select>
               <span class="text-muted field-note">Every check of a file runs in all three.</span>
+            </div>
+            <div v-if="editPerformance === 'full'" class="form-row" role="status">
+              <span class="field-note" style="color:var(--accent-amber)">
+                Only for a computer that puts no programme on air, or with an Aether that reports when it is on air.
+                <strong v-if="airGuard && !airGuard.heard">No Aether has reported since this service started.</strong>
+              </span>
             </div>
             <div class="form-row">
               <label for="f-analysis">Black, silence, freeze</label>
