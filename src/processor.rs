@@ -404,7 +404,10 @@ pub trait TranscodeRunner {
     ) -> encoder::EncodeResult;
 }
 
-pub struct RealTranscodeRunner;
+pub struct RealTranscodeRunner {
+    /// Asked when an encode starts: does this job have the computer for itself?
+    pub alone: StillRunning,
+}
 
 impl TranscodeRunner for RealTranscodeRunner {
     fn run_transcode(
@@ -435,6 +438,7 @@ impl TranscodeRunner for RealTranscodeRunner {
             active_pids,
             audio_policy,
             measured_loudness,
+            (self.alone)(),
         )
     }
 }
@@ -453,32 +457,6 @@ pub fn process_file_sync(
     active_pids: crate::service_handle::ActivePids,
     existing_job: Option<jobs::JobRecord>,
 ) {
-    process_file_sync_gated(
-        queue,
-        tools,
-        target_root,
-        input_path,
-        config,
-        pool,
-        active_pids,
-        existing_job,
-        std::sync::Arc::new(|| true),
-    );
-}
-
-/// [`process_file_sync`] for the dispatcher, which knows when its run ends.
-#[allow(clippy::too_many_arguments)]
-pub fn process_file_sync_gated(
-    queue: &jobs::JobQueue,
-    tools: &bootstrap::ToolPaths,
-    target_root: &Path,
-    input_path: &Path,
-    config: &config::AppConfig,
-    pool: &SqlitePool,
-    active_pids: crate::service_handle::ActivePids,
-    existing_job: Option<jobs::JobRecord>,
-    still_running: StillRunning,
-) {
     process_file_sync_with_runner(
         queue,
         tools,
@@ -488,8 +466,10 @@ pub fn process_file_sync_gated(
         pool,
         active_pids,
         existing_job,
-        &RealTranscodeRunner,
-        still_running,
+        &RealTranscodeRunner {
+            alone: std::sync::Arc::new(|| false),
+        },
+        std::sync::Arc::new(|| true),
     );
 }
 

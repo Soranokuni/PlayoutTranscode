@@ -156,6 +156,31 @@ pub fn limit_children(limits: Option<Limits>) -> Result<(), String> {
     set
 }
 
+/// Whether this system lets the CPU share be set, as tried at startup.
+static SHARE_WORKS: AtomicBool = AtomicBool::new(false);
+
+/// Set a share and take it off again, before there is any child. An encode gets
+/// more than its usual threads only where it can be held back if Aether goes on
+/// air in the middle of it, and by then it is too late to find out.
+pub fn try_cpu_share() -> Result<(), String> {
+    #[cfg(windows)]
+    let result = windows_job::set_cpu_share(Some(99)).and_then(|()| {
+        // Until it is off, so that the next lift tries again if this one fails.
+        SHARE_SET.store(true, Ordering::SeqCst);
+        windows_job::set_cpu_share(None)?;
+        SHARE_SET.store(false, Ordering::SeqCst);
+        Ok(())
+    });
+    #[cfg(not(windows))]
+    let result = Err("only Windows can limit the CPU share".to_string());
+    SHARE_WORKS.store(result.is_ok(), Ordering::SeqCst);
+    result
+}
+
+pub fn cpu_share_works() -> bool {
+    SHARE_WORKS.load(Ordering::SeqCst)
+}
+
 /// The threads a child may use now, if there is a limit.
 pub fn thread_limit() -> Option<usize> {
     Some(THREAD_LIMIT.load(Ordering::SeqCst)).filter(|n| *n > 0)
@@ -501,6 +526,10 @@ mod tests {
     /// One test for the limits, because they belong to the whole process.
     #[test]
     fn the_limits_reach_the_children_and_come_off_again() {
+        assert_eq!(try_cpu_share().is_ok(), cfg!(windows));
+        assert_eq!(cpu_share_works(), cfg!(windows));
+        #[cfg(windows)]
+        assert_eq!(windows_job::cpu_share(), None, "only tried");
         // Running before the limit comes, and still running after it.
         let mut running = sleeper(30).spawn().unwrap();
         adopt(&running);
