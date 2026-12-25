@@ -602,6 +602,13 @@ pub struct IngestionConfig {
     pub include_extensions: Vec<String>,
     #[serde(default)]
     pub exclude_extensions: Vec<String>,
+    /// Largest file `POST /api/v2/ingest` takes, in GB.
+    #[serde(default = "default_upload_max_gb")]
+    pub upload_max_gb: u64,
+}
+
+fn default_upload_max_gb() -> u64 {
+    200
 }
 
 fn default_settle() -> u64 {
@@ -643,6 +650,7 @@ impl Default for IngestionConfig {
             clean_source_after_success: false,
             include_extensions: Vec::new(),
             exclude_extensions: Vec::new(),
+            upload_max_gb: default_upload_max_gb(),
         }
     }
 }
@@ -1211,6 +1219,7 @@ impl AppConfig {
                     "clean_source_after_success",
                     "include_extensions",
                     "exclude_extensions",
+                    "upload_max_gb",
                 ],
             ),
             ("logging", &["level", "log_file", "retain_days"]),

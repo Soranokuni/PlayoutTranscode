@@ -392,10 +392,29 @@ pub async fn run_service(
     // memory and from `transcode_jobs`. First tick at startup, then hourly.
     let history_pool = pool.clone();
     let history_queue = job_queue.clone();
+    let history_uploads = service_handle.uploads.clone();
+    let history_config = starter.config.clone();
     let history_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        // Also those that were the watch folder until somebody changed it.
+        let mut watched = std::collections::BTreeSet::new();
         loop {
             ticker.tick().await;
+            // Off the runtime, and not waited for: the folder may be on a NAS.
+            watched.insert(history_config.lock().paths.watch_folder.clone());
+            let (uploads, folders, pool) = (history_uploads.clone(), watched.clone(), history_pool.clone());
+            tokio::spawn(async move {
+                let (now, mut n) = (std::time::SystemTime::now(), 0);
+                for f in &folders {
+                    n += uploads.sweep(std::path::Path::new(f), now, &pool).await;
+                }
+                if n > 0 {
+                    tracing::info!("Removed {} upload(s) that were never finished", n);
+                }
+            });
+            if let Err(e) = db::prune_intake(&history_pool).await {
+                tracing::error!("Could not forget old uploads: {}", e);
+            }
             let cutoff = (chrono::Utc::now()
                 - chrono::Duration::days(db::JOB_HISTORY_RETENTION_DAYS))
             .to_rfc3339();

@@ -262,6 +262,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/recycle-bin", get(get_recycle_bin))
         .route("/recycle-bin/purge", delete(delete_empty_recycle_bin))
         .route("/recycle-bin/auto-purge", post(post_auto_purge))
+        .route("/ingest", post(post_ingest))
+        .route("/ingest/{uuid}", get(get_ingest).delete(delete_ingest))
         .route("/metrics", get(get_metrics_v2))
         .route("/media-root", get(get_media_root_v2))
         .route("/host-hint", get(get_host_hint).put(put_host_hint))
@@ -300,6 +302,10 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/api/events", get(sse_events))
         .route("/api/v2/events", get(sse_events));
 
+    // A piece of a file takes as long as it takes: `upload.rs` has its own limit
+    // for a client that went silent.
+    let pieces = Router::new().route("/api/v2/ingest/{uuid}", put(put_ingest));
+
     let announce_jobs = jobs.clone();
     let timed = Router::new()
         .nest("/api/v2", api_v2)
@@ -317,6 +323,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
     // the route. Audit is innermost, so it records changes and not refusals.
     Router::new()
         .merge(events)
+        .merge(pieces)
         .merge(timed)
         .fallback(serve_spa)
         .layer(axum::middleware::from_fn(audit_changes))
@@ -329,12 +336,36 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .layer(axum::middleware::from_fn(move |req, next| {
             host_guard(hosts.clone(), req, next)
         }))
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(limit_body))
         .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
             MAX_CONCURRENT_REQUESTS,
         ))
         .with_state(state)
+}
+
+/// One piece of an uploaded file, the only body that may be large.
+fn is_upload_piece(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::PUT && path.starts_with("/api/v2/ingest/")
+}
+
+/// [`MAX_BODY_BYTES`] for every request but [`is_upload_piece`]: said before
+/// anything is read where the client gives a length, and enforced while reading
+/// where it does not.
+async fn limit_body(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::RequestExt;
+    if is_upload_piece(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    let announced = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if announced.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut req);
+    next.run(req.with_limited_body()).await
 }
 
 /// The span `TraceLayer` wraps around each request.
@@ -786,6 +817,11 @@ const AUDIT_FIELDS: &[&str] = &[
     "input_path",
     "delete_file",
     "state",
+    "filename",
+    "size_bytes",
+    "content_type",
+    "folder",
+    "source",
 ];
 
 /// Longest value the audit log shows. The names are user text.
@@ -891,7 +927,9 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
     let reads = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
         || matches!(path.as_str(), "/api/assets/batch" | "/api/v2/assets/batch")
         // Every 5 s; `air_guard_changed` records the ones that change something.
-        || path == "/api/v2/host-hint";
+        || path == "/api/v2/host-hint"
+        // There can be thousands to a file; `put_ingest` records the last one.
+        || is_upload_piece(req.method(), &path);
     if reads || !path.starts_with("/api/") {
         return next.run(req).await;
     }
@@ -2715,6 +2753,114 @@ async fn get_host_hint(State(state): State<ServerState>) -> Json<serde_json::Val
 
 /// `PUT /api/v2/host-hint`: Aether says whether it is on air, every 5 s and at
 /// each change.
+impl IntoResponse for crate::upload::Refusal {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut body = serde_json::json!({ "success": false, "error": self.code });
+        if let (Some(all), serde_json::Value::Object(more)) = (body.as_object_mut(), self.more) {
+            all.extend(more);
+        }
+        (status, Json(body)).into_response()
+    }
+}
+
+impl ServerState {
+    fn upload_rules(&self) -> crate::upload::Rules {
+        let config = self.config.lock();
+        crate::upload::Rules {
+            // Spelled as the watcher spells it: the path is how the asset finds
+            // what was said about its file.
+            watch: std::path::PathBuf::from(&config.paths.watch_folder),
+            max_bytes: config.ingestion.upload_max_gb.saturating_mul(1_000_000_000),
+            include: config.ingestion.include_extensions.clone(),
+            exclude: config.ingestion.exclude_extensions.clone(),
+        }
+    }
+}
+
+async fn post_ingest(
+    State(state): State<ServerState>,
+    Json(what): Json<crate::upload::Announcement>,
+) -> Result<Response, crate::upload::Refusal> {
+    let (uploads, rules) = (state.service_handle.uploads.clone(), state.upload_rules());
+    let (id, at) = crate::upload::off_runtime(move || uploads.create(&rules, &what)).await?;
+    let expires = chrono::Utc::now() + crate::upload::ABANDONED_AFTER;
+    let body = serde_json::json!({
+        "upload_id": id, "offset": at.offset, "size_bytes": at.size_bytes,
+        "state": at.state, "expires_at": expires.to_rfc3339(),
+    });
+    Ok((StatusCode::CREATED, Json(body)).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct PieceQuery {
+    offset: u64,
+}
+
+async fn put_ingest(
+    State(state): State<ServerState>,
+    AssetId(id): AssetId,
+    Query(q): Query<PieceQuery>,
+    req: axum::extract::Request,
+) -> Result<Response, crate::upload::Refusal> {
+    // A file has one name in either case, and so has its upload.
+    let id = id.to_ascii_lowercase();
+    let remote = peer_addr(&req).map_or_else(|| "unknown".to_string(), |a| a.to_string());
+    let client = req.headers().get(CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let client: String = client.chars().take(40).collect();
+    let (uploads, rules) = (state.service_handle.uploads.clone(), state.upload_rules());
+    let look = |file: &std::path::Path| crate::upload::look_inside(file);
+    let done = uploads.put(rules, id.clone(), q.offset, req.into_body(), look, (*state.pool).clone()).await;
+    // Every piece but the last is only told when something is wrong with it.
+    let (status, detail) = match &done {
+        Ok(at) if at.state == crate::upload::State::Receiving => return Ok(Json(at).into_response()),
+        Ok(_) => (200, "accepted"),
+        Err(e) => (e.status, e.code),
+    };
+    tracing::info!(
+        target: "audit", op = "PUT", path = %format!("/api/v2/ingest/{id}"), remote_addr = %remote,
+        status, client = %client, detail, "change"
+    );
+    done.map(|at| Json(at).into_response())
+}
+
+async fn get_ingest(
+    State(state): State<ServerState>,
+    AssetId(id): AssetId,
+) -> Result<Response, crate::upload::Refusal> {
+    let id = id.to_ascii_lowercase();
+    let (uploads, rules, upload) = (state.service_handle.uploads.clone(), state.upload_rules(), id.clone());
+    if let Some(at) = crate::upload::off_runtime(move || uploads.progress(&rules, &upload)).await? {
+        return Ok(Json(at).into_response());
+    }
+    let Some(i) = crate::upload::accepted(&state.pool, &id).await? else {
+        return Err(crate::upload::not_found());
+    };
+    let job = state.jobs.first_by_input_path(&i.input_path, &i.created_at);
+    let mut body = serde_json::json!({ "offset": i.size_bytes, "size_bytes": i.size_bytes, "state": "accepted" });
+    if let Some(job) = &job {
+        body["job_id"] = job.id.clone().into();
+    }
+    if let Some(asset) = i.asset_uuid.or(job.and_then(|j| j.uuid)) {
+        body["asset_uuid"] = asset.into();
+    }
+    Ok(Json(body).into_response())
+}
+
+async fn delete_ingest(
+    State(state): State<ServerState>,
+    AssetId(id): AssetId,
+) -> Result<Response, crate::upload::Refusal> {
+    let id = id.to_ascii_lowercase();
+    if state.service_handle.uploads.cancel(&state.upload_rules(), &id, &state.pool).await? {
+        return Ok(Json(serde_json::json!({ "success": true })).into_response());
+    }
+    Err(match crate::upload::accepted(&state.pool, &id).await? {
+        Some(_) => crate::upload::already_accepted(),
+        None => crate::upload::not_found(),
+    })
+}
+
 async fn put_host_hint(
     State(state): State<ServerState>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,

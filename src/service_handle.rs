@@ -189,6 +189,7 @@ pub struct ServiceHandle {
     pub slots: Slots,
     pub air_guard: AirGuard,
     pub previews: Arc<crate::previews::Progress>,
+    pub uploads: crate::upload::Uploads,
 }
 
 impl ServiceHandle {
@@ -211,6 +212,7 @@ impl ServiceHandle {
             ))),
             active_pids: Arc::new(StdMutex::new(HashMap::new())),
             previews: Arc::default(),
+            uploads: Default::default(),
         }
     }
 

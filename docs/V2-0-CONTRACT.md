@@ -138,6 +138,7 @@ Field invariants (PlayOutVue boundary — enforced by `tests/contract_boundary.r
 | `qc_report` | `{ passed, blocking_errors, warnings_count, findings: [{ severity, code, message, measured?, expected? }] }`, the QC verdict behind `mezzanine_ok`. A sub-clip carries its parent's. Written in the same transaction as the publish, so a newly `ready` asset always has it; absent on older rows until they are filled from their sidecars at startup. Additive. |
 | `loudness` | `{ integrated_lufs, true_peak_dbtp, lra_lu, mode }`. Absent when no loudness pass ran. Additive. |
 | `analysis` | Previews and findings, see §5a. Every key is absent when there is nothing to say, and `analysis` itself when all are. Additive. |
+| `ingest_source` | Who sent the file over `POST /ingest`, in their own words. Absent otherwise. Additive. |
 | `status` | `processing` → `ready` \| `error` \| `missing` (see §9) |
 
 ## 5a. `analysis` (4.0.0, additive)
@@ -192,6 +193,33 @@ in Light. Health has `previews: { active, backlog }`.
 The same object without `order` is `queue` in `/api/health`, `/api/v2/health` and `/api/service/status`, and
 the SSE event `queue` at each change. A waiting job that is not `normal` carries `priority`. It is not kept over
 a restart.
+
+## 6b. Uploads (4.0.0, additive)
+
+Files sent over the API into the watch folder. Same token, client header and audit log as every change. Only
+under `/api/v2`. No route takes a path.
+
+| Route | What |
+|---|---|
+| `POST /ingest` | `{ "filename", "size_bytes", "content_type"?, "folder"?, "source"?, "sha256"? }` → 201 `{ "upload_id", "offset": 0, "size_bytes", "state": "receiving", "expires_at" }`. 400 `bad_filename`, `empty_file`; 413 `too_large` (`max_bytes`); 415 `extension_not_accepted`; 422 `bad_content_type`, `bad_folder`, `bad_source`, `bad_sha256`; 429 `too_many_uploads`: four others moved in the last 10 minutes; 503 `watch_folder_unavailable`; 507 `not_enough_space` (`needed_bytes`, `free_bytes`) |
+| `PUT /ingest/{upload_id}?offset=N` | The body is the bytes from N on, as many as the client likes, streamed. 200 `{ "offset", "size_bytes", "state" }`: `receiving` while bytes are missing, `accepted` when the file is whole, has a picture, and is in the watch folder. 400 `more_than_announced` (none of that body is kept), `connection_lost`; 408 `nothing_sent` after 30 s of silence; 409 `offset_mismatch` (`offset` is the right one), `upload_busy` (`state`), `already_accepted`, `name_taken`; 422 `not_media`, `checksum_mismatch` (the upload is gone); 429 `too_many_uploads`, at most 4 send at once; 503 `check_unavailable`, `watch_folder_unavailable` and 500 `database_error`: try again later; 507 `not_enough_space` (what arrived stays); 404 `upload_not_found` |
+| `GET /ingest/{upload_id}` | `{ "offset", "size_bytes", "state", "job_id"?, "asset_uuid"? }`. 404 `upload_not_found`; 503 `watch_folder_unavailable`: the folder does not answer, which says nothing about the upload |
+| `DELETE /ingest/{upload_id}` | 200, and what arrived is gone. 409 `already_accepted`: cancel the job instead; 409 `upload_busy` while a `PUT` is open or the file is being checked: try again; 404 and 503 as for `GET` |
+
+- After a lost connection or a restart of either side: `GET`, then `PUT` from `offset`. That is what is known to
+  be on the disk: after a crash or a power cut up to 64 MB are sent again.
+- The check and the move end even when the client has left. Meanwhile `state` is `checking`. An empty body at
+  `offset = size_bytes` answers `accepted` again, and starts the check again where it did not end (`receiving` with
+  all bytes there).
+- `sha256` is of the whole file, in hex, and is compared before `accepted`.
+- If the bytes are an asset already, `asset_uuid` is that one, and it keeps its own type, folder and mark.
+- `accepted` stays readable for 90 days. The other free space is kept for the uploads that are open.
+- `filename` is a name and nothing else. If it is taken in the watch folder, the file becomes `name (2).ext`.
+- `content_type` is one of Aether's ids (`movie show documentary news kids spot promo jingle telemarketing`)
+  and goes into the third part of the asset's `rating`. `folder` is the library folder (`virtual_folder`).
+  `source`, up to 64 characters, comes back on the asset as `ingest_source`.
+- What arrived is in `<watch>/.playout-upload/`, which the watcher does not look into. An upload that nobody
+  touches for 24 hours is removed. Largest file: `[ingestion] upload_max_gb`, 200 GB unless changed.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

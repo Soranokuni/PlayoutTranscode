@@ -308,6 +308,7 @@ clean_source_after_success = false
 # Empty include list = every extension not excluded.
 include_extensions = []
 exclude_extensions = []
+upload_max_gb = 200           # largest file POST /api/v2/ingest takes
 
 [logging]
 # Console level, and the level written to the rotated JSON files.

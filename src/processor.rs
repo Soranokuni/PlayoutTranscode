@@ -1147,6 +1147,14 @@ fn process_file_inner(
         }
     };
     let skip_or_ignore = |hash_cached: bool, asset_uuid: &str, message: &str| {
+        // Who sent these bytes is told which asset has them. That asset keeps
+        // its own type, folder and mark.
+        let handle = tokio::runtime::Handle::current();
+        if let Some(i) = intake_of(pool, &handle, input_path) {
+            if let Err(e) = handle.block_on(db::set_intake_asset(pool, &i.upload_id, asset_uuid)) {
+                tracing::error!("Upload {}: {}", i.upload_id, e);
+            }
+        }
         if hash_cached && fresh_offer {
             forget_waiting();
             tracing::debug!(
@@ -1530,6 +1538,7 @@ fn process_file_inner(
         );
         return;
     }
+    label_from_its_origin(pool, &handle, input_path, &metadata_uuid);
 
     // Reuse the adopted record where there is one. Creating a fresh JobRecord
     // for a retry is what left the old one behind as a permanent ghost (F-13);
@@ -3274,6 +3283,26 @@ pub fn run_qc_evaluation(
     }
 }
 
+/// The upload this file came with, if it came with one.
+fn intake_of(pool: &SqlitePool, handle: &tokio::runtime::Handle, input_path: &Path) -> Option<db::Intake> {
+    let meta = std::fs::metadata(input_path).ok()?;
+    let (size, mtime) = (meta.len() as i64, crate::upload::mtime_secs(&meta));
+    handle.block_on(db::intake_of_file(pool, input_path, size, mtime)).unwrap_or_else(|e| {
+        tracing::error!("Where {} came from is not known: {}", input_path.display(), e);
+        None
+    })
+}
+
+/// What the sender of an upload said about the file goes to its new asset. A
+/// failure costs the label and not the ingest.
+fn label_from_its_origin(pool: &SqlitePool, handle: &tokio::runtime::Handle, input_path: &Path, uuid: &str) {
+    let Some(intake) = intake_of(pool, handle, input_path) else { return };
+    let (rating, folder) = (intake.rating.as_deref(), intake.virtual_folder.as_deref());
+    if let Err(e) = handle.block_on(db::label_new_asset(pool, uuid, rating, folder, Some(&intake))) {
+        tracing::error!("Could not label {}: {}", input_path.display(), e);
+    }
+}
+
 pub fn check_disk_space(target_dir: &Path, min_bytes_required: u64) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -4880,6 +4909,68 @@ mod tests {
             crate::db::CancelHold::None
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Through the ingest itself: the label is there from the first moment, a
+    /// second try has it too, and bytes that are an asset already change nothing
+    /// of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_is_labelled_by_its_ingest_and_a_known_file_is_not() {
+        let (queue, pool, cfg, root) = adoption_fixture("upload").await;
+        let none = bootstrap::ToolPaths { ffmpeg: Default::default(), ffprobe: Default::default() };
+        let ingest = |file: &Path| {
+            let target = Path::new(&cfg.paths.target_folder);
+            tokio::task::block_in_place(|| {
+                process_file_sync(&queue, &none, target, file, &cfg, &pool, Default::default(), None)
+            });
+        };
+        let sent = async |id: &str, name: &str, bytes: &[u8]| {
+            let file = Path::new(&cfg.paths.watch_folder).join(name);
+            std::fs::write(&file, bytes).unwrap();
+            let meta = std::fs::metadata(&file).unwrap();
+            let intake = db::Intake {
+                upload_id: id.into(),
+                input_path: file.to_string_lossy().into_owned(),
+                size_bytes: meta.len() as i64,
+                mtime_secs: crate::upload::mtime_secs(&meta),
+                rating: crate::upload::rating_for("promo"),
+                virtual_folder: Some("/Promos".into()),
+                source: Some("studio".into()),
+                asset_uuid: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                moved: false,
+            };
+            db::save_intake(&pool, &intake).await.unwrap();
+            file
+        };
+        let label = async |id: &str| {
+            let uuid = db::find_intake(&pool, id).await.unwrap().unwrap().asset_uuid.expect("told which asset");
+            let a = db::find_by_uuid(&pool, &uuid).await.unwrap().unwrap();
+            (uuid, a.rating, a.virtual_folder, a.ingest_source)
+        };
+
+        let file = sent("one", "a.mov", b"no media").await;
+        ingest(&file);
+        let first = label("one").await;
+        assert_eq!((first.1.as_str(), first.2.as_str(), first.3.as_deref()), ("NONE|NONE|PROMO|[]", "/Promos", Some("studio")));
+        ingest(&file);
+        let second = label("one").await;
+        assert_eq!((&second.1, &second.2, &second.3), (&first.1, &first.2, &first.3));
+
+        // The same bytes are in the library, marked by an operator.
+        let there = root.join("there.mp4");
+        std::fs::write(&there, b"x").unwrap();
+        sqlx::query("UPDATE media_assets SET status = 'ready', mezzanine_ok = 1, current_path = ?1, rating = 'K12', virtual_folder = '/Mine' WHERE uuid = ?2")
+            .bind(there.to_string_lossy())
+            .bind(&second.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let again = sent("two", "b.mov", b"no media").await;
+        ingest(&again);
+        assert_eq!(label("two").await, (second.0, "K12".into(), "/Mine".into(), Some("studio".into())));
+        pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

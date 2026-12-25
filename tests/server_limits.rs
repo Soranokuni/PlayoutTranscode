@@ -149,3 +149,103 @@ async fn concurrent_requests_all_complete() {
         assert_eq!(status, 200);
     }
 }
+
+/// Sent in pieces, over the limit of every other request, and kept out of the
+/// watch folder until it was looked at.
+#[tokio::test]
+async fn an_upload_comes_in_pieces_and_goes_on_where_it_stopped() {
+    let s = spawn_test_server().await;
+    let size = 3 * 1024 * 1024;
+    let r = s.post_json("/api/v2/ingest", json!({ "filename": "a.mp4", "size_bytes": size })).await;
+    assert_eq!(r.status(), 201);
+    let up: serde_json::Value = r.json().await.unwrap();
+    assert_eq!((up["offset"].as_u64(), up["state"].as_str()), (Some(0), Some("receiving")));
+    let url = format!("/api/v2/ingest/{}", up["upload_id"].as_str().unwrap());
+    let piece = |offset: usize, len: usize| {
+        let put = s.client().put(s.url(&format!("{url}?offset={offset}")));
+        async move { put.body(vec![7u8; len]).send().await.unwrap() }
+    };
+
+    let half = 2 * 1024 * 1024;
+    let r = piece(0, half).await;
+    assert_eq!(r.status(), 200, "above the 1 MiB of the other routes");
+    assert_eq!(s.get_json(&url).await, json!({ "offset": half, "size_bytes": size, "state": "receiving" }));
+
+    let in_capitals = s.client().get(s.url(&url.to_uppercase().replace("/API/V2/INGEST", "/api/v2/ingest"))).send().await.unwrap();
+    assert_eq!(in_capitals.json::<serde_json::Value>().await.unwrap()["offset"], half);
+    let r = piece(0, 10).await;
+    assert_eq!(r.status(), 409);
+    let b: serde_json::Value = r.json().await.unwrap();
+    assert_eq!((b["error"].as_str(), b["offset"].as_u64()), (Some("offset_mismatch"), Some(half as u64)));
+
+    let r = piece(half, size - half + 1).await;
+    assert_eq!(r.status(), 400, "more than was announced");
+    assert_eq!(s.get_json(&url).await["offset"], half, "and nothing of it is kept");
+
+    // Complete, but it is no media. Without FFprobe nobody can tell, and it stays.
+    let r = piece(half, size - half).await;
+    assert!(r.status() == 422 || r.status() == 503, "{}", r.status());
+    let there: Vec<_> = std::fs::read_dir(&s.watch_dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(there, [playout_transcode::upload::UPLOAD_DIR]);
+
+    let known = r.status() == 503;
+    let r = s.client().delete(s.url(&url)).send().await.unwrap();
+    assert_eq!(r.status(), if known { 200 } else { 404 });
+    assert_eq!(s.get(&url).await.status(), 404);
+    assert_eq!(std::fs::read_dir(s.watch_dir.join(playout_transcode::upload::UPLOAD_DIR)).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn an_upload_is_refused_before_anything_is_sent() {
+    let s = common::spawn_test_server_with(common::TestServerOptions {
+        config: Box::new(|c| c.ingestion.upload_max_gb = 1),
+        ..Default::default()
+    })
+    .await;
+    let ok = json!({ "filename": "a.mp4", "size_bytes": 5 });
+    for (key, value, status, code) in [
+        ("filename", json!("../a.mp4"), 400, "bad_filename"),
+        ("filename", json!("..\\a.mp4"), 400, "bad_filename"),
+        ("filename", json!("\\\\nas\\share\\a.mp4"), 400, "bad_filename"),
+        ("filename", json!("C:a.mp4"), 400, "bad_filename"),
+        ("filename", json!("CON.mp4"), 400, "bad_filename"),
+        ("filename", json!("a.exe"), 415, "extension_not_accepted"),
+        ("size_bytes", json!(1_000_000_001u64), 413, "too_large"),
+        ("content_type", json!("nonsense"), 422, "bad_content_type"),
+        ("folder", json!("a/../b"), 422, "bad_folder"),
+    ] {
+        let mut body = ok.clone();
+        body[key] = value.clone();
+        let r = s.post_json("/api/v2/ingest", body).await;
+        assert_eq!(r.status(), status, "{key} {value}");
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["error"], code, "{key} {value}");
+    }
+    assert_eq!(std::fs::read_dir(&s.watch_dir).unwrap().count(), 0);
+    assert_eq!(s.get("/api/v2/ingest/..%2f..%2fa").await.status(), 422);
+    // A page of somebody else can neither announce nor send.
+    let foreign = |r: reqwest::RequestBuilder| r.header("Origin", "http://evil.example").send();
+    let r = foreign(s.client().post(s.url("/api/v2/ingest")).json(&ok)).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = foreign(s.client().put(s.url("/api/v2/ingest/3f2504e0-4f89-41d3-9a0c-0305e82c3301?offset=0")).body("x")).await.unwrap();
+    assert_eq!(r.status(), 403);
+    // Every other body has its limit, with a length and without.
+    let host = s.url("").trim_start_matches("http://").trim_end_matches('/').to_string();
+    for path in ["/api/v2/ingest", "/api/v2/ingest/"] {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(&host).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n");
+        c.write_all(head.as_bytes()).await.unwrap();
+        // The answer may come, and the line close, before all 2.5 MB are out.
+        for _ in 0..40 {
+            if c.write_all(format!("10000\r\n{}\r\n", " ".repeat(0x10000)).as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        let _ = c.write_all(b"0\r\n\r\n").await;
+        let mut said = [0; 12];
+        if c.read_exact(&mut said).await.is_ok() {
+            assert!(said.starts_with(b"HTTP/1.1 4"), "{path}: {}", String::from_utf8_lossy(&said));
+        }
+    }
+    assert_eq!(s.get("/api/v2/ingest/3f2504e0-4f89-41d3-9a0c-0305e82c3301").await.status(), 404);
+}
