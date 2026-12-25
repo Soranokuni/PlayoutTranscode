@@ -1626,7 +1626,8 @@ pub async fn preview_candidates(pool: &SqlitePool) -> Result<Vec<PreviewCandidat
          -- An unpublished row has no length, and its path is the source.
          WHERE deleted_at IS NULL AND status IN ('ready', 'error')
            AND duration_ms > 0 AND current_path != '' AND preview_tries < 3
-           AND (previews_json IS NULL OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
+           AND (previews_json IS NULL OR previews_json LIKE '%\"again\":true%'
+                OR thumb_ms IS NULL OR thumb_ms < trim_in_ms
                 OR (trim_out_ms > 0 AND thumb_ms >= trim_out_ms))
          ORDER BY preview_due DESC, rowid DESC",
     )
@@ -1698,10 +1699,14 @@ pub async fn count_failed_preview(pool: &SqlitePool, uuid: &str) -> Result<(), s
     Ok(())
 }
 
-/// Somebody asks for its previews: what failed before is tried again.
-pub async fn forget_failed_previews(pool: &SqlitePool, uuid: &str) -> Result<(), sqlx::Error> {
-    let sql = "UPDATE media_assets SET preview_tries = 0 WHERE uuid = ?1 AND preview_tries != 0";
-    sqlx::query(sql).bind(uuid).execute(pool).await?;
+/// Somebody asks for its previews: what failed before is tried again. `shared`:
+/// also what the last try left without a filmstrip or a waveform. What it has of
+/// them stays, to be shown meanwhile ([`crate::previews::Shared::again`]).
+pub async fn forget_failed_previews(pool: &SqlitePool, uuid: &str, shared: bool) -> Result<(), sqlx::Error> {
+    let sql = "UPDATE media_assets SET preview_tries = 0, previews_json = CASE WHEN ?2
+                   THEN json_set(previews_json, '$.again', json('true')) ELSE previews_json END
+               WHERE uuid = ?1";
+    sqlx::query(sql).bind(uuid).bind(shared).execute(pool).await?;
     Ok(())
 }
 

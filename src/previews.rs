@@ -90,12 +90,25 @@ impl Kind {
 }
 
 /// What there is of a file, for every row that plays it. In `previews_json`,
-/// which stays empty until both were made.
+/// which stays empty until both were made, or could not be.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shared {
     pub filmstrip: bool,
     pub waveform: bool,
+    /// The file has no sound, so there is no waveform to make. Rows from before
+    /// this was noted look like a failure, and are tried once more on request.
+    pub silent: bool,
+    /// Somebody asked for what failed: one more try, which takes this away again
+    /// ([`db::forget_failed_previews`]).
+    pub again: bool,
+}
+
+impl Shared {
+    /// Nothing failed.
+    pub fn is_complete(&self) -> bool {
+        self.filmstrip && (self.waveform || self.silent)
+    }
 }
 
 /// `<data>/previews`, beside the registry. `None` for one in memory.
@@ -155,14 +168,25 @@ pub async fn forget(pool: &SqlitePool, uuid: &str, current_path: &str, last: boo
 /// that FFmpeg has open.
 static READING: parking_lot::Mutex<Vec<(String, Arc<AtomicBool>)>> = parking_lot::Mutex::new(Vec::new());
 
-/// Held while a file is read. The flag tells the reader to stop.
-struct Reading(Arc<AtomicBool>);
+/// Held while a file is read, here or by a player. The flag tells the reader to
+/// stop.
+pub(crate) struct Reading(Arc<AtomicBool>);
 
 impl Reading {
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         READING.lock().push((path.to_string(), stop.clone()));
         Self(stop)
+    }
+
+    /// Returns when the reader has to stop. For one that is no child.
+    pub(crate) fn told_to_stop(&self) -> impl std::future::Future<Output = ()> {
+        let stop = self.0.clone();
+        async move {
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -170,6 +194,11 @@ impl Drop for Reading {
     fn drop(&mut self) {
         READING.lock().retain(|(_, stop)| !Arc::ptr_eq(stop, &self.0));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_read(path: &str) -> bool {
+    READING.lock().iter().any(|(p, _)| p == path)
 }
 
 /// Stop reading a file, and wait until that is so.
@@ -585,9 +614,10 @@ impl Worker {
                 Err(e) => return Err(e),
             }
         }
-        if asset.previews_json.is_none() {
+        if asset.previews_json.is_none() || shared_of(&asset).is_some_and(|s| s.again) {
             // At the last try with what there is, or it would never be shown.
-            let last = next.tries >= 2;
+            // One that was asked for after a failure is the last at once.
+            let last = next.tries >= 2 || asset.previews_json.is_some();
             let shared = self.work(dir, next.due, &reading, &asset, move |m, a| m.shared(a, last)).await?;
             let json = serde_json::to_string(&shared).unwrap_or_default();
             if db::save_shared_previews(&self.pool, &asset.current_path, &json).await.map_err(no_answer)? == 0 {
@@ -751,16 +781,22 @@ impl Maker<'_> {
         self.can_write()?;
         let film = file_of(self.dir, Kind::Filmstrip, &a.uuid, &a.current_path);
         let wave = file_of(self.dir, Kind::Waveform, &a.uuid, &a.current_path);
+        // `None`: it failed.
         let made = |r: Result<bool, Failure>| match r {
             Err(Failure::Bad(why)) if last_try => {
                 tracing::warn!(uuid = %a.uuid, "Previews: {}", why);
-                Ok(false)
+                Ok(None)
             }
-            other => other,
+            other => other.map(Some),
         };
         let filmstrip = made(if film.is_file() { Ok(true) } else { self.filmstrip(a, &film).map(|()| true) })?;
         let waveform = made(if wave.is_file() { Ok(true) } else { self.waveform(a, &wave) })?;
-        Ok(Shared { filmstrip, waveform })
+        Ok(Shared {
+            filmstrip: filmstrip.is_some(),
+            waveform: waveform == Some(true),
+            silent: waveform == Some(false),
+            again: false,
+        })
     }
 
     fn findings(&self, a: &MediaAsset) -> Result<crate::analysis::Analysis, Failure> {
@@ -1403,6 +1439,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The FFmpeg of this one is this test program, which knows none of the
+    /// options and says so: every try fails.
+    #[tokio::test]
+    async fn what_failed_for_good_is_tried_once_more_each_time_somebody_asks() {
+        let root = std::env::temp_dir().join(format!("pt-previews-{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(db::init_pool(&root.join("jobs.db")).await.unwrap());
+        let dir = dir_of(&pool).unwrap();
+        let file = root.join("a.mp4").to_string_lossy().into_owned();
+        std::fs::write(&file, b"no media").unwrap();
+        published(&pool, "a", &file, 4_000).await;
+        db::save_thumb(&pool, "a", 500).await.unwrap();
+        let me = std::env::current_exe().unwrap();
+        let handle = quiet_handle();
+        let light = light_worker(&handle, &pool, ToolPaths { ffmpeg: me.clone(), ffprobe: me });
+        // The one that catches up by itself.
+        let normal = Worker { previews: true, light: false, ..light.clone() };
+        let _run = Working::new(&handle.previews, false);
+        handle.previews.takes_single.store(true, Ordering::SeqCst);
+        let shared = || async { shared_of(&db::find_by_uuid(&pool, "a").await.unwrap().unwrap()) };
+
+        for _ in 0..3 {
+            let todo = normal.todo().await.unwrap();
+            assert_eq!((todo.len(), shared().await), (1, None));
+            if let Err(Failure::Bad(_)) = normal.make_one(&dir, &todo[0].row).await {
+                db::count_failed_preview(&pool, "a").await.unwrap();
+            }
+        }
+        assert_eq!(shared().await, Some(Shared::default()), "with what there is");
+        assert!(normal.todo().await.unwrap().is_empty(), "it does not try for ever");
+
+        // As old rows have it, a filmstrip that is there and no word on the sound.
+        std::fs::write(file_of(&dir, Kind::Filmstrip, "a", &file), b"film").unwrap();
+        db::save_shared_previews(&pool, &file, r#"{"filmstrip":true,"waveform":false}"#).await.unwrap();
+        for _ in 0..2 {
+            assert!(normal.todo().await.unwrap().is_empty(), "nobody asked");
+            db::forget_failed_previews(&pool, "a", true).await.unwrap();
+            handle.make_previews_of("a").unwrap();
+            let todo = light.todo().await.unwrap();
+            assert_eq!(todo.len(), 1);
+            assert!(shared().await.unwrap().filmstrip, "what there is stays to be seen meanwhile");
+            light.make_one(&dir, &todo[0].row).await.unwrap();
+            assert_eq!(shared().await, Some(Shared { filmstrip: true, ..Default::default() }));
+        }
+        assert!(normal.todo().await.unwrap().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs FFmpeg: set PLAYOUT_TEST_FFMPEG to its folder and pass --include-ignored"]
     async fn the_light_profile_makes_one_file_while_aether_is_on_air() {
@@ -1599,11 +1683,11 @@ mod tests {
         nothing_left().await;
         let has = |a: &MediaAsset, kind| file_of(&dir, kind, &a.uuid, &a.current_path).is_file();
         let sound = row("sound").await;
-        assert_eq!(shared_of(&sound), Some(Shared { filmstrip: true, waveform: true }));
+        assert_eq!(shared_of(&sound), Some(Shared { filmstrip: true, waveform: true, ..Default::default() }));
         assert!(valid_thumb(&sound).is_some());
         assert!(has(&sound, Kind::Thumb) && has(&sound, Kind::Filmstrip) && has(&sound, Kind::Waveform));
         let mute = row("mute").await;
-        assert_eq!(shared_of(&mute), Some(Shared { filmstrip: true, waveform: false }), "no sound is no error");
+        assert_eq!(shared_of(&mute), Some(Shared { filmstrip: true, silent: true, ..Default::default() }), "no sound is no error");
         assert!(valid_thumb(&mute).is_some());
         let bad = row("bad").await;
         assert_eq!((bad.status.as_str(), bad.trim_out_ms, bad.thumb_ms), ("ready", 4_000, None), "only the preview is missing");

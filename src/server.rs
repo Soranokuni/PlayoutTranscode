@@ -3785,10 +3785,13 @@ async fn post_asset_previews(State(state): State<ServerState>, AssetId(uuid): As
     if !published || asset.duration_ms <= 0 || asset.current_path.is_empty() {
         return conflict("not_ready");
     }
-    if previews::valid_thumb(&asset).is_some() && asset.previews_json.is_some() {
+    // A file without sound lacks nothing. What could not be made does.
+    let shared = previews::shared_of(&asset);
+    if previews::valid_thumb(&asset).is_some() && shared.is_some_and(|s| s.is_complete()) {
         return accepted();
     }
-    if let Err(e) = db::forget_failed_previews(&state.pool, &uuid).await {
+    let failed = shared.is_some_and(|s| !s.is_complete());
+    if let Err(e) = db::forget_failed_previews(&state.pool, &uuid, failed).await {
         return database_error(e);
     }
     match state.service_handle.make_previews_of(&uuid) {

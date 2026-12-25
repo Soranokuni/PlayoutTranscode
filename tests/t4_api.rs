@@ -294,6 +294,35 @@ async fn the_overview_is_worked_out_once_for_everybody() {
 }
 
 #[tokio::test]
+async fn the_overview_follows_a_change_of_the_folders_at_once() {
+    use tower::ServiceExt;
+    let s = spawn_test_server().await;
+    let (uuid, _) = media(&s, "a.mp4", b"abc").await;
+    db::trash_asset(&s.pool, &uuid).await.unwrap();
+    let deps = deps_for(&s, |_| {});
+    let config = deps.config.clone();
+    let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps);
+    let bytes = || {
+        let request = axum::http::Request::builder()
+            .uri("/api/v2/overview")
+            .header("host", format!("127.0.0.1:{}", s.port))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let r = router.oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(r.into_body(), 100_000).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["bin"]["bytes"].clone()
+        }
+    };
+    assert_eq!(bytes().await, 3);
+    let other = s.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    config.lock().paths.target_folder = other.to_string_lossy().into_owned();
+    assert_eq!(bytes().await, 0, "nothing of it is in the new folder");
+}
+
+#[tokio::test]
 async fn a_folder_that_is_away_is_null_and_not_zero() {
     let s = server(|c| {
         // TEST-NET-1: nobody answers there.
@@ -383,9 +412,20 @@ async fn the_previews_of_one_asset_can_be_asked_for() {
     insert_ready_asset(&s.pool, &unpublished, 1, &file, "B").await;
     assert_eq!(ask(&unpublished).await, (409, json!("not_ready")));
     db::save_thumb(&s.pool, &uuid, 500).await.unwrap();
-    db::save_shared_previews(&s.pool, &file.to_string_lossy(), "{}").await.unwrap();
-    for _ in 0..2 {
-        assert_eq!(ask(&uuid).await, (202, Value::Null), "there already");
+    let path = file.to_string_lossy();
+    for all in [r#"{"filmstrip":true,"waveform":true}"#, r#"{"filmstrip":true,"waveform":false,"silent":true}"#] {
+        db::save_shared_previews(&s.pool, &path, all).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(ask(&uuid).await, (202, Value::Null), "there already, or there is no sound");
+        }
+        assert!(db::preview_candidates(&s.pool).await.unwrap().is_empty());
+    }
+    // What failed is wanted again: here nobody can make it, and that is said.
+    for failed in ["{}", r#"{"filmstrip":true,"waveform":false}"#, r#"{"filmstrip":false,"waveform":true}"#] {
+        db::save_shared_previews(&s.pool, &path, failed).await.unwrap();
+        assert!(db::preview_candidates(&s.pool).await.unwrap().is_empty(), "not by itself");
+        assert_eq!(ask(&uuid).await, (409, json!("not_running")), "{failed}");
+        assert_eq!(db::preview_candidates(&s.pool).await.unwrap().len(), 1, "{failed}");
     }
     assert!(events.try_recv().is_err(), "nothing changed yet, so no page reads its list again");
 
@@ -703,7 +743,7 @@ async fn a_file_can_be_renamed_binned_and_purged_while_it_plays() {
     assert!(v["media_removed"] == true && v["cleanup_failures"] == json!([]), "{v}");
     assert!(!file.exists());
     assert_eq!(s.get(&url).await.status(), 404);
-    assert!(playing.chunk().await.is_ok(), "and the open one is not torn off by it");
+    assert!(ends_early(playing).await, "the open one ends, or its room would not be free");
 }
 
 /// Everything this test binary logs, from the first call on.

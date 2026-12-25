@@ -11,6 +11,7 @@
 
 use crate::air_guard::{AirGuard, Mode};
 use crate::db;
+use crate::previews::Reading;
 use crate::server::{AssetId, FailedAttempts, ServerState};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path as UrlPath, State};
@@ -73,13 +74,21 @@ struct Ticket {
     /// The last request, which decides who goes on when Aether goes on air. Not
     /// `used`: of two that play, that is whoever sent the last piece.
     asked: Instant,
+    /// How long it lasts unused: [`IDLE`], but for the tests.
+    idle: Duration,
     /// The oldest first.
     open: Vec<Arc<Stream>>,
 }
 
 impl Ticket {
     fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.used) >= IDLE || now.saturating_duration_since(self.created) >= LONGEST
+        self.left(now).is_zero()
+    }
+
+    /// How long it still lasts if nobody uses it.
+    fn left(&self, now: Instant) -> Duration {
+        let idle = self.idle.saturating_sub(now.saturating_duration_since(self.used));
+        idle.min(LONGEST.saturating_sub(now.saturating_duration_since(self.created)))
     }
 }
 
@@ -114,7 +123,7 @@ impl Tickets {
             let Some(oldest) = all.iter().min_by_key(|(_, t)| t.used).map(|(k, _)| *k) else { break };
             all.remove(&oldest);
         }
-        let ticket = Ticket { asset, token: hash(token), created: now, used: now, asked: now, open: Vec::new() };
+        let ticket = Ticket { asset, token: hash(token), created: now, used: now, asked: now, idle: IDLE, open: Vec::new() };
         all.insert(hash(&value), ticket);
         value
     }
@@ -155,6 +164,18 @@ impl Tickets {
         let Some(t) = all.get_mut(ticket) else { return false };
         t.used = now;
         t.open.iter().any(|s| Arc::ptr_eq(s, stream))
+    }
+
+    /// Returns when the ticket is over. A response that nobody reads sends no
+    /// piece, so it would not ask, and keep its file open for ever.
+    async fn over(&self, ticket: &Hash) {
+        loop {
+            let left = self.0.lock().get(ticket).map_or(Duration::ZERO, |t| t.left(Instant::now()));
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left).await;
+        }
     }
 
     fn close(&self, ticket: &Hash, stream: &Arc<Stream>) {
@@ -357,6 +378,14 @@ async fn play(
         Ok(None) => return not_found(),
         Err(e) => return database_error(e),
     };
+    // Once more with the file held, as in `previews.rs`: a purge has either been
+    // seen here or sees this one, and ends it.
+    let reading = Reading::of(&path);
+    match db::find_by_uuid_raw(&state.pool, &uuid).await {
+        Ok(Some(a)) if a.current_path == path => {}
+        Ok(_) => return not_found(),
+        Err(e) => return database_error(e),
+    }
     let kind = content_type(&path);
     let Some((file, size)) = players.open_file(state, path).await else { return not_found() };
 
@@ -379,7 +408,7 @@ async fn play(
         };
         let open = Open { players: players.clone(), ticket: *ticket, stream };
         let (tx, rx) = mpsc::channel(1);
-        tokio::spawn(send(open, guard, file, first, length, tx));
+        tokio::spawn(send(open, guard, (file, reading), first, length, tx));
         Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
     };
     let mut response = (
@@ -428,12 +457,14 @@ impl Drop for Open {
 async fn send(
     open: Open,
     guard: AirGuard,
-    file: File,
+    // In this order: when it is let go, it is closed.
+    file: (File, Reading),
     first: u64,
     length: u64,
     tx: mpsc::Sender<std::io::Result<Bytes>>,
 ) {
     let (players, stream) = (&open.players, &open.stream);
+    let purged = file.1.told_to_stop();
     let work = async {
         let mut file = file;
         let (mut at, end) = (first, first + length);
@@ -449,8 +480,8 @@ async fn send(
             let read = players
                 .off_runtime(move || {
                     let mut piece = vec![0u8; bytes];
-                    file.seek(SeekFrom::Start(at))?;
-                    file.read_exact(&mut piece)?;
+                    file.0.seek(SeekFrom::Start(at))?;
+                    file.0.read_exact(&mut piece)?;
                     std::io::Result::Ok((file, piece))
                 })
                 .await;
@@ -476,6 +507,8 @@ async fn send(
         // The client left, which one that waits for its turn does not notice.
         _ = tx.closed() => {}
         _ = stream.ended.notified() => {}
+        _ = players.tickets.over(&open.ticket) => {}
+        _ = purged => {}
     }
 }
 
@@ -554,6 +587,43 @@ mod tests {
         assert_eq!(pace.wait(second / 2, t0), S);
         assert_eq!(pace.wait(1, t0), S * 3 / 2);
         assert_eq!(pace.wait(1, t0 + 60 * S), Duration::ZERO, "nothing is saved up");
+    }
+
+    /// A `<video>` that is paused reads nothing, and nobody else need ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_response_ends_with_its_ticket_and_a_short_pause_does_not_end_it() {
+        const IDLE: Duration = Duration::from_millis(1_500);
+        let path = std::env::temp_dir().join(format!("pt-play-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, vec![7; 8 * CHUNK]).unwrap();
+        let players = Arc::new(Players::default());
+        let play = || {
+            let ticket = hash(&players.tickets.issue("a".into(), "", Instant::now()));
+            players.tickets.0.lock().get_mut(&ticket).unwrap().idle = IDLE;
+            let stream = players.tickets.open(&ticket, false, Instant::now()).unwrap();
+            let open = Open { players: players.clone(), ticket, stream };
+            let file = (File::open(&path).unwrap(), Reading::of(&path.to_string_lossy()));
+            let (tx, rx) = mpsc::channel(1);
+            let guard = crate::service_handle::ServiceHandle::new().air_guard;
+            (tokio::spawn(send(open, guard, file, 0, 8 * CHUNK as u64, tx)), rx)
+        };
+
+        // Longer than the ticket lasts unused, with every pause shorter.
+        let (task, mut rx) = play();
+        let mut read = 0;
+        while let Some(piece) = rx.recv().await {
+            read += piece.unwrap().len();
+            tokio::time::sleep(IDLE / 5).await;
+        }
+        assert_eq!(read, 8 * CHUNK);
+        task.await.unwrap();
+
+        let (task, mut rx) = play();
+        assert!(rx.recv().await.is_some());
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it waits for ever").unwrap();
+        assert!(started.elapsed() > IDLE / 2, "not before its time");
+        assert!(!crate::previews::is_read(&path.to_string_lossy()), "its file is closed");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

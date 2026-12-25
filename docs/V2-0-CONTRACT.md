@@ -252,13 +252,16 @@ those that could not be reached at the last look (every 30 s).
   "hours":  [ { "start": "<RFC 3339>", "media_ms": n, "work_ms": n, "speed": 3.2 | null }, … 24 ] }
 ```
 
-- Worked out when it is asked for, and then the same answer for 60 s to everybody. `at` says from when it is.
+- Worked out when it is asked for, and then the same answer for 60 s to everybody, or until the target or the watch
+  folder is changed. `at` says from when it is.
 - Null in `target` and `watch`: not set, or it did not answer. All the questions to the folders have 3 s together
-  and are asked in the order of the fields, the sizes of the files last. What was not answered by then is null, and
-  so are all of them while an earlier question still hangs: there is never a second one waiting.
+  and are asked in the order of the fields, the sizes of the files last. There is never a second question while an
+  earlier one still hangs. What was not answered by then is as the last question that came back found it, however
+  late, if that was within the hour and about the same folders; otherwise, and always for the free space, it is null.
 - `fill`: the size of the files that came out in the job history (5 days) and are still in the target folder.
   `days` are the whole days that history goes back, `per_day` is null under one. `days_left` is the free room of
   the target through `per_day`; null when either is unknown or `per_day` is 0. It does not know what is deleted.
+  Removing completed jobs from the history takes their files out of `bytes`, so `days_left` is then too optimistic.
 - `bin.bytes`: what emptying the recycle bin would free. A file that an asset outside it still plays is not counted.
 - `hours`: by the clock, the oldest first, the current one last. The media and the work (probe, encode and QC) of
   each job are spread over the hours it ran in, a running job with what it has done so far. The time a job waits does
@@ -270,8 +273,8 @@ those that could not be reached at the last look (every 30 s).
 §5a that this asset lacks, also in the light profile, where none are made by themselves. Nobody else's are made for
 it. `assets_changed` tells when they are there. They are made like those of a new file: during an ingest and while
 Aether is on air, but not while Aether reports `tight` or the queue is paused. Asking again does no harm, and is how
-to try once more after a failure. 404; 409 `previews_off` (`[performance] previews = "off"`), `not_ready`,
-`not_running` (the ingest is stopped, and with it the worker).
+to try once more after a failure. A file without sound has no waveform to make, which is no failure. 404;
+409 `previews_off` (`[performance] previews = "off"`), `not_ready`, `not_running` (the ingest is stopped, and with it the worker).
 
 ## 6f. Playing a file in a page (4.0.0, additive)
 
@@ -285,7 +288,9 @@ A `<video>` cannot send the token, and the token must not be in an address. So i
 - A ticket is for one asset and for reading. It ends 10 minutes after its last use and at most 4 hours after it was
   given; `expires_at` is the first of these if it is never used. It also ends with a restart of the service, with
   another `api_token`, and when 32 newer or more recently used ones exist. The page then asks for a new one.
-- An asset in the recycle bin plays. A file that plays can be renamed, binned and purged.
+- An open response that nobody reads, as of a `<video>` that is paused, ends with its ticket too.
+- An asset in the recycle bin plays. A file that plays can be renamed, binned and purged. When the last asset of a
+  file is purged, the responses that play it break off first, so that its room on the disk is free.
 - Four tickets play at once, with three open responses each; a fourth response ends the oldest. While Aether is on
   air (`air_guard` is `guarded`) it is two, the ones with the latest request go on and the rest break off, and all
   of them together read at most 8 MB/s, also those that were running.

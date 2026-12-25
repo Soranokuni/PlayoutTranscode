@@ -21,40 +21,63 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const KEPT_FOR: Duration = Duration::from_secs(60);
 /// What did not answer by then is null.
 const DISK_LIMIT: Duration = Duration::from_secs(3);
+/// How old what an earlier thread found may be, to stand in for that.
+const LAST_FOR: Duration = Duration::from_secs(60 * 60);
 const HOURS: i64 = 24;
 
 pub struct Overview {
     /// `None` when the registry did not answer.
-    kept: Cached<Option<Arc<serde_json::Value>>>,
+    kept: Cached<Option<Arc<(Folders, serde_json::Value)>>>,
+    asked: Arc<Asked>,
+}
+
+/// The target and the watch folder an answer is about.
+type Folders = (String, String);
+
+#[derive(Default)]
+struct Asked {
     /// The thread that asks the folders has not come back yet.
-    asking: Arc<AtomicBool>,
+    asking: AtomicBool,
+    /// What the last one that came back had found, also if it was too late for
+    /// its own answer. A slow share would never get its sizes shown otherwise.
+    last: Mutex<Option<Last>>,
+}
+
+struct Last {
+    folders: Folders,
+    at: Instant,
+    found: Found,
 }
 
 impl Default for Overview {
     fn default() -> Self {
-        Self { kept: Cached::new(KEPT_FOR), asking: Arc::default() }
+        Self { kept: Cached::new(KEPT_FOR), asked: Arc::default() }
     }
 }
 
 pub(crate) async fn get_overview(State(state): State<ServerState>) -> Response {
-    let (target, watch) = {
+    let folders: Folders = {
         let config = state.config.lock();
-        (config.paths.target_folder.clone(), config.paths.watch_folder.clone())
+        (config.paths.target_folder.trim().to_string(), config.paths.watch_folder.trim().to_string())
     };
     // To its end even if this client leaves: others may be waiting for it, and
     // the next one would find the folders still being asked.
     let answer = tokio::spawn(async move {
         let o = &state.overview;
+        // The settings were changed since.
+        if o.kept.peek().await.flatten().is_some_and(|kept| kept.0 != folders) {
+            o.kept.invalidate().await;
+        }
         let found = o
             .kept
             .get_or_refresh(|| async {
-                match work_out(&state.pool, &state.jobs, &o.asking, target.trim(), watch.trim()).await {
-                    Ok(v) => Some(Arc::new(v)),
+                match work_out(&state.pool, &state.jobs, &o.asked, &folders).await {
+                    Ok(v) => Some(Arc::new((folders, v))),
                     Err(e) => {
                         tracing::error!("DB error on the overview: {}", e);
                         None
@@ -68,7 +91,7 @@ pub(crate) async fn get_overview(State(state): State<ServerState>) -> Response {
         found
     });
     match answer.await {
-        Ok(Some(v)) => Json(&*v).into_response(),
+        Ok(Some(v)) => Json(&v.1).into_response(),
         _ => {
             let error = serde_json::json!({ "error": "database error" });
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
@@ -88,9 +111,8 @@ struct Done {
 async fn work_out(
     pool: &SqlitePool,
     jobs: &JobQueue,
-    asking: &Arc<AtomicBool>,
-    target: &str,
-    watch: &str,
+    asked: &Arc<Asked>,
+    folders: &Folders,
 ) -> Result<serde_json::Value, sqlx::Error> {
     let now = Utc::now();
     // Before the finished ones, so that a job which ends in between is in one
@@ -133,12 +155,12 @@ async fn work_out(
     }));
 
     let q = Questions {
-        target: PathBuf::from(target),
-        watch: PathBuf::from(watch),
+        target: PathBuf::from(&folders.0),
+        watch: PathBuf::from(&folders.1),
         published: done.iter().filter_map(|j| j.output_path.clone()).collect(),
         only_in_bin,
     };
-    let found = ask(asking, DISK_LIMIT, move |found| q.ask(found)).await;
+    let found = ask(asked, folders, DISK_LIMIT, move |found| q.ask(found)).await;
 
     let history = time(oldest.as_deref()).map_or(TimeDelta::zero(), |t| now - t);
     Ok(serde_json::json!({
@@ -169,6 +191,18 @@ struct Found {
     watch: Option<(Space, bool)>,
     published: Option<u64>,
     bin: Option<u64>,
+}
+
+impl Found {
+    /// This, and what is missing of it from an earlier one.
+    /// Not the free space: old numbers there would hide that a disk is gone.
+    fn or(self, last: Found) -> Found {
+        Found {
+            published: self.published.or(last.published),
+            bin: self.bin.or(last.bin),
+            ..self
+        }
+    }
 }
 
 struct Questions {
@@ -211,39 +245,49 @@ impl Questions {
     }
 }
 
-/// What `question` finds within `limit`, on a thread of its own. Nothing while
-/// an earlier one still waits for a folder.
+/// What `question` finds about `folders` within `limit`, on a thread of its own.
+/// There is none while an earlier one still waits for a folder. What is not
+/// known by then is taken from the last thread that came back.
 ///
 /// Not `spawn_blocking`: a runtime that goes away waits for those.
 async fn ask(
-    asking: &Arc<AtomicBool>,
+    asked: &Arc<Asked>,
+    folders: &Folders,
     limit: Duration,
     question: impl FnOnce(&Mutex<Found>) + Send + 'static,
 ) -> Found {
-    struct Asking(Arc<AtomicBool>);
+    struct Asking(Arc<Asked>);
     impl Drop for Asking {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            self.0.asking.store(false, Ordering::SeqCst);
         }
     }
-    if asking.swap(true, Ordering::SeqCst) {
-        return Found::default();
+    let last = {
+        let last = asked.last.lock();
+        let ours = last.as_ref().filter(|l| l.folders == *folders && l.at.elapsed() < LAST_FOR);
+        ours.map(|l| l.found.clone()).unwrap_or_default()
+    };
+    if asked.asking.swap(true, Ordering::SeqCst) {
+        return Found::default().or(last);
     }
-    let until_back = Asking(asking.clone());
+    let until_back = Asking(asked.clone());
     let found = Arc::new(Mutex::new(Found::default()));
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let out = found.clone();
+    let (out, folders) = (found.clone(), folders.clone());
     let thread = std::thread::Builder::new().name("overview".into()).spawn(move || {
         question(&out);
+        let found = out.lock().clone();
+        *until_back.0.last.lock() = Some(Last { folders, at: Instant::now(), found });
         drop(until_back);
         let _ = tx.send(());
     });
     if let Err(e) = thread {
         tracing::warn!("The folders could not be asked for their room: {}", e);
     }
-    let _ = tokio::time::timeout(limit, rx).await;
+    let came_back = matches!(tokio::time::timeout(limit, rx).await, Ok(Ok(())));
     let so_far = found.lock().clone();
-    so_far
+    // One that came back says null where nobody can know, and that holds.
+    if came_back { so_far } else { so_far.or(last) }
 }
 
 // ---------------------------------------------------------------------------
@@ -391,10 +435,11 @@ mod tests {
     #[tokio::test]
     async fn a_folder_that_hangs_costs_one_thread_and_hides_no_answer_before_it() {
         static THREADS: AtomicUsize = AtomicUsize::new(0);
-        let (asking, limit) = (Arc::new(AtomicBool::new(false)), Duration::from_millis(100));
+        let (asked, limit) = (Arc::new(Asked::default()), Duration::from_millis(100));
+        let media = Folders::default();
         let (go, gate) = std::sync::mpsc::channel::<()>();
         let some = Space { free_bytes: 1, total_bytes: 2 };
-        let found = ask(&asking, limit, move |found| {
+        let found = ask(&asked, &media, limit, move |found| {
             THREADS.fetch_add(1, Ordering::SeqCst);
             found.lock().target = Some(some);
             let _ = gate.recv();
@@ -403,7 +448,7 @@ mod tests {
         .await;
         assert_eq!((found.target, found.bin), (Some(some), None));
         for _ in 0..3 {
-            let next = ask(&asking, limit, |_| {
+            let next = ask(&asked, &media, limit, |_| {
                 THREADS.fetch_add(1, Ordering::SeqCst);
             })
             .await;
@@ -412,17 +457,83 @@ mod tests {
         assert_eq!(THREADS.load(Ordering::SeqCst), 1);
         // Back again, and so is the next answer.
         drop(go);
+        came_back(&asked).await;
+        let next = ask(&asked, &media, Duration::from_secs(10), |found| found.lock().bin = Some(7)).await;
+        assert_eq!(next.bin, Some(7));
+        // One that panics does not count as hanging for ever.
+        ask(&asked, &media, Duration::from_secs(10), |_| panic!("expected by this test")).await;
+        assert!(!asked.asking.load(Ordering::SeqCst));
+    }
+
+    async fn came_back(asked: &Asked) {
         for _ in 0..200 {
-            if !asking.load(Ordering::SeqCst) {
-                break;
+            if !asked.asking.load(Ordering::SeqCst) {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let next = ask(&asking, Duration::from_secs(10), |found| found.lock().bin = Some(7)).await;
-        assert_eq!(next.bin, Some(7));
-        // One that panics does not count as hanging for ever.
-        ask(&asking, Duration::from_secs(10), |_| panic!("expected by this test")).await;
-        assert!(!asking.load(Ordering::SeqCst));
+    }
+
+    /// A share that takes longer than the limit for the sizes, every time.
+    #[tokio::test]
+    async fn what_a_late_thread_finds_is_in_the_next_answer_about_the_same_folders() {
+        let (asked, limit) = (Arc::new(Asked::default()), Duration::from_millis(100));
+        let [old, new] = ["D:/old", "D:/new"].map(|target| (target.to_string(), "D:/watch".to_string()));
+        let slow = |folders: &Folders, bytes: u64| {
+            let (go, gate) = std::sync::mpsc::channel::<()>();
+            let (asked, folders) = (asked.clone(), folders.clone());
+            async move {
+                let question = move |found: &Mutex<Found>| {
+                    let _ = gate.recv();
+                    found.lock().published = Some(bytes);
+                    found.lock().bin = Some(bytes);
+                };
+                let found = ask(&asked, &folders, limit, question).await;
+                drop(go);
+                came_back(&asked).await;
+                (found.published, found.bin)
+            }
+        };
+        assert_eq!(slow(&old, 1).await, (None, None), "nothing is known yet");
+        assert_eq!(slow(&old, 2).await, (Some(1), Some(1)));
+        assert_eq!(slow(&new, 3).await, (None, None), "that was the other folder");
+        assert_eq!(slow(&new, 4).await, (Some(3), Some(3)));
+        // One that is back in time and knows nothing is right.
+        let found = ask(&asked, &new, Duration::from_secs(10), |_| {}).await;
+        assert_eq!((found.published, found.bin), (None, None));
+    }
+
+    /// A registry as it was before `work_started_at`.
+    #[tokio::test]
+    async fn jobs_from_before_the_time_of_work_was_kept_still_count() {
+        use crate::jobs::{JobPhase, JobQueue, JobRecord};
+        let root = std::env::temp_dir().join(format!("pt-overview-{}", uuid::Uuid::new_v4()));
+        let file = root.join("jobs.db");
+        let pool = db::init_pool(&file).await.unwrap();
+        let ago = |minutes: i64| Some((Utc::now() - TimeDelta::minutes(minutes)).to_rfc3339());
+        let mut job = JobRecord::new("D:/w/old.mxf", "ProfileA");
+        (job.phase, job.state) = (JobPhase::Completed, JobPhase::Completed.as_v1_state());
+        (job.started_at, job.finished_at) = (ago(90), ago(60));
+        job.duration_ms = 3_600_000;
+        db::insert_durable_job(&pool, &job).await.unwrap();
+        sqlx::query("ALTER TABLE transcode_jobs DROP COLUMN work_started_at").execute(&pool).await.unwrap();
+        assert!(db::insert_durable_job(&pool, &job).await.is_err(), "the column is gone");
+        pool.close().await;
+
+        let pool = db::init_pool(&file).await.unwrap();
+        let old = db::load_all_durable_jobs(&pool).await.unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!((&old[0].started_at, &old[0].work_started_at), (&job.started_at, &None));
+        let jobs = JobQueue::new(tokio::sync::broadcast::channel(1).0, None);
+        let v = work_out(&pool, &jobs, &Arc::default(), &Folders::default()).await.unwrap();
+        let work: i64 = v["hours"].as_array().unwrap().iter().map(|h| h["work_ms"].as_i64().unwrap()).sum();
+        assert!((work - 1_800_000).abs() < 1_000, "from its start: {work}");
+        // And it can be written again.
+        job.work_started_at = ago(80);
+        db::insert_durable_job(&pool, &job).await.unwrap();
+        assert_eq!(db::load_all_durable_jobs(&pool).await.unwrap()[0].work_started_at, job.work_started_at);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A retry keeps `started_at`, and the day it lay there failed is no work.
@@ -453,7 +564,7 @@ mod tests {
 
         let (events, _) = tokio::sync::broadcast::channel(1);
         let jobs = JobQueue::new(events, None);
-        let v = work_out(&pool, &jobs, &Arc::default(), "", "").await.unwrap();
+        let v = work_out(&pool, &jobs, &Arc::default(), &Folders::default()).await.unwrap();
         let work: i64 = v["hours"].as_array().unwrap().iter().map(|h| h["work_ms"].as_i64().unwrap()).sum();
         assert!((0..10_000).contains(&work), "{work}");
         assert!(v["target"].is_null() && v["watch"].is_null() && v["fill"]["bytes"].is_null(), "{v}");
