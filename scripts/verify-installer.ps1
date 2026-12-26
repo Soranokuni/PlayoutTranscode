@@ -101,7 +101,7 @@ try {
     Assert-New
 
     Case "while an encode is running"
-    New-Film "long" 240 "1920x1080"
+    New-Film "long" 120 "1920x1080"
     $encoding = { Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" }
     [void](Wait-For "the encode" $encoding)
     $id = (Get-Svc).ProcessId
@@ -109,9 +109,12 @@ try {
     Is "the service was left alone" (Get-Svc).ProcessId $id
     Is "the encode was running all the time" ([bool](& $encoding)) $true
     Is "exit code with /YES" (Install-Setup "/YES") 0
+    # The service of now has its own: it encodes again, and makes the previews after that.
+    $left = { @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" | Where-Object { $_.ParentProcessId -ne (Get-Svc).ProcessId }).Count }
+    Is "FFmpeg left from the version before" (& $left) 0
     Assert-New
     [void](Wait-For "the film that was interrupted" { Get-Assets | Where-Object { $_.display_name -eq "long" -and $_.status -eq "ready" } } 400)
-    Is "FFmpeg left alone after the end" @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'").Count 0
+    Is "FFmpeg left alone after the end" (& $left) 0
 
     Case "a file is held open"
     $held = [IO.File]::Open("$app\web-ui\dist\index.html", "Open", "Read", "Read")
