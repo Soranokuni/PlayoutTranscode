@@ -545,6 +545,41 @@ and it never holds the token:
 
 ---
 
+## Installing, Upgrading and Removing
+
+`PlayoutTranscode-Setup-<version>-x64.exe` does all three, for 64-bit Windows 10
+and 11. It is made with `scripts\build-installer.ps1` (see
+[Build & Run](#build--run)) and is not published anywhere.
+
+- **Upgrade:** run the new installer. It finds the folder of the service that is
+  there. The new files are written and checked beside the old ones while the old
+  version still works. Only then the service stops, the files change places, and
+  the new version starts. If it does not stop in 90 seconds nothing is changed.
+  If a file is locked, or the new version does not answer in two minutes, the old
+  files go back and the old version starts again. If the PC goes down half way,
+  running the installer again puts it right.
+- **On air:** if FFmpeg is working, or Aether says that it is on air, or Aether or
+  CasparCG runs on the same PC and nothing says that it is *not* on air, the
+  installer asks first. Until the answer is yes, nothing has been stopped. An
+  encode that is interrupted starts again from its beginning.
+- **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
+  administrator:
+  `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
+- **Remove:** from the Windows settings. Settings, database, sidecars and media
+  stay where they are.
+- **Silent:** `/S`, and `/D=<folder>` last, without quotes. Exit codes: `0` done;
+  `10` something would be interrupted, nothing changed (`/YES` goes on); `20` not
+  done, nothing changed; `21` not done, the version before is back; `22` not done,
+  look at `logs\installer.log` in the data directory.
+- It opens no port in the firewall, and the service listens only on this PC until
+  somebody changes `bind_address`.
+
+`scripts\test-installer.ps1` tries all of this without installing anything: it
+runs the real program from a temporary folder, and only the parts that talk to
+Windows are stand-ins. `scripts\verify-installer.ps1` installs for real, in CI.
+
+---
+
 ## Running as a Windows Service
 
 The installer registers the service against the `service-run` subcommand, which
@@ -598,8 +633,10 @@ cargo run --release -- --config config.toml
 rustup target add x86_64-pc-windows-msvc   # once
 .\scripts\build-installer.ps1
 ```
-The result, in `dist\installer`, is for x64 Windows whatever computer builds it,
-and holds everything: the exe with the VC++ runtime inside it, the page, FFmpeg
+The result is `dist\PlayoutTranscode-Setup-<version>-x64.exe`, for x64 Windows
+whatever computer builds it. It needs [NSIS](https://nsis.sourceforge.io) 3. What
+it installs is in `dist\installer`,
+whole: the exe with the VC++ runtime inside it, the page, FFmpeg
 (the build and the SHA-256 that `src/bootstrap.rs` names), the licences of the
 libraries, and `SHA256SUMS.txt`. Anything missing stops the build.
 `.\scripts\check-payload.ps1 <folder>` says if such a folder is whole and all of
