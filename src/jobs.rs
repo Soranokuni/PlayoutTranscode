@@ -262,7 +262,8 @@ pub struct JobRecord {
     #[serde(skip)]
     pub waiting_for_slot: bool,
     /// A person asked for another try, so what the same bytes came to before
-    /// does not count. For one run; never persisted or serialised.
+    /// does not count. Until the job has ended, over a restart too; never
+    /// serialised.
     #[serde(skip)]
     pub look_again: bool,
     /// When the job last stopped waiting. `started_at` is of its first run ever,
@@ -343,6 +344,7 @@ impl JobRecord {
         }
         if next.is_terminal() {
             self.finished_at = Some(now);
+            self.look_again = false;
         }
         Ok(())
     }

@@ -1149,6 +1149,15 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
         tracing::debug!("work_started_at column may already exist: {}", e);
     }
 
+    // A person wants the job done whatever the same bytes came to before. 1.0.0
+    // neither reads nor writes it, and leaves the default in its rows.
+    if let Err(e) = sqlx::query("ALTER TABLE transcode_jobs ADD COLUMN look_again INTEGER NOT NULL DEFAULT 0")
+        .execute(&pool)
+        .await
+    {
+        tracing::debug!("look_again column may already exist: {}", e);
+    }
+
     let _ = sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_transcode_jobs_state_phase ON transcode_jobs(state, phase)",
     )
@@ -3756,6 +3765,7 @@ pub struct DurableJobRow {
     pub current_time_ms: i64,
     pub duration_ms: i64,
     pub work_started_at: Option<String>,
+    pub look_again: bool,
 }
 
 impl DurableJobRow {
@@ -3799,7 +3809,8 @@ impl DurableJobRow {
             current_time_ms: self.current_time_ms,
             duration_ms: self.duration_ms,
             waiting_for_slot: false,
-            look_again: false,
+            // 1.0.0 may have ended the job and left the mark.
+            look_again: self.look_again && !phase.is_terminal(),
             work_started_at: self.work_started_at,
             priority: Default::default(),
         }
@@ -3809,7 +3820,7 @@ impl DurableJobRow {
 /// Upsert one job row through any executor -- the pool, or a transaction.
 ///
 /// Executor-generic so `persist_jobs` can run a whole coalesced batch inside a
-/// single transaction (T2-4) without a second copy of this 32-column statement.
+/// single transaction (T2-4) without a second copy of this 33-column statement.
 async fn upsert_job<'e, E>(executor: E, job: &crate::jobs::JobRecord) -> Result<(), sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -3824,13 +3835,14 @@ where
             duration_secs, error, error_category, stderr_log_json, attempt, max_attempts,
             created_at, started_at, finished_at, fingerprint, request_hash, worker_id,
             leased_until, heartbeat_at, cancel_requested, source_frame_count, current_frame,
-            encode_fps, encode_bitrate, encode_speed, current_time_ms, duration_ms, work_started_at
+            encode_fps, encode_bitrate, encode_speed, current_time_ms, duration_ms, work_started_at,
+            look_again
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
             ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19, ?20, ?21,
             ?22, ?23, ?24, ?25, ?26,
-            ?27, ?28, ?29, ?30, ?31, ?32
+            ?27, ?28, ?29, ?30, ?31, ?32, ?33
         ) ON CONFLICT(id) DO UPDATE SET
             input_path = excluded.input_path,
             output_path = excluded.output_path,
@@ -3861,7 +3873,8 @@ where
             encode_speed = excluded.encode_speed,
             current_time_ms = excluded.current_time_ms,
             duration_ms = excluded.duration_ms,
-            work_started_at = excluded.work_started_at",
+            work_started_at = excluded.work_started_at,
+            look_again = excluded.look_again",
     )
     .bind(&job.id)
     .bind(&job.input_path)
@@ -3895,6 +3908,7 @@ where
     .bind(job.current_time_ms)
     .bind(job.duration_ms)
     .bind(&job.work_started_at)
+    .bind(job.look_again)
     .execute(executor)
     .await?;
 

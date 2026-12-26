@@ -1155,7 +1155,6 @@ fn process_file_inner(
                 job.uuid = uuid;
             }
             job.waiting_for_slot = false;
-            job.look_again = false;
             job.error = Some(msg);
             job.error_category = cat;
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1670,7 +1669,6 @@ fn process_file_inner(
                 Some("Probing".to_string()),
                 |j| {
                     j.waiting_for_slot = false;
-                    j.look_again = false;
                     j.priority = Default::default();
                     j.uuid = Some(uuid);
                     j.fingerprint = Some(fingerprint);
@@ -5968,6 +5966,75 @@ mod tests {
         run(copy.clone());
         assert_eq!(queue.get(&copy.id).unwrap().phase, jobs::JobPhase::Skipped);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Between "again" and the end of the job the computer can go down. The
+    /// next start offers the file like any other, and the old verdict stood.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_by_a_person_is_still_one_after_a_restart() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Down { BeforeItBegins, InTheMiddle, StoppedInTheMiddle }
+        for down in [Down::BeforeItBegins, Down::InTheMiddle, Down::StoppedInTheMiddle] {
+            let (_, pool, cfg, root) = adoption_fixture("restart").await;
+            let start = async || {
+                let queue = jobs::JobQueue::new(tokio::sync::broadcast::channel(16).0, Some(std::sync::Arc::new(pool.clone())));
+                let persister = queue.spawn_persister();
+                db::recover_stale_jobs(&pool).await.unwrap();
+                queue.populate(db::load_durable_jobs_for_queue(&pool, 500).await.unwrap());
+                (queue, persister)
+            };
+            let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
+            std::fs::write(&src, b"not media").unwrap();
+            let hash = fingerprint::compute_full_sha256(&src).unwrap();
+            let bytes = fingerprint::compute_sampled_fingerprint(&src).unwrap();
+            db::insert_processing(&pool, "failed", bytes, Some(&hash), "D:/target/x.mp4", "failed").await.unwrap();
+            sqlx::query("UPDATE media_assets SET status = 'error', mezzanine_ok = 0, duration_ms = 1000, qc_verdict_key = ?1, warnings = '[\"source_probe_failed\"]'")
+                .bind(qc_verdict_key(&hash, &cfg)).execute(&pool).await.unwrap();
+            let none = bootstrap::ToolPaths { ffmpeg: Default::default(), ffprobe: Default::default() };
+            // As the dispatcher does it with a file from the watcher.
+            let offer = |queue: &jobs::JobQueue| {
+                let job = queue.find_pending_by_input_path(&src.to_string_lossy());
+                tokio::task::block_in_place(|| {
+                    process_file_sync(queue, &none, Path::new(&cfg.paths.target_folder), &src, &cfg, &pool, Default::default(), job)
+                });
+            };
+            let saved = async |id: &str, phase: &str| {
+                for _ in 0..200 {
+                    let now: Option<String> = sqlx::query_scalar("SELECT phase FROM transcode_jobs WHERE id = ?1").bind(id).fetch_optional(&pool).await.unwrap();
+                    if now.as_deref() == Some(phase) { return }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                panic!("{down:?}: never saved as {phase}");
+            };
+
+            let (queue, persister) = start().await;
+            offer(&queue);
+            let id = queue.all().remove(0).id;
+            assert_eq!(queue.get(&id).unwrap().phase, jobs::JobPhase::Skipped);
+            queue.requeue_for_retry(&id, "retry").unwrap();
+            if down != Down::BeforeItBegins {
+                queue.update(&id, |j| j.max_attempts = 2);
+                queue.transition(&id, jobs::JobPhase::Probing, None, |_| {}).unwrap();
+                saved(&id, "probing").await;
+            }
+            if down == Down::StoppedInTheMiddle {
+                queue.requeue_interrupted(&id);
+            }
+            saved(&id, if down == Down::InTheMiddle { "probing" } else { "queued" }).await;
+            persister.unwrap().abort();
+
+            let (queue, _persister) = start().await;
+            offer(&queue);
+            let after = queue.get(&id).unwrap();
+            assert_eq!((queue.all().len(), after.phase), (1, jobs::JobPhase::Failed), "{down:?}: {:?}", after.error);
+            saved(&id, "failed").await;
+
+            // One question, one answer: the next start leaves the file alone.
+            let (queue, _persister) = start().await;
+            assert!(!queue.get(&id).unwrap().look_again, "{down:?}");
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Handoff #1: the first offer of a file the operator cancelled asks
