@@ -1041,7 +1041,16 @@ mod tests {
                     assert_eq!(it.kept.is_ok(), *wanted, "{name}: {:?}", it.kept);
                     // Exactly as long as the normal encode, picture and sound.
                     if let Some([copy, normal]) = &it.lengths {
-                        assert_eq!(copy, normal, "{name}");
+                        if *name == "silent.mp4" {
+                            // `-shortest` ends the silence of the encode some
+                            // packets late, how many depends on the threads.
+                            // Ours has to end with the picture all the same.
+                            assert_eq!((&copy[0], copy[1].as_str()), (&normal[0], "audio,0.000000,8.000000,376"));
+                            let late = normal[1].split(',').nth(2).unwrap().parse::<f64>().unwrap() - 8.0;
+                            assert!((0.0..0.5).contains(&late), "{normal:?}");
+                        } else {
+                            assert_eq!(copy, normal, "{name}");
+                        }
                         same_pictures(&tools, &it.src, &dir.join(name), &it.copy, false, true).unwrap();
                         let made = crate::probe::probe_media(&tools, &it.copy).unwrap();
                         assert_eq!(made.field_order, if *name == "inter.mp4" { "tt" } else { "progressive" });
