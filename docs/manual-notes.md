@@ -5,6 +5,14 @@ written from this list.
 
 ## 4.0.0
 
+- **Installer.** One file, `PlayoutTranscode-Setup-<version>-x64.exe`, also over an older version. It
+  asks before it interrupts an encode or while the channel may be on air, copies the database and
+  the settings first (`backups\upgrade-<date>-<time>` in the data folder, the last five), and puts
+  the old version back by itself if the new one does not start. Run it off air: the service is down
+  for some seconds, and an interrupted encode starts again from its beginning.
+- **Back to the version before:** the README has the command. The database stays as it is.
+- **Uninstall** keeps settings and database. It asks if they should go too; the media and their
+  sidecars are never touched.
 - **Upgrade note.** If the service is open to the network (`bind_address` is not `127.0.0.1`,
   `::1` or `localhost`) and there is no valid API token (at least 32 characters, no spaces), it no
   longer starts. The log and the Windows Event Log (Application) say why. Either run

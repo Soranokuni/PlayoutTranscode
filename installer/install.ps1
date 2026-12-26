@@ -8,9 +8,12 @@
     Install     Put the files of -From in place of the ones in -InstallDir.
     Previous    Back to the version before the last upgrade, which is kept in <InstallDir>\previous.
     Uninstall   Remove the service and the program. Settings, database, sidecars and media stay.
+                With -Purge the settings, the database, their backups and the logs go too. Never the
+                media and their sidecars.
 
     An upgrade stops the service, moves the old files aside, moves the new ones in, and starts it.
-    If anything in this goes wrong, also if the new version does not come up, the old files go back
+    In between, with everything closed, the database and the settings are copied to backups\upgrade-<time>
+    in the data folder. If anything in this goes wrong, also if the new version does not come up, the old files go back
     and the old version starts. If the PC goes down half way, the next run puts it right.
 
     The service runs `service-run`, the entry point of the Service Control Manager, and not `run`: that
@@ -28,6 +31,7 @@ param(
     [string]$From = "",
     # Interrupt encodes, and go on while the channel may be on air.
     [switch]$Yes,
+    [switch]$Purge,
     # For a window that asks. What the last question showed is kept in this file, and running again with it
     # is a yes to exactly that: for anything new the answer is 10 once more.
     [string]$Asked = "",
@@ -44,6 +48,7 @@ $ServiceName = "PlayoutTranscode"
 $Account = "NT AUTHORITY\LocalService"
 $ExeName = "PlayoutTranscode.exe"
 $OnlyOne = "Global\PlayoutTranscodeInstaller"
+$KeepBackups = 5
 
 # ---- Windows. The tests put their own in place of these. -----------------------------------------
 
@@ -84,7 +89,7 @@ function Grant-DataDir {
     if ($LASTEXITCODE -ne 0) { Log "icacls returned $LASTEXITCODE. The service may not be able to write to $script:DataDir." }
 }
 # Only the process that listens there can answer for the service.
-function Get-PortOwners { Get-NetTCPConnection -State Listen -LocalPort (Get-Url).Split(":")[-1] -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
+function Get-PortOwners { Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq (Get-Url).Split(":")[-1] } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
 function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
 # ---- Small things --------------------------------------------------------------------------------
@@ -158,7 +163,9 @@ function Get-Url {
 # Of the service, and not of a copy that somebody has opened from another folder on the same port.
 function Get-Health {
     try {
-        if ((Get-Svc).ProcessId -notin @(Get-PortOwners)) { return }
+        # A Windows that cannot say who listens is no reason to turn a good version back.
+        $owners = $null; try { $owners = @(Get-PortOwners) } catch { Log "Windows does not say who listens: $($_.Exception.Message)" }
+        if ($null -ne $owners -and (Get-Svc).ProcessId -notin $owners) { return }
         $r = [Net.WebRequest]::Create("$(Get-Url)/api/health"); $r.Timeout = 3000; $r.Proxy = $null
         $answer = $r.GetResponse()
         try { $h = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd() | ConvertFrom-Json } finally { $answer.Dispose() }
@@ -201,10 +208,19 @@ function Assert-NoOther {
     if ($other) { Stop-With 20 (Say "$($other.Path) was started by hand and is still open (process $($other.Id)). Close it first." "Το $($other.Path) άνοιξε με το χέρι και τρέχει ακόμη (διεργασία $($other.Id)). Κλείσε το πρώτα.") }
 }
 
+function Get-FreeMB($dir) { try { (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($dir))).AvailableFreeSpace / 1MB } catch { [double]::MaxValue } }
 function Assert-Room {
-    $free = try { (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($InstallDir))).AvailableFreeSpace / 1MB } catch { return }
+    $free = Get-FreeMB $InstallDir
     if ($free -lt $NeedMB) { Stop-With 20 (Say "The disk of $InstallDir has $([int]$free) MB free, and $NeedMB are needed. Nothing was changed." "Ο δίσκος του $InstallDir έχει $([int]$free) MB ελεύθερα, και χρειάζονται $NeedMB. Δεν άλλαξε τίποτα.") }
 }
+
+# Before the service stops. The copy itself is made after that, and there it counts again.
+function Assert-RoomForCopy {
+    $need = 20 + (Get-DbFiles | ForEach-Object { (Get-Item -LiteralPath $_ -Force).Length } | Measure-Object -Sum).Sum / 1MB
+    $free = Get-FreeMB $script:DataDir
+    if ($free -lt $need) { Stop-With 20 (Say "The disk of $script:DataDir has $([int]$free) MB free, and the copy of the database needs $([int]$need). Nothing was changed." "Ο δίσκος του $script:DataDir έχει $([int]$free) MB ελεύθερα, και το αντίγραφο της βάσης χρειάζεται $([int]$need). Δεν άλλαξε τίποτα.") }
+}
+function Get-DbFiles { "media_assets.db", "media_assets.db-wal", "media_assets.db-shm" | ForEach-Object { Join-Path $script:DataDir $_ } | Where-Object { Test-Any $_ } }
 
 # ---- Stop and start ------------------------------------------------------------------------------
 
@@ -224,7 +240,7 @@ function Stop-AndWait {
     }
 }
 function Get-PortNote {
-    $id = Get-PortOwners | Where-Object { $_ -ne (Get-Svc).ProcessId } | Select-Object -First 1
+    $id = try { Get-PortOwners | Where-Object { $_ -ne (Get-Svc).ProcessId } | Select-Object -First 1 } catch { }
     if ($id) { ". Port $((Get-Url).Split(":")[-1]) is taken by $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name) (process $id)" }
 }
 # Returns why not, or nothing.
@@ -354,6 +370,61 @@ function Set-Links([bool]$new) {
     }
 }
 
+# ---- The data ------------------------------------------------------------------------------------
+
+# With the service stopped. What the database has not taken in yet is in its -wal. The settings go
+# without their secrets: a copy is easier to come by than the original, and nobody remembers it.
+# The daily backups of the service are in the same folder, and it counts and deletes only its own.
+function Backup-Data {
+    $files = @(Get-DbFiles | Split-Path -Leaf)
+    if (-not $files -and -not (Test-Any $script:ConfigPath)) { return }
+    $all = Join-Path $script:DataDir "backups"
+    while (Test-Any ($to = Join-Path $all "upgrade-$(Get-Date -Format yyyyMMdd-HHmmss)")) { Start-Sleep -Milliseconds 200 }
+    try {
+        New-Item -ItemType Directory -Force $all | Out-Null
+        Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*.part" | ForEach-Object { Remove-Tree $_.FullName }
+        New-Item -ItemType Directory "$to.part" | Out-Null
+        foreach ($name in $files) {
+            Copy-Any (Join-Path $script:DataDir $name) (Join-Path "$to.part" $name)
+            if ((Get-FileHash -LiteralPath (Join-Path $script:DataDir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path "$to.part" $name)).Hash) { throw "$name is not the same in the copy" }
+        }
+        if (Test-Any $script:ConfigPath) {
+            $lines = [IO.File]::ReadAllLines($script:ConfigPath) | ForEach-Object { $_ -replace '^(\s*[\w.\-"'']*(?:token|password|secret|credential|api_?key)[\w.\-"'']*\s*=).*$', '$1 ""  # not copied' }
+            [IO.File]::WriteAllLines((Join-Path "$to.part" "config.toml"), [string[]]@($lines), (New-Object Text.UTF8Encoding $false))
+        }
+        Move-Any "$to.part" $to
+    } catch {
+        $why = $_.Exception.Message
+        try { Remove-Tree "$to.part" } catch { }
+        throw (Say "The database could not be copied first, so nothing was upgraded. Is the disk full? ($why)" "Δεν έγινε πρώτα αντίγραφο της βάσης, οπότε δεν έγινε αναβάθμιση. Μήπως γέμισε ο δίσκος; ($why)")
+    }
+    Log "The database and the settings, as they were, are in $to"
+    Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*" | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}$' } | Sort-Object Name -Descending | Select-Object -Skip $KeepBackups |
+        ForEach-Object { try { Remove-Tree $_.FullName } catch { Log "An old copy stays: $_" } }
+}
+function Copy-Any($from, $to) { [IO.File]::Copy($from, $to) }
+
+# Only what the service itself makes, by name. Somebody may have put the media in here too.
+function Remove-Data {
+    $gone = @{
+        "." = "config.toml", "config.toml.tmp", "media_assets.db", "media_assets.db-wal", "media_assets.db-shm", "toolchain-hashes.json", "hardware-test.json", "playout-transcode.lock"
+        "backups" = "media_assets-*.db", "pre-migration-*.db", ".pre-migration-*.tmp"
+        "logs" = "*.log", "*.????-??-??"
+        "previews" = "*.thumb.jpg", "*.film.jpg", "*.wave.json", "*.tmp"
+        "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe"
+    }
+    if (Test-Any $script:ConfigPath) { Remove-Item -LiteralPath $script:ConfigPath -Force }
+    $script:LogFile = ""
+    foreach ($sub in $gone.Keys) {
+        $dir = [IO.Path]::GetFullPath((Join-Path $script:DataDir $sub))
+        if (-not (Test-Any $dir)) { continue }
+        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $f = $_.Name; $gone[$sub] | Where-Object { $f -like $_ } } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        if ($sub -eq "backups") { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}(\.part)?$' } | ForEach-Object { Remove-Tree $_.FullName } }
+        if ($sub -ne "." -and -not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir }
+    }
+    if ((Test-Any $script:DataDir) -and -not (Get-ChildItem -LiteralPath $script:DataDir -Force)) { Remove-Item -LiteralPath $script:DataDir }
+}
+
 # ---- The actions ---------------------------------------------------------------------------------
 
 function Assert-From($from) {
@@ -376,6 +447,7 @@ function Install-It($from) {
         Clear-Old
         if (Test-Any (& $OldDir)) { Stop-With 20 (Say "$(& $OldDir) could not be put away. Is something in it or in `"previous`" open? Nothing was changed." "Το $(& $OldDir) δεν μπόρεσε να μετακινηθεί. Μήπως κάτι μέσα του ή μέσα στο `"previous`" είναι ανοιχτό; Δεν άλλαξε τίποτα.") }
         Assert-From $from
+        Assert-RoomForCopy
     }
 
     if ($ran) {
@@ -389,6 +461,8 @@ function Install-It($from) {
     $made = $false; $moved = $false
     try {
         if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch; Assert-From $from }
+        # Also without a service: data of an earlier installation is taken over just the same.
+        Backup-Data
         if ($from) { Log "Changing the files"; $moved = $true; Switch-Files $from }
         $path = Get-ServicePath
         if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
@@ -462,6 +536,10 @@ function Uninstall-It {
     }
     foreach ($d in ".old", ".new", "previous") { Remove-Tree (Join-Path $InstallDir $d) }
     Log "Removed"
+    if ($Purge) {
+        Remove-Data
+        return (Say "PlayoutTranscode was removed, with its settings and its database. The media and their sidecars are where they were." "Το PlayoutTranscode αφαιρέθηκε, μαζί με τις ρυθμίσεις και τη βάση του. Τα media και τα sidecars τους είναι εκεί που ήταν.")
+    }
     Say "PlayoutTranscode was removed. The settings and the database are still in $script:DataDir, and the media where they were." "Το PlayoutTranscode αφαιρέθηκε. Οι ρυθμίσεις και η βάση είναι ακόμη στο $script:DataDir, και τα media εκεί που ήταν."
 }
 

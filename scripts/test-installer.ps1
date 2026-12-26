@@ -79,8 +79,8 @@ function Is($what, $got, $want) {
     if ("$got" -ceq "$want") { $script:passed++ } else { $script:failed += "${case}: $what is '$got' and not '$want'. The last thing it said: $Text"; Out-Host -InputObject "   FAIL  $($failed[-1])" }
 }
 function Case($name) { $script:case = $name; Out-Host -InputObject "== $name" }
-function Run($what, $from = "", [switch]$Yes) {
-    $script:Action = $what; $script:From = $from; $script:Yes = $Yes
+function Run($what, $from = "", [switch]$Yes, [switch]$Purge) {
+    $script:Action = $what; $script:From = $from; $script:Yes = $Yes; $script:Purge = $Purge
     $script:InstallDir = $app
     Invoke-Action
 }
@@ -152,6 +152,14 @@ try {
     Is "a file of somebody else" (Test-Path -LiteralPath "$app\notes of a person.txt") $true
     Is "a deleted shortcut" (Test-Path -LiteralPath "$root\desktop\PlayoutTranscode.url") $false
 
+    $copy = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name -Descending)
+    # The first is of the settings that were there before the first installation.
+    Is "copies of the data" $copy.Count 2
+    Is "the database in the copy" ((Get-Item -LiteralPath "$($copy[0].FullName)\media_assets.db").Length -gt 10000) $true
+    $settings = [IO.File]::ReadAllText("$($copy[0].FullName)\config.toml")
+    Is "the settings in the copy" ($settings.Contains("web_port = $Port") -and $settings.Contains('api_token = ""')) $true
+    Is "the token in the copy" $settings.Contains("not-to-be-seen") $false
+
     Case "back to the version before, and forth"
     Is "exit code" (Run "Previous") 0
     Assert-Up "a"
@@ -200,6 +208,13 @@ try {
     $others = @()
     Assert-Up "c"
 
+    $realOwners = ${function:Get-PortOwners}
+    function Get-PortOwners { throw "the query failed" }
+    Is "Windows does not say who listens" (Get-Health).service "PlayoutTranscode"
+    function Get-PortOwners { }
+    Is "nobody listens" ($null -eq (Get-Health)) $true
+    ${function:Get-PortOwners} = $realOwners
+
     Case "the service had just crashed"
     $fake.Process.Kill(); $fake.Process.WaitForExit(); $fake.Crashed = $true
     Is "exit code" (Run "Install" (New-Version "e")) 0
@@ -208,8 +223,15 @@ try {
 
     Case "the service was stopped"
     Send-SvcStop
+    foreach ($day in 1..7) { New-Item -ItemType Directory "$data\backups\upgrade-2020010$day-120000" | Out-Null }
+    New-Item -ItemType Directory "$data\backups\upgrade-20200109-120000.part", "$data\backups\of a person" | Out-Null
+    Set-Content -LiteralPath "$data\backups\media_assets-2020-01-01.db" "x"
     Is "exit code" (Run "Install" (New-Version "f")) 0
     Is "still stopped" (Get-Svc).State "Stopped"
+    $copies = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name | ForEach-Object { $_.Name })
+    Is "copies that are kept" $copies.Count 5
+    Is "the new one is one of them" ($copies[-1] -gt "upgrade-2026") $true
+    Is "what is not of the installer" ((Test-Path -LiteralPath "$data\backups\of a person") -and (Test-Path -LiteralPath "$data\backups\media_assets-2020-01-01.db")) $true
     Is "the version on disk" (Get-Parts $app) "f"
 
     Case "a service that was made in another way"
@@ -229,6 +251,19 @@ try {
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
     Is "settings and database" (Get-Data) $was
     Is "shortcuts" @(Get-ChildItem -LiteralPath "$root\desktop", "$root\menu").Count 0
+
+    Case "again over the same data, and removed with it"
+    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews" | Out-Null
+    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json") { Set-Content -LiteralPath $f "x" }
+    $log = [IO.File]::ReadAllText("$data\logs\installer.log")
+    function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
+    Is "exit code" (Run "Install" (New-Version "h")) 0
+    ${function:Read-Places} = $realPlaces
+    Is "settings and database" (Get-Data) $was
+    Is "exit code" (Run "Uninstall" -Purge) 0
+    Is "what is left" ((Get-ChildItem -LiteralPath $data -Recurse -File | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object) -join " ") "bin.txt film.mp4 logs\notes.txt media\film.mp4 media\sidecars\film.uuid.json"
+    New-Item -ItemType Directory -Force "$data\logs" | Out-Null
+    [IO.File]::WriteAllText("$data\logs\installer.log", $log)
 
     } elseif ($Part -eq 2) {
     Is "exit code" (Run "Install" (New-Version "b")) 0
@@ -258,6 +293,19 @@ try {
     Is "exit code" (Run "Install" $d) 20
     Is "the same program still runs" $fake.Process.Id $id
     Assert-Up "c"
+
+    Case "no room for the copy of the data"
+    $realCopy = ${function:Copy-Any}
+    function Copy-Any($from, $to) { [IO.File]::WriteAllText($to, "half"); throw "There is not enough space on the disk." }
+    Is "exit code" (Run "Install" (New-Version "d")) 21
+    ${function:Copy-Any} = $realCopy
+    $realFree = ${function:Get-FreeMB}; $id = $fake.Process.Id
+    function Get-FreeMB { 15 }
+    Is "no room for the copy, exit code" (Run "Install" (New-Version "z")) 20
+    ${function:Get-FreeMB} = $realFree
+    Is "the same program still runs" $fake.Process.Id $id
+    Assert-Up "c"
+    Is "half copies" @(Get-ChildItem -LiteralPath "$data\backups" -Filter "*.part").Count 0
 
     Case "the new version does not start"
     Is "ends at once, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 21
