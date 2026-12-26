@@ -42,7 +42,7 @@ function Install-Setup([string[]]$with) {
 }
 # The uninstaller goes on in a copy of itself, and its own process ends at once.
 function Remove-Setup($dir, [string[]]$with) {
-    $p = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList (@("/S") + $with + "_?=$dir") -PassThru -Wait
+    $p = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList (@("/S") + @($with | Where-Object { $_ }) + "_?=$dir") -PassThru -Wait
     $p.ExitCode
 }
 function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='$name'" }

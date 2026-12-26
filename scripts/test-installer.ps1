@@ -256,9 +256,13 @@ try {
     Case "removed"
     Set-Content -LiteralPath "$app\web-ui\notes.txt" "x"
     $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
+    $MoveTries = 4
     Is "with a file held open, exit code" (Run "Uninstall") 22
-    $held.Dispose()
+    $MoveTries = 30
+    # Let go while it waits, as a scanner of viruses does.
+    function Start-Sleep { $held.Dispose() }
     Is "exit code" (Run "Uninstall") 0
+    Remove-Item function:Start-Sleep
     Is "the service" ($null -eq $fake) $true
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
     Is "settings and database" (Get-Data) $was

@@ -103,7 +103,12 @@ function Log($text) {
 }
 function Stop-With([int]$code, $text) { $e = New-Object Exception $text; $e.Data["code"] = $code; throw $e }
 function Test-Any($path) { Test-Path -LiteralPath $path }
-function Remove-Tree($path) { if (Test-Any $path) { Remove-Item -LiteralPath $path -Recurse -Force } }
+# A folder or a file.
+function Remove-Tree($path) {
+    for ($try = 1; Test-Any $path; $try++) {
+        try { Remove-Item -LiteralPath $path -Recurse -Force; return } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+}
 # A scanner of viruses opens what has just been written, for a moment.
 function Move-Any($from, $to, $aside) {
     for ($try = 1; ; $try++) {
@@ -429,17 +434,17 @@ function Remove-Data {
     for ($try = 1; Test-Any $db; $try++) {
         try { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose(); break } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 }
     }
-    if (Test-Any $script:ConfigPath) { Remove-Item -LiteralPath $script:ConfigPath -Force }
+    Remove-Tree $script:ConfigPath
     # What the page of the settings has kept of it, with the token.
     $dir = Split-Path $script:ConfigPath
-    if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force } }
+    if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-Tree $_.FullName } }
     Remove-Tree (Join-Path $script:DataDir "hardware-test.tmp.d")
     Get-Item -Path "$([WildcardPattern]::Escape((Join-Path $script:DataDir "bin")))\.staging-*" -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Tree $_.FullName }
     $script:LogFile = ""
     foreach ($sub in $gone.Keys) {
         $dir = [IO.Path]::GetFullPath((Join-Path $script:DataDir $sub))
         if (-not (Test-Any $dir)) { continue }
-        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $f = $_.Name; $gone[$sub] | Where-Object { $f -like $_ } } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $f = $_.Name; $gone[$sub] | Where-Object { $f -like $_ } } | ForEach-Object { Remove-Tree $_.FullName }
         if ($sub -eq "backups") { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}(\.part)?$' } | ForEach-Object { Remove-Tree $_.FullName } }
         if ($sub -ne "." -and -not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir }
     }
@@ -551,8 +556,7 @@ function Uninstall-It {
     $dirs = New-Object System.Collections.Generic.HashSet[string]
     $script:Changed = $true
     foreach ($name in $names) {
-        $file = Join-Path $InstallDir $name
-        if (Test-Any $file) { Remove-Item -LiteralPath $file -Force }
+        Remove-Tree (Join-Path $InstallDir $name)
         for ($d = Split-Path $name; $d; $d = Split-Path $d) { [void]$dirs.Add($d) }
     }
     foreach ($d in $dirs | Sort-Object Length -Descending) {
