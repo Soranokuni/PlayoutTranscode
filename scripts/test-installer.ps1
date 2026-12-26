@@ -285,14 +285,18 @@ try {
     Is "the same program still runs" $fake.Process.Id $id
     Is "the files of the data" @(Get-ChildItem -LiteralPath $data -Recurse -File).Count $all
 
-    $path = $fake.Path; $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"C:\.`""
+    # A disk that is not there: if this were not refused, nothing could be lost.
+    $free = 68..90 | ForEach-Object { [string][char]$_ } | Where-Object { -not (Test-Path "$_`:\") } | Select-Object -Last 1
+    $path = $fake.Path; $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"$free`:\.`""
     Is "data in the root of a disk, exit code" (Run "Uninstall" -Purge) 20
     Is "the same program still runs" $fake.Process.Id $id
     $fake.Path = $path
 
     $realRemove = ${function:Remove-Svc}
     function Remove-Svc { & $realRemove; $script:held = [IO.File]::Open("$data\media_assets.db", "Open", "Read", "ReadWrite") }
+    $MoveTries = 4
     Is "with the database open, exit code" (Run "Uninstall" -Purge) 22
+    $MoveTries = 30
     ${function:Remove-Svc} = $realRemove
     Is "said where" $Text.Contains($data) $true
     Is "settings and database" (Get-Data) $was

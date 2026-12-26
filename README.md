@@ -549,7 +549,8 @@ and it never holds the token:
 
 `PlayoutTranscode-Setup-<version>-x64.exe` does all three, for 64-bit Windows 10
 and 11. It is made with `scripts\build-installer.ps1` (see
-[Build & Run](#build--run)) and is not published anywhere.
+[Build & Run](#build--run)) and is not published anywhere. It is the only
+installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported.
 
 - **Upgrade:** run the new installer. It finds the folder of the service that is
   there. The new files are written and checked beside the old ones while the old

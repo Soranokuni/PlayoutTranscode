@@ -410,7 +410,7 @@ function Backup-Data {
     }
     Log "The database and the settings, as they were, are in $to"
     # Never the one of now, which is not the last by name when the clock was ahead before.
-    Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*" | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}$' -and $_.FullName -ne $to } | Sort-Object Name -Descending | Select-Object -Skip ($KeepBackups - 1) |
+    Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*" | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}$' -and $_.Name -ne (Split-Path $to -Leaf) } | Sort-Object Name -Descending | Select-Object -Skip ($KeepBackups - 1) |
         ForEach-Object { try { Remove-Tree $_.FullName } catch { Log "An old copy stays: $_" } }
 }
 function Copy-Any($from, $to) { [IO.File]::Copy($from, $to) }
@@ -426,7 +426,9 @@ function Remove-Data {
     }
     $db = Join-Path $script:DataDir "media_assets.db"
     # Throws while anything has it open, and then nothing of it is deleted.
-    if (Test-Any $db) { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose() }
+    for ($try = 1; Test-Any $db; $try++) {
+        try { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose(); break } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 }
+    }
     if (Test-Any $script:ConfigPath) { Remove-Item -LiteralPath $script:ConfigPath -Force }
     # What the page of the settings has kept of it, with the token.
     $dir = Split-Path $script:ConfigPath

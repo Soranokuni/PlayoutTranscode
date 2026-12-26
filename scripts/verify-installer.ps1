@@ -82,6 +82,7 @@ try {
     # In PowerShell 7: Windows PowerShell loses the quotes of its service line, and sc.exe refuses it (1639).
     & pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" | Out-Host
     [void](Wait-For "1.0.0" { (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version -eq "1.0.0" })
+    Is "its service line" (Get-Svc).PathName "`"$app\$name.exe`" service-run --data-dir `"$data`" --config `"$data\config.toml`""
     New-Film "film" 8 "640x360"
     $film = Wait-For "the film" { Get-Assets | Where-Object { $_.display_name -eq "film" -and $_.status -eq "ready" } } 180
     [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1000; trim_out_ms = 5000 })
