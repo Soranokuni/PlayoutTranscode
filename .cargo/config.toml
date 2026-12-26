@@ -1,0 +1,5 @@
+# The VC++ runtime goes into the exe, so a clean PC needs nothing installed
+# beside it. Only for x64, the target of the broadcast PCs. In this file and
+# not in the build script, so that the tests in CI run what is shipped.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

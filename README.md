@@ -582,7 +582,7 @@ before a release.
 ## Build & Run
 
 ### 1. Build from Source
-Ensure Rust toolchain `1.77.2+` is installed:
+With [rustup](https://rustup.rs); the version is pinned in `rust-toolchain.toml`:
 ```powershell
 cargo check
 cargo build --release
@@ -593,7 +593,20 @@ cargo build --release
 cargo run --release -- --config config.toml
 ```
 
-### 3. Run Automated Contract Tests
+### 3. Build What Is Installed on a PC
+```powershell
+rustup target add x86_64-pc-windows-msvc   # once
+.\scripts\build-installer.ps1
+```
+The result, in `dist\installer`, is for x64 Windows whatever computer builds it,
+and holds everything: the exe with the VC++ runtime inside it, the page, FFmpeg
+(the build and the SHA-256 that `src/bootstrap.rs` names), the licences of the
+libraries, and `SHA256SUMS.txt`. Anything missing stops the build.
+`.\scripts\check-payload.ps1 <folder>` says if such a folder is whole and all of
+it x64. The debug symbols go to `dist\symbols`: keep them, they are what a crash
+report is read with.
+
+### 4. Run Automated Contract Tests
 Verify contract boundary invariants against PlayOutVue:
 ```powershell
 cargo test
