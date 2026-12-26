@@ -400,8 +400,10 @@ function Backup-Data {
         New-Item -ItemType Directory -Force $all | Out-Null
         Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*.part" | ForEach-Object { Remove-Tree $_.FullName }
         New-Item -ItemType Directory "$to.part" | Out-Null
+        foreach ($name in $files) { Copy-Any (Join-Path $script:DataDir $name) (Join-Path "$to.part" $name) }
+        # After the last one is copied: they belong together, and one alone can be right and of another moment.
+        if ("$(Get-DbFiles | Split-Path -Leaf)" -ne "$files") { throw "the database is in use" }
         foreach ($name in $files) {
-            Copy-Any (Join-Path $script:DataDir $name) (Join-Path "$to.part" $name)
             if ((Get-FileHash -LiteralPath (Join-Path $script:DataDir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path "$to.part" $name)).Hash) { throw "$name is not the same in the copy" }
         }
         if (Test-Any $script:ConfigPath) {
