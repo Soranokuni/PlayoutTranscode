@@ -266,7 +266,7 @@ jobs:
         run: .\scripts\build-installer.ps1 -FfmpegCache ffmpeg-zip
 
       # 1.0.0, which the stations have. Built once, from its tag.
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: baseline
         with:
           path: baseline-1.0.0
@@ -296,6 +296,12 @@ jobs:
           Copy-Item baseline-source/target/release/PlayoutTranscode.exe baseline-1.0.0
           Copy-Item baseline-source/web-ui/dist baseline-1.0.0/web-ui/dist -Recurse
           Set-Content baseline-1.0.0/install.ps1 $script -Encoding UTF8
+      # Here, and not at the end: a check that fails must not cost this build again.
+      - uses: actions/cache/save@v6
+        if: steps.baseline.outputs.cache-hit != 'true'
+        with:
+          path: baseline-1.0.0
+          key: baseline-1.0.0
 
       - name: scripts/test-installer.ps1
         shell: powershell

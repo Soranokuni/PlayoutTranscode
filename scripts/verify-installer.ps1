@@ -79,7 +79,8 @@ try {
     New-Item -ItemType Directory "$app\Requirements\ffmpeg\bin" -Force | Out-Null
     Copy-Item "$Ffmpeg\ff*.exe" "$app\Requirements\ffmpeg\bin"
     [IO.File]::WriteAllText("$data\config.toml", "initialized = true`r`n[server]`r`nweb_port = 4353`r`n[paths]`r`nwatch_folder = '$media\watch'`r`ntarget_folder = '$media\target'`r`n[ingestion]`r`nsettle_secs = 1`r`npoll_secs = 2`r`n")
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" | Out-Host
+    # In PowerShell 7: Windows PowerShell loses the quotes of its service line, and sc.exe refuses it (1639).
+    & pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" | Out-Host
     [void](Wait-For "1.0.0" { (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version -eq "1.0.0" })
     New-Film "film" 8 "640x360"
     $film = Wait-For "the film" { Get-Assets | Where-Object { $_.display_name -eq "film" -and $_.status -eq "ready" } } 180
