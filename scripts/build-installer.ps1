@@ -1,190 +1,96 @@
+<#
+.SYNOPSIS
+    Put together everything that is installed on a broadcast PC, for x64 Windows.
+
+.DESCRIPTION
+    The result is x64 on whatever computer it is built. Versions come from the lock files and from
+    `src/bootstrap.rs`, never from "the latest". Whatever is missing stops the build.
+
+    dist\installer   what goes to the PC, with SHA256SUMS.txt
+    dist\symbols     the .pdb of the same build, to read a crash report with. Not shipped.
+
+    Nothing is uploaded. The repository is public: the result stays on this computer.
+
+.PARAMETER SignCommand
+    Off. For the day there is a certificate: a command line in which {0} is the file to sign.
+
+.PARAMETER FfmpegCache
+    Where the archive of FFmpeg stays between builds.
+#>
+[CmdletBinding()]
 param(
-    # Printed only. Empty means the version in Cargo.toml.
-    [string]$Version = "",
-    [string]$OutputDir = "$PSScriptRoot\..\dist\installer"
+    [string]$SignCommand = "",
+    [string]$FfmpegCache = (Join-Path ([IO.Path]::GetTempPath()) "playout-transcode-ffmpeg")
 )
 
 $ErrorActionPreference = "Stop"
-Set-Location -LiteralPath (Join-Path $PSScriptRoot "..")
+$ProgressPreference = "SilentlyContinue"
+$target = "x86_64-pc-windows-msvc"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+$out = Join-Path $root "dist\installer"
+$symbols = Join-Path $root "dist\symbols"
 
-if (-not $Version) {
-    $Version = [regex]::Match((Get-Content -LiteralPath "Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+function Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
+function Invoke-Tool($what, [scriptblock]$run) {
+    & $run
+    if ($LASTEXITCODE -ne 0) { throw "$what failed with exit code $LASTEXITCODE" }
+}
+function Write-Text($file, $text) { [IO.File]::WriteAllText($file, ($text -replace "`r?`n", "`r`n"), (New-Object Text.UTF8Encoding $false)) }
+
+Step "Looking for the tools"
+$version = [regex]::Match([IO.File]::ReadAllText("$root\Cargo.toml"), '(?m)^version = "([^"]+)"').Groups[1].Value
+if (-not $version) { throw "No version in Cargo.toml" }
+$tools = @{ cargo = "https://rustup.rs"; rustup = "https://rustup.rs"; npm = "https://nodejs.org"; git = "https://git-scm.com" }
+foreach ($tool in $tools.Keys) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not installed ($($tools[$tool]))" }
+}
+if ((& rustup target list --installed) -notcontains $target) {
+    throw "Rust cannot build for x64 Windows here yet. Run in this folder: rustup target add $target"
+}
+$commit = & git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "This is not a git checkout, so nobody could say later what was built" }
+if (& git status --porcelain --untracked-files=no) { $commit += " with local changes"; Write-Warning "There are local changes: build-info.txt will say so" }
+Write-Host "PlayoutTranscode $version, $commit"
+
+foreach ($dir in $out, $symbols) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory $dir | Out-Null
 }
 
-Write-Host "=== PlayoutTranscode Installer Build ===" -ForegroundColor Cyan
-Write-Host "Version: $Version"
-Write-Host "Output:  $OutputDir"
+Step "FFmpeg"
+& "$PSScriptRoot\get-ffmpeg.ps1" -To "$out\Requirements\ffmpeg" -Cache $FfmpegCache
 
-# Clean output
-if (Test-Path -LiteralPath $OutputDir) { Remove-Item -LiteralPath $OutputDir -Recurse -Force }
-New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-New-Item -ItemType Directory -Path "$OutputDir\web-ui\dist" -Force | Out-Null
-New-Item -ItemType Directory -Path "$OutputDir\Requirements\ffmpeg\bin" -Force | Out-Null
-
-# Download FFmpeg
-$ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-$ffmpegZip = "$env:TEMP\ffmpeg-essentials.zip"
-Write-Host "[1/5] Downloading FFmpeg essentials..." -ForegroundColor Yellow
-Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegZip -UseBasicParsing
-
-Write-Host "[2/5] Extracting FFmpeg..." -ForegroundColor Yellow
-$extractDir = "$env:TEMP\ffmpeg-extract"
-if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
-Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $extractDir -Force
-$ffmpegBin = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" -File | Select-Object -First 1
-if (-not $ffmpegBin) { throw "FFmpeg binary not found in extracted archive" }
-$ffmpegBinDir = $ffmpegBin.Directory
-Copy-Item -Path "$ffmpegBinDir\ffmpeg.exe" -Destination "$OutputDir\Requirements\ffmpeg\bin\" -Force
-Copy-Item -Path "$ffmpegBinDir\ffprobe.exe" -Destination "$OutputDir\Requirements\ffmpeg\bin\" -Force
-Copy-Item -Path "$ffmpegBinDir\ffplay.exe" -Destination "$OutputDir\Requirements\ffmpeg\bin\" -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $ffmpegZip -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
-
-# Build Rust
-Write-Host "[3/5] Building Rust release binary..." -ForegroundColor Yellow
-cargo build --release
-Copy-Item -Path "target\release\PlayoutTranscode.exe" -Destination "$OutputDir\" -Force
-
-# Debug symbols, kept OUT of the installer payload (T3-6).
-#
-# The release profile no longer strips, so a panic backtrace names functions
-# instead of hex addresses -- but only if the matching .pdb is available when
-# someone reads it, months later. It goes beside the installer rather than
-# inside it: the shipped payload stays the same size, and the symbols are
-# archived with the build so a crash report from it can still be symbolised.
-$symbolDir = Join-Path (Split-Path -Parent $OutputDir) "symbols"
-New-Item -ItemType Directory -Path $symbolDir -Force | Out-Null
-$pdb = "target\release\PlayoutTranscode.pdb"
-if (Test-Path -LiteralPath $pdb) {
-    Copy-Item -LiteralPath $pdb -Destination $symbolDir -Force
-    Write-Host "Symbols archived to $symbolDir (not shipped in the installer)" -ForegroundColor Green
-} else {
-    Write-Warning "No PDB at $pdb - a crash report from this build will not symbolise."
-}
-
-# Build Vue SPA
-Write-Host "[4/5] Building Vue SPA..." -ForegroundColor Yellow
-Push-Location "web-ui"
+Step "The page"
+Push-Location web-ui
 try {
-    npm install --silent
-    npm run build
-    Copy-Item -Path "dist\*" -Destination "$OutputDir\web-ui\dist\" -Recurse -Force
-} finally {
-    Pop-Location
+    Invoke-Tool "npm ci" { npm ci --no-audit --no-fund }
+    if (Test-Path -LiteralPath dist) { Remove-Item -LiteralPath dist -Recurse -Force }
+    Invoke-Tool "The build of the page" { npm run build }
+} finally { Pop-Location }
+New-Item -ItemType Directory "$out\web-ui" | Out-Null
+Copy-Item -LiteralPath web-ui\dist "$out\web-ui\dist" -Recurse
+
+Step "The service, for x64"
+Invoke-Tool "cargo build" { cargo build --release --locked --target $target }
+Copy-Item -LiteralPath "target\$target\release\PlayoutTranscode.exe" $out
+Copy-Item -LiteralPath "target\$target\release\PlayoutTranscode.pdb" $symbols
+if ($SignCommand) { Invoke-Tool "Signing" { cmd.exe /d /c ($SignCommand -f "`"$out\PlayoutTranscode.exe`"") } }
+
+Step "What goes beside it"
+foreach ($file in "installer\install.ps1", "LICENSE") { Write-Text "$out\$(Split-Path -Leaf $file)" ([IO.File]::ReadAllText("$root\$file")) }
+# The example is the one in README.md, which a test holds to the real settings. It is only for
+# reading: the service writes its own config.toml if there is none.
+$example = [regex]::Match([IO.File]::ReadAllText("$root\README.md"), '(?s)```toml\r?\n(.*?)```')
+if (-not $example.Success) { throw "README.md has no block with the settings" }
+Write-Text "$out\config.toml.example" $example.Groups[1].Value
+& "$PSScriptRoot\collect-licenses.ps1" -To "$out\THIRD-PARTY-LICENSES.txt"
+Write-Text "$out\build-info.txt" "PlayoutTranscode $version`ncommit $commit`ntarget $target`n$(& rustc --version)`n"
+
+Step "Checking it"
+$sums = foreach ($f in Get-ChildItem -LiteralPath $out -Recurse -File | Sort-Object FullName) {
+    "{0}  {1}" -f (Get-FileHash -LiteralPath $f.FullName).Hash.ToLowerInvariant(), $f.FullName.Substring($out.Length + 1)
 }
-
-# Copy example config
-Copy-Item -Path "config.toml" -Destination "$OutputDir\config.toml.example" -Force -ErrorAction SilentlyContinue
-
-# Copy post-install script
-#
-# T2-1: the service is registered against `service-run`, the Service Control
-# Manager entry point, not `run`. `run` is a plain console program: the SCM
-# waits for a status report that never arrives and fails the start with
-# error 1053 after 30 s, which is why "Install as Windows Service" never
-# produced a working service (F-11).
-#
-# It runs as NT AUTHORITY\LocalService, not LocalSystem: the service needs
-# filesystem access to the media folders and nothing else, and LocalSystem
-# hands a compromised FFmpeg invocation the whole machine.
-#
-# Because LocalService cannot write under Program Files, all mutable state
-# lives in %ProgramData%\PlayoutTranscode (T2-2), created and ACL'd here.
-$installScript = @'
-$ErrorActionPreference = "Stop"
-Write-Host "=== PlayoutTranscode Post-Install ===" -ForegroundColor Cyan
-
-$exeDir  = $PSScriptRoot
-$exePath = Join-Path $exeDir "PlayoutTranscode.exe"
-if (-not (Test-Path -LiteralPath $exePath)) {
-    Write-Error "PlayoutTranscode.exe not found at $exePath"
-    exit 1
-}
-
-$svcName    = "PlayoutTranscode"
-$svcAccount = "NT AUTHORITY\LocalService"
-$dataDir    = Join-Path $env:ProgramData "PlayoutTranscode"
-$logDir     = Join-Path $dataDir "logs"
-$configPath = Join-Path $dataDir "config.toml"
-
-New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-New-Item -ItemType Directory -Path $logDir  -Force | Out-Null
-
-if (-not (Test-Path -LiteralPath $configPath)) {
-    $example = Join-Path $exeDir "config.toml.example"
-    if (Test-Path -LiteralPath $example) {
-        Copy-Item -LiteralPath $example -Destination $configPath
-        Write-Host "Created default config at $configPath" -ForegroundColor Green
-        Write-Host "Edit it to set the watch and target folders." -ForegroundColor Yellow
-    }
-}
-
-# The service account needs Modify on the data directory: config.toml, the
-# asset registry, the rotated logs and any downloaded toolchain all live there.
-Write-Host "Granting $svcAccount Modify on $dataDir" -ForegroundColor Yellow
-& icacls.exe $dataDir /grant "${svcAccount}:(OI)(CI)M" /T /C | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "icacls returned $LASTEXITCODE. The service may not be able to write to $dataDir."
-}
-
-# Re-registering is the supported upgrade path; sc.exe cannot edit obj= and
-# binPath= atomically, and a stale binPath is how a half-upgraded install
-# keeps launching the old entry point.
-$existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if ($existing) {
-    Write-Host "Service $svcName exists; stopping and removing it..." -ForegroundColor Yellow
-    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-    & sc.exe delete $svcName | Out-Null
-    # sc.exe delete is asynchronous; wait for the name to be released.
-    for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) { break }
-        Start-Sleep -Milliseconds 500
-    }
-}
-
-$binPath = '"{0}" service-run --data-dir "{1}" --config "{2}"' -f $exePath, $dataDir, $configPath
-& sc.exe create $svcName binPath= $binPath start= auto obj= $svcAccount DisplayName= "PlayoutTranscode Media Service" | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Error "sc.exe create failed with $LASTEXITCODE"; exit 1 }
-
-& sc.exe description $svcName "Automated broadcast media transcoding service" | Out-Null
-
-# Restart after a crash: 5 s, then 30 s, then every 60 s; the failure count
-# resets daily so a long-lived service is not permanently in "failed" state.
-& sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
-
-& sc.exe start $svcName | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "sc.exe start returned $LASTEXITCODE. Check $logDir and 'sc query $svcName'."
-}
-
-# Desktop shortcut
-$desktop      = [Environment]::GetFolderPath("CommonDesktopDirectory")
-$shortcutPath = Join-Path $desktop "PlayoutTranscode.url"
-$webUrl       = "http://127.0.0.1:4353"
-"[InternetShortcut]`r`nURL=$webUrl" | Out-File -FilePath $shortcutPath -Encoding ASCII
-
-# Start Menu folder
-$startMenu = Join-Path ([Environment]::GetFolderPath("CommonPrograms")) "PlayoutTranscode"
-New-Item -ItemType Directory -Path $startMenu -Force | Out-Null
-Copy-Item -LiteralPath $shortcutPath -Destination (Join-Path $startMenu "PlayoutTranscode Web UI.url") -Force
-
-Write-Host ""
-Write-Host "Installation complete." -ForegroundColor Green
-Write-Host "  Service account : $svcAccount"
-Write-Host "  Data directory  : $dataDir"
-Write-Host "  Config          : $configPath"
-Write-Host "  Web UI          : $webUrl"
-Write-Host ""
-Write-Host "Grant $svcAccount Modify on the watch and target folders before starting ingest:" -ForegroundColor Yellow
-Write-Host "  icacls ""<watch folder>"" /grant ""$svcAccount`:(OI)(CI)M"" /T" -ForegroundColor Yellow
-Write-Host "  icacls ""<target folder>"" /grant ""$svcAccount`:(OI)(CI)M"" /T" -ForegroundColor Yellow
-'@
-
-Set-Content -Path "$OutputDir\install.ps1" -Value $installScript -Encoding UTF8
-
-Write-Host "[5/5] Complete!" -ForegroundColor Green
-Write-Host "Installer files at: $OutputDir"
-Get-ChildItem -Path $OutputDir -Recurse | ForEach-Object {
-    $size = if ($_.PSIsContainer) { "DIR" } else { "{0:N0} KB" -f ($_.Length / 1KB) }
-    Write-Host "  $size  $_"
-}
+Write-Text "$out\SHA256SUMS.txt" (($sums -join "`n") + "`n")
+& "$PSScriptRoot\check-payload.ps1" $out
+Write-Host "Ready: $out" -ForegroundColor Green
