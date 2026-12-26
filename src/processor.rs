@@ -5263,6 +5263,17 @@ mod tests {
         /// The same pictures in a file that fails its QC.
         SlowStart,
         CancelInTheComparison,
+        /// The service stops while the source is looked through.
+        StopInTheCheck,
+        /// And while the two pictures are compared.
+        StopInTheComparison,
+        /// The check, or the comparison, does not end in its time.
+        NoTimeForTheCheck,
+        NoTimeForTheComparison,
+        /// The disk fills up under the copy, and has room again after it.
+        NoRoomForTheCopy,
+        /// It stays full.
+        NoRoomAtAll,
     }
 
     impl TranscodeRunner for Spoils {
@@ -5282,6 +5293,20 @@ mod tests {
             measured_loudness: Option<&probe::MeasuredLoudness>,
         ) -> encoder::EncodeResult {
             self.runs.lock().unwrap().push(source_probe.keep_video);
+            // Beside it nothing of the copy may take up room.
+            let beside = walk(Path::new(&config.paths.target_folder)).len();
+            assert_eq!(beside, 0, "{:?}: something is still there", self.what);
+            if self.what == Spoil::NoRoomAtAll || (self.what == Spoil::NoRoomForTheCopy && source_probe.keep_video) {
+                std::fs::write(output_path, b"half a film").unwrap();
+                return encoder::EncodeResult {
+                    output_path: output_path.to_path_buf(),
+                    success: false,
+                    error: Some("av_interleaved_write_frame(): No space left on device".into()),
+                    stderr_tail: vec!["No space left on device".into()],
+                    exit_pid: None,
+                    detected: None,
+                };
+            }
             let done = RealTranscodeRunner { alone: std::sync::Arc::new(|| true), card_is_free: std::sync::Arc::new(|| false) }.run_transcode(
                 tools, config, input_path, source_probe, profile_id, output_path, metadata_uuid, progress_tx, job_id,
                 active_pids, audio_policy, measured_loudness,
@@ -5291,7 +5316,6 @@ mod tests {
                 return done;
             }
             match self.what {
-                Spoil::Nothing => {}
                 Spoil::AnotherPicture => drop(std::fs::copy(&self.other, output_path).unwrap()),
                 Spoil::NoFile => std::fs::remove_file(output_path).unwrap(),
                 Spoil::SlowStart => {
@@ -5311,6 +5335,7 @@ mod tests {
                         queue.request_cancel(&id).unwrap();
                     });
                 }
+                _ => {}
             }
             done
         }
@@ -5327,7 +5352,11 @@ mod tests {
         let film = |name: &str, flip: &str| a_film_of_ours(&tools, made.join(name), flip);
         let (good, other) = (film("good.mp4", ""), film("other.mp4", "hflip,"));
 
-        for what in [Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison] {
+        for what in [
+            Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison,
+            Spoil::StopInTheCheck, Spoil::StopInTheComparison, Spoil::NoTimeForTheCheck, Spoil::NoTimeForTheComparison,
+            Spoil::NoRoomForTheCopy, Spoil::NoRoomAtAll,
+        ] {
             let (queue, pool, mut cfg, root) = adoption_fixture("copy").await;
             cfg.encoding.copy_conforming_video = true;
             cfg.encoding.preset = "ultrafast".into();
@@ -5338,7 +5367,31 @@ mod tests {
             let runner = Spoils {
                 what, tools: tools.clone(), other: other.clone(), queue: queue.clone(), runs: std::sync::Arc::clone(&runs),
             };
-            one_job(&queue, &pool, &cfg, tools.clone(), &src, runner, probe::RealLoudnessMeasurer).await;
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (stops, copied) = (running.clone(), std::sync::Arc::clone(&runs));
+            conform::on_the_way::when_read(&src, move || {
+                let compares = !copied.lock().unwrap().is_empty();
+                match what {
+                    Spoil::StopInTheCheck | Spoil::StopInTheComparison if compares == (what == Spoil::StopInTheComparison) => {
+                        stops.store(false, std::sync::atomic::Ordering::SeqCst);
+                        None
+                    }
+                    Spoil::NoTimeForTheCheck | Spoil::NoTimeForTheComparison => {
+                        (compares == (what == Spoil::NoTimeForTheComparison)).then_some(std::time::Duration::from_millis(1))
+                    }
+                    _ => None,
+                }
+            });
+            let (q, p, c, t, s) = (queue.clone(), pool.clone(), cfg.clone(), tools.clone(), src.clone());
+            let goes_on = running.clone();
+            tokio::task::spawn_blocking(move || {
+                process_file_sync_with_runner_and_measurer(
+                    &q, &t, Path::new(&c.paths.target_folder), &s, &c, &p, Default::default(), None, &runner,
+                    &probe::RealLoudnessMeasurer, std::sync::Arc::new(move || goes_on.load(std::sync::atomic::Ordering::SeqCst)),
+                );
+            })
+            .await
+            .unwrap();
 
             let job = queue.all().remove(0);
             let runs = runs.lock().unwrap().clone();
@@ -5351,6 +5404,19 @@ mod tests {
                 assert_eq!((job.phase, runs), (jobs::JobPhase::Cancelled, vec![true]));
                 let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap();
                 assert_eq!(rows, 0);
+            } else if matches!(what, Spoil::StopInTheCheck | Spoil::StopInTheComparison) {
+                assert!(!running.load(std::sync::atomic::Ordering::SeqCst), "{what:?}: it was never read");
+                let copies = if what == Spoil::StopInTheCheck { vec![] } else { vec![true] };
+                assert_eq!((job.phase, job.attempt, runs), (jobs::JobPhase::Queued, 1, copies), "{what:?}");
+                assert_eq!((job.error, walk(Path::new(&cfg.paths.target_folder))), (None, vec![]), "{what:?}");
+                let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap();
+                assert_eq!(rows, 0, "{what:?}");
+            } else if what == Spoil::NoRoomAtAll {
+                assert_eq!(job.phase, jobs::JobPhase::Failed);
+                assert!(job.error.as_deref().unwrap().contains("No space left"), "{:?}", job.error);
+                assert_eq!(runs.iter().filter(|kept| **kept).count(), 1, "one copy, and then encodes: {runs:?}");
+                assert_eq!(runs.len() as u32, 1 + job.attempt, "the copy is no attempt");
+                assert!(walk(Path::new(&cfg.paths.target_folder)).is_empty());
             } else {
                 assert_eq!((job.phase, job.attempt), (jobs::JobPhase::Completed, 1), "{what:?} {:?}", job.error);
                 let (status, code, why) = verdict_on_the_picture(&pool).await;
@@ -5358,7 +5424,13 @@ mod tests {
                 let copied = what == Spoil::Nothing;
                 assert_eq!(status, "ready", "{what:?}");
                 assert_eq!(code, if copied { "video_copied" } else { "video_not_copied" });
-                assert_eq!(runs, if copied { vec![true] } else { vec![true, false] });
+                assert_eq!(runs, if copied { vec![true] } else if what == Spoil::NoTimeForTheCheck { vec![false] } else { vec![true, false] });
+                if matches!(what, Spoil::NoTimeForTheCheck | Spoil::NoTimeForTheComparison) {
+                    assert!(why.as_deref().unwrap().contains(crate::child::TIMED_OUT), "{why:?}");
+                }
+                if what == Spoil::NoRoomForTheCopy {
+                    assert!(why.as_deref().unwrap().contains("No space left"), "{why:?}");
+                }
                 if what == Spoil::SlowStart {
                     assert_eq!(why.as_deref(), Some("missing_faststart"));
                 }

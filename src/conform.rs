@@ -137,7 +137,28 @@ fn run<T: Send + 'static>(
     command.creation_flags(NO_WINDOW_BELOW_NORMAL);
     // Half the speed the programme plays at is not a slow computer any more.
     let patience = Duration::from_secs(600) + Duration::from_secs_f64(src.duration_secs.clamp(0.0, 1e6) * 2.0);
+    #[cfg(test)]
+    let patience = on_the_way::before(command).unwrap_or(patience);
     crate::child::read_with_timeout(command, patience, read).map_err(|e| e.to_string())
+}
+
+/// Lets a test act at the moment a file is read for the check or for the
+/// comparison, and shorten the time they have.
+#[cfg(test)]
+pub(crate) mod on_the_way {
+    use super::*;
+    use std::path::PathBuf;
+    type Act = Box<dyn FnMut() -> Option<Duration> + Send>;
+    static ACTS: std::sync::Mutex<Vec<(PathBuf, Act)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn when_read(file: &Path, act: impl FnMut() -> Option<Duration> + Send + 'static) {
+        ACTS.lock().unwrap().push((file.to_path_buf(), Box::new(act)));
+    }
+
+    pub(super) fn before(command: &Command) -> Option<Duration> {
+        let mut acts = ACTS.lock().unwrap();
+        acts.iter_mut().find(|(file, _)| command.get_args().any(|a| a == file.as_os_str())).and_then(|(_, act)| act())
+    }
 }
 
 // --- Packets ------------------------------------------------------------
