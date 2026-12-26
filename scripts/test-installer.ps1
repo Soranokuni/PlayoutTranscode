@@ -285,6 +285,15 @@ try {
     Is "of an older folder, exit code" (Run "Uninstall" -Purge) 0
     Is "said" ($Text -match "another folder") $true
     Is "what is left of it" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+    # Its list of files was cut short, or is full of zeros, and somebody keeps a film in there.
+    foreach ($damage in "$("0" * 64)  LICENSE`r`n0123", "`0`0`0`0`0`0`0`0", "$("0" * 64)  `r`n$("0" * 64)  .`r`n$("0" * 64)  ..\film.mp4`r`n$("0" * 64)  web-ui") {
+        $app = Join-Path $root "older"; Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath "$root\new o" $app -Recurse
+        foreach ($f in "$app\film.mp4", "$root\film.mp4", "$app\web-ui\film.mp4") { Set-Content -LiteralPath $f "x" }
+        [IO.File]::WriteAllText("$app\SHA256SUMS.txt", $damage)
+        Is "with a damaged list, exit code" (Run "Uninstall") 0
+        Is "the program is gone" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+        Is "the films" @("$app\film.mp4", "$root\film.mp4", "$app\web-ui\film.mp4" | Where-Object { Test-Path -LiteralPath $_ }).Count 3
+    }
     $app = $keep
     Is "the same program still runs" $fake.Process.Id $id
     Is "the files of the data" @(Get-ChildItem -LiteralPath $data -Recurse -File).Count $all

@@ -103,12 +103,12 @@ function Log($text) {
 }
 function Stop-With([int]$code, $text) { $e = New-Object Exception $text; $e.Data["code"] = $code; throw $e }
 function Test-Any($path) { Test-Path -LiteralPath $path }
-# A folder or a file.
-function Remove-Tree($path) {
-    for ($try = 1; Test-Any $path; $try++) {
-        try { Remove-Item -LiteralPath $path -Recurse -Force; return } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 }
-    }
+function Wait-Try([scriptblock]$do) {
+    for ($try = 1; ; $try++) { try { & $do; return } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 } }
 }
+function Remove-Tree($path) { Wait-Try { if (Test-Any $path) { Remove-Item -LiteralPath $path -Recurse -Force } } }
+# Never a folder, whatever the name turns out to be.
+function Remove-One($file) { Wait-Try { if ([IO.File]::Exists($file)) { Remove-Item -LiteralPath $file -Force } } }
 # A scanner of viruses opens what has just been written, for a moment.
 function Move-Any($from, $to, $aside) {
     for ($try = 1; ; $try++) {
@@ -431,20 +431,18 @@ function Remove-Data {
     }
     $db = Join-Path $script:DataDir "media_assets.db"
     # Throws while anything has it open, and then nothing of it is deleted.
-    for ($try = 1; Test-Any $db; $try++) {
-        try { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose(); break } catch { if ($try -ge $MoveTries) { throw }; Start-Sleep -Milliseconds 500 }
-    }
-    Remove-Tree $script:ConfigPath
+    if (Test-Any $db) { Wait-Try { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose() } }
+    Remove-One $script:ConfigPath
     # What the page of the settings has kept of it, with the token.
     $dir = Split-Path $script:ConfigPath
-    if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-Tree $_.FullName } }
+    if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-One $_.FullName } }
     Remove-Tree (Join-Path $script:DataDir "hardware-test.tmp.d")
     Get-Item -Path "$([WildcardPattern]::Escape((Join-Path $script:DataDir "bin")))\.staging-*" -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Tree $_.FullName }
     $script:LogFile = ""
     foreach ($sub in $gone.Keys) {
         $dir = [IO.Path]::GetFullPath((Join-Path $script:DataDir $sub))
         if (-not (Test-Any $dir)) { continue }
-        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $f = $_.Name; $gone[$sub] | Where-Object { $f -like $_ } } | ForEach-Object { Remove-Tree $_.FullName }
+        Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $f = $_.Name; $gone[$sub] | Where-Object { $f -like $_ } } | ForEach-Object { Remove-One $_.FullName }
         if ($sub -eq "backups") { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}(\.part)?$' } | ForEach-Object { Remove-Tree $_.FullName } }
         if ($sub -ne "." -and -not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir }
     }
@@ -552,11 +550,11 @@ function Uninstall-It {
     # Only what this program has put there. The folder can hold other things, and its own data too.
     $names = @("SHA256SUMS.txt", "install.ps1", $ExeName)
     $sums = Join-Path $InstallDir "SHA256SUMS.txt"
-    if (Test-Any $sums) { $names += [IO.File]::ReadAllLines($sums) | Where-Object { $_ } | ForEach-Object { ($_ -split "  ", 2)[1] } }
+    if (Test-Any $sums) { $names += [IO.File]::ReadAllLines($sums) | Where-Object { $_ -match '^[0-9a-f]{64}  [^.\\/]' -and $_ -notmatch '\.\.|:' } | ForEach-Object { $_.Substring(66) } }   # it may be damaged
     $dirs = New-Object System.Collections.Generic.HashSet[string]
     $script:Changed = $true
     foreach ($name in $names) {
-        Remove-Tree (Join-Path $InstallDir $name)
+        Remove-One (Join-Path $InstallDir $name)
         for ($d = Split-Path $name; $d; $d = Split-Path $d) { [void]$dirs.Add($d) }
     }
     foreach ($d in $dirs | Sort-Object Length -Descending) {
