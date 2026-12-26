@@ -107,12 +107,14 @@ function Remove-EventSource { if (Test-Path -Path $EventKey) { Remove-Item -Path
 function Get-Reason($since) {
     $e = Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } -ErrorAction SilentlyContinue |
         Where-Object { $_.ProviderName -eq $ServiceName -and $_.Level -le 2 } | Select-Object -First 1
-    if ($e) { "$($e.Properties[0].Value)" }
+    if ($e) { Limit-Text "$($e.Properties[0].Value)" 700 }
 }
 function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
 # ---- Small things --------------------------------------------------------------------------------
 
+# The window of the installer shows 1000 characters. The log has everything.
+function Limit-Text($text, $most) { if ($text.Length -gt $most) { $text.Substring(0, $most) + "..." } else { $text } }
 function Say($en, $el) { if ($Language -eq "el") { $el } else { $en } }
 function Log($text) {
     Write-Host $text
@@ -543,7 +545,9 @@ function Install-It($from) {
             if ($why) { throw $why }
         } catch {
             Log "And the version before is not back: $_"
-            Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $_`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $_`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
+            # Both can have the same reason, such as a wrong line in the settings.
+            $second = if ($what.Contains("$_")) { Say "for the same reason" "για τον ίδιο λόγο" } else { Limit-Text "$_" 150 }
+            Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $second`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $second`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
         }
         Log "The version before is back"
         Stop-With 21 (Say "$what`r`n`r`nEverything is as it was before." "$what`r`n`r`nΌλα είναι όπως ήταν πριν.")

@@ -148,6 +148,8 @@ try {
     & sc.exe start $name | Out-Null
     $e = Wait-For "the entry" { Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = $name; StartTime = $since.AddSeconds(-1) } | Select-Object -First 1 } 30
     Is "the text, with nothing around it" ($e.Message -match "^PlayoutTranscode stopped: .*Refusing to start") $true
+    $quoted = powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ". '$PSScriptRoot\..\installer\install.ps1' -Action None; Get-Reason ([datetime]'$($since.AddSeconds(-1).ToString("s"))')"
+    Is "the installer finds it too" ("$quoted" -match "Refusing to start") $true
     [IO.File]::WriteAllText("$data\config.toml", $text)
     [void](Wait-For "the end" { (Get-Svc).State -eq "Stopped" })
     Start-Service $name

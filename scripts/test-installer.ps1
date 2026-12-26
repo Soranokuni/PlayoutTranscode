@@ -497,10 +497,11 @@ try {
 
     Case "the old files cannot go back"
     $realUndo = ${function:Undo-Switch}
-    function Undo-Switch { throw "something else is wrong" }
+    function Undo-Switch { throw ("something else is wrong " + "x" * 900) }
     $starts = 0; function Send-SvcStart { $script:starts++; & $realStart }
     Is "exit code" (Run "Install" (New-Version "g" "$env:WINDIR\System32\where.exe")) 22
     Is "a start all the same" $starts 2
+    Is "short enough for the window" ($Text.Length -lt 1000) $true
     ${function:Undo-Switch} = $realUndo; ${function:Send-SvcStart} = $realStart
     Is "the next time, exit code" (Run "Install" (New-Version "h")) 0
     Assert-Up "h"
