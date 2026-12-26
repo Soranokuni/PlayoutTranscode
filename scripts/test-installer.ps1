@@ -47,6 +47,8 @@ $OnlyOne += "Test$Port"
 # ---- The stand-ins -------------------------------------------------------------------------------
 
 $fake = $null       # the service: Path, Process, Stuck, Silent, Crashed, Slow (seconds to stop), StopAt
+$source = $false    # of the Event Log
+$reason = ""        # what the service has written there
 $others = @()       # programs that are said to run
 function Get-Svc {
     if (-not $fake) { return }
@@ -69,6 +71,9 @@ function Remove-Svc { $script:fake = $null }
 function Get-Programs { $others }
 function Grant-DataDir { }
 function Get-LinkFolders { (Join-Path $root "desktop"), (Join-Path $root "menu") }
+function Add-EventSource { $script:source = $true }
+function Remove-EventSource { $script:source = $false }
+function Get-Reason($since) { if ($reason) { $reason } }
 function Write-Host { }
 
 # ---- Tools of the tests --------------------------------------------------------------------------
@@ -136,6 +141,7 @@ try {
     Assert-Up "a"
     Is "the service line" $fake.Path "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"$data`" --config `"$data\config.toml`""
     Is "shortcuts" @(Get-ChildItem -LiteralPath "$root\desktop", "$root\menu").Count 2
+    Is "source in the Event Log" $source $true
     Is "the address" ([IO.File]::ReadAllText("$root\desktop\PlayoutTranscode.url") -match "URL=http://127\.0\.0\.1:$Port\r") $true
     $was = Get-Data
 
@@ -322,6 +328,7 @@ try {
     Is "exit code" (Run "Uninstall") 0
     Remove-Item function:Start-Sleep
     Is "the service" ($null -eq $fake) $true
+    Is "source in the Event Log" $source $false
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
     Is "settings and database" (Get-Data) $was
     Is "shortcuts" @(Get-ChildItem -LiteralPath "$root\desktop", "$root\menu").Count 0
@@ -423,7 +430,10 @@ try {
     Is "half copies" @(Get-ChildItem -LiteralPath "$data\backups" -Filter "*.part").Count 0
 
     Case "the new version does not start"
+    $reason = "Refusing to start: this and that"
     Is "ends at once, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 21
+    Is "it says why" ($Text -match "this and that") $true
+    $reason = ""
     Assert-Up "c"
     Is "settings and database" (Get-Data) $was
     $realStart = ${function:Send-SvcStart}; $StartLimit = 4

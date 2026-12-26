@@ -585,6 +585,9 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   `10` something would be interrupted, nothing changed (`/YES` goes on); `20` not
   done, nothing changed; `21` not done, the version before is back; `22` not done,
   look at `logs\installer.log` in the data directory.
+- **Event Viewer:** the installer registers `PlayoutTranscode` as a source of the
+  Application log, and the uninstaller removes it. A start that fails is there in
+  words, and in the message of the installer too.
 - It opens no port in the firewall, and the service listens only on this PC until
   somebody changes `bind_address`.
 
