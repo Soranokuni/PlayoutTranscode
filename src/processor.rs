@@ -499,6 +499,36 @@ pub enum Processed {
     SameSourceRuns(i64),
 }
 
+/// A job that was here already is looked at (again).
+fn begin_probing(
+    queue: &jobs::JobQueue,
+    config: &config::AppConfig,
+    id: &str,
+    uuid: &str,
+    fingerprint: i64,
+) {
+    let _ = queue.transition(id, jobs::JobPhase::Probing, Some("Probing".to_string()), |j| {
+        j.waiting_for_slot = false;
+        j.priority = Default::default();
+        j.uuid = Some(uuid.to_string());
+        j.fingerprint = Some(fingerprint);
+        j.error = None;
+        j.error_category = None;
+        j.finished_at = None;
+        // Here and not only when the encode is planned: with the 1 of a new
+        // record, a crash while the file is looked at was its last attempt.
+        j.max_attempts = config.effective_retry_policy().max_attempts.max(1);
+        // A record re-queued by crash recovery kept the progress of the run
+        // that died, so a probing job showed "54%".
+        j.progress = 0.0;
+        j.current_frame = 0;
+        j.current_time_ms = 0;
+        j.encode_fps = 0.0;
+        j.encode_bitrate.clear();
+        j.encode_speed.clear();
+    });
+}
+
 pub fn process_file_sync(
     queue: &jobs::JobQueue,
     tools: &bootstrap::ToolPaths,
@@ -1155,7 +1185,6 @@ fn process_file_inner(
                 job.uuid = uuid;
             }
             job.waiting_for_slot = false;
-            job.look_again = false;
             job.error = Some(msg);
             job.error_category = cat;
             job.finished_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1663,30 +1692,7 @@ fn process_file_inner(
     // the id, created_at and attempt count all carry over.
     let job = match existing_job.as_ref() {
         Some(prior) => {
-            let uuid = metadata_uuid.clone();
-            let _ = queue.transition(
-                &prior.id,
-                jobs::JobPhase::Probing,
-                Some("Probing".to_string()),
-                |j| {
-                    j.waiting_for_slot = false;
-                    j.look_again = false;
-                    j.priority = Default::default();
-                    j.uuid = Some(uuid);
-                    j.fingerprint = Some(fingerprint);
-                    j.error = None;
-                    j.error_category = None;
-                    j.finished_at = None;
-                    // A record re-queued by crash recovery kept the progress
-                    // of the run that died, so a probing job showed "54%".
-                    j.progress = 0.0;
-                    j.current_frame = 0;
-                    j.current_time_ms = 0;
-                    j.encode_fps = 0.0;
-                    j.encode_bitrate.clear();
-                    j.encode_speed.clear();
-                },
-            );
+            begin_probing(queue, config, &prior.id, &metadata_uuid, fingerprint);
             queue.get(&prior.id).unwrap_or_else(|| prior.clone())
         }
         None => {
@@ -5265,6 +5271,17 @@ mod tests {
         /// The same pictures in a file that fails its QC.
         SlowStart,
         CancelInTheComparison,
+        /// The service stops while the source is looked through.
+        StopInTheCheck,
+        /// And while the two pictures are compared.
+        StopInTheComparison,
+        /// The check, or the comparison, does not end in its time.
+        NoTimeForTheCheck,
+        NoTimeForTheComparison,
+        /// The disk fills up under the copy, and has room again after it.
+        NoRoomForTheCopy,
+        /// It stays full.
+        NoRoomAtAll,
     }
 
     impl TranscodeRunner for Spoils {
@@ -5284,6 +5301,20 @@ mod tests {
             measured_loudness: Option<&probe::MeasuredLoudness>,
         ) -> encoder::EncodeResult {
             self.runs.lock().unwrap().push(source_probe.keep_video);
+            // Beside it nothing of the copy may take up room.
+            let beside = walk(Path::new(&config.paths.target_folder)).len();
+            assert_eq!(beside, 0, "{:?}: something is still there", self.what);
+            if self.what == Spoil::NoRoomAtAll || (self.what == Spoil::NoRoomForTheCopy && source_probe.keep_video) {
+                std::fs::write(output_path, b"half a film").unwrap();
+                return encoder::EncodeResult {
+                    output_path: output_path.to_path_buf(),
+                    success: false,
+                    error: Some("av_interleaved_write_frame(): No space left on device".into()),
+                    stderr_tail: vec!["No space left on device".into()],
+                    exit_pid: None,
+                    detected: None,
+                };
+            }
             let done = RealTranscodeRunner { alone: std::sync::Arc::new(|| true), card_is_free: std::sync::Arc::new(|| false) }.run_transcode(
                 tools, config, input_path, source_probe, profile_id, output_path, metadata_uuid, progress_tx, job_id,
                 active_pids, audio_policy, measured_loudness,
@@ -5293,7 +5324,6 @@ mod tests {
                 return done;
             }
             match self.what {
-                Spoil::Nothing => {}
                 Spoil::AnotherPicture => drop(std::fs::copy(&self.other, output_path).unwrap()),
                 Spoil::NoFile => std::fs::remove_file(output_path).unwrap(),
                 Spoil::SlowStart => {
@@ -5313,6 +5343,7 @@ mod tests {
                         queue.request_cancel(&id).unwrap();
                     });
                 }
+                _ => {}
             }
             done
         }
@@ -5329,7 +5360,11 @@ mod tests {
         let film = |name: &str, flip: &str| a_film_of_ours(&tools, made.join(name), flip);
         let (good, other) = (film("good.mp4", ""), film("other.mp4", "hflip,"));
 
-        for what in [Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison] {
+        for what in [
+            Spoil::Nothing, Spoil::AnotherPicture, Spoil::NoFile, Spoil::SlowStart, Spoil::CancelInTheComparison,
+            Spoil::StopInTheCheck, Spoil::StopInTheComparison, Spoil::NoTimeForTheCheck, Spoil::NoTimeForTheComparison,
+            Spoil::NoRoomForTheCopy, Spoil::NoRoomAtAll,
+        ] {
             let (queue, pool, mut cfg, root) = adoption_fixture("copy").await;
             cfg.encoding.copy_conforming_video = true;
             cfg.encoding.preset = "ultrafast".into();
@@ -5340,7 +5375,31 @@ mod tests {
             let runner = Spoils {
                 what, tools: tools.clone(), other: other.clone(), queue: queue.clone(), runs: std::sync::Arc::clone(&runs),
             };
-            one_job(&queue, &pool, &cfg, tools.clone(), &src, runner, probe::RealLoudnessMeasurer).await;
+            let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (stops, copied) = (running.clone(), std::sync::Arc::clone(&runs));
+            conform::on_the_way::when_read(&src, move || {
+                let compares = !copied.lock().unwrap().is_empty();
+                match what {
+                    Spoil::StopInTheCheck | Spoil::StopInTheComparison if compares == (what == Spoil::StopInTheComparison) => {
+                        stops.store(false, std::sync::atomic::Ordering::SeqCst);
+                        None
+                    }
+                    Spoil::NoTimeForTheCheck | Spoil::NoTimeForTheComparison => {
+                        (compares == (what == Spoil::NoTimeForTheComparison)).then_some(std::time::Duration::from_millis(1))
+                    }
+                    _ => None,
+                }
+            });
+            let (q, p, c, t, s) = (queue.clone(), pool.clone(), cfg.clone(), tools.clone(), src.clone());
+            let goes_on = running.clone();
+            tokio::task::spawn_blocking(move || {
+                process_file_sync_with_runner_and_measurer(
+                    &q, &t, Path::new(&c.paths.target_folder), &s, &c, &p, Default::default(), None, &runner,
+                    &probe::RealLoudnessMeasurer, std::sync::Arc::new(move || goes_on.load(std::sync::atomic::Ordering::SeqCst)),
+                );
+            })
+            .await
+            .unwrap();
 
             let job = queue.all().remove(0);
             let runs = runs.lock().unwrap().clone();
@@ -5353,6 +5412,19 @@ mod tests {
                 assert_eq!((job.phase, runs), (jobs::JobPhase::Cancelled, vec![true]));
                 let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap();
                 assert_eq!(rows, 0);
+            } else if matches!(what, Spoil::StopInTheCheck | Spoil::StopInTheComparison) {
+                assert!(!running.load(std::sync::atomic::Ordering::SeqCst), "{what:?}: it was never read");
+                let copies = if what == Spoil::StopInTheCheck { vec![] } else { vec![true] };
+                assert_eq!((job.phase, job.attempt, runs), (jobs::JobPhase::Queued, 1, copies), "{what:?}");
+                assert_eq!((job.error, walk(Path::new(&cfg.paths.target_folder))), (None, vec![]), "{what:?}");
+                let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets").fetch_one(&pool).await.unwrap();
+                assert_eq!(rows, 0, "{what:?}");
+            } else if what == Spoil::NoRoomAtAll {
+                assert_eq!(job.phase, jobs::JobPhase::Failed);
+                assert!(job.error.as_deref().unwrap().contains("No space left"), "{:?}", job.error);
+                assert_eq!(runs.iter().filter(|kept| **kept).count(), 1, "one copy, and then encodes: {runs:?}");
+                assert_eq!(runs.len() as u32, 1 + job.attempt, "the copy is no attempt");
+                assert!(walk(Path::new(&cfg.paths.target_folder)).is_empty());
             } else {
                 assert_eq!((job.phase, job.attempt), (jobs::JobPhase::Completed, 1), "{what:?} {:?}", job.error);
                 let (status, code, why) = verdict_on_the_picture(&pool).await;
@@ -5360,7 +5432,13 @@ mod tests {
                 let copied = what == Spoil::Nothing;
                 assert_eq!(status, "ready", "{what:?}");
                 assert_eq!(code, if copied { "video_copied" } else { "video_not_copied" });
-                assert_eq!(runs, if copied { vec![true] } else { vec![true, false] });
+                assert_eq!(runs, if copied { vec![true] } else if what == Spoil::NoTimeForTheCheck { vec![false] } else { vec![true, false] });
+                if matches!(what, Spoil::NoTimeForTheCheck | Spoil::NoTimeForTheComparison) {
+                    assert!(why.as_deref().unwrap().contains(crate::child::TIMED_OUT), "{why:?}");
+                }
+                if what == Spoil::NoRoomForTheCopy {
+                    assert!(why.as_deref().unwrap().contains("No space left"), "{why:?}");
+                }
                 if what == Spoil::SlowStart {
                     assert_eq!(why.as_deref(), Some("missing_faststart"));
                 }
@@ -5968,6 +6046,82 @@ mod tests {
         run(copy.clone());
         assert_eq!(queue.get(&copy.id).unwrap().phase, jobs::JobPhase::Skipped);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Between "again" and the end of the job the computer can go down. The
+    /// next start offers the file like any other, and the old verdict stood.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_by_a_person_is_still_one_after_a_restart() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Down { BeforeItBegins, InTheMiddle, StoppedInTheMiddle }
+        for down in [Down::BeforeItBegins, Down::InTheMiddle, Down::StoppedInTheMiddle] {
+            let (_, pool, cfg, root) = adoption_fixture("restart").await;
+            let start = async || {
+                let queue = jobs::JobQueue::new(tokio::sync::broadcast::channel(16).0, Some(std::sync::Arc::new(pool.clone())));
+                let persister = queue.spawn_persister();
+                db::recover_stale_jobs(&pool).await.unwrap();
+                queue.populate(db::load_durable_jobs_for_queue(&pool, 500).await.unwrap());
+                (queue, persister)
+            };
+            let src = Path::new(&cfg.paths.watch_folder).join("clip.mov");
+            std::fs::write(&src, b"not media").unwrap();
+            let hash = fingerprint::compute_full_sha256(&src).unwrap();
+            let bytes = fingerprint::compute_sampled_fingerprint(&src).unwrap();
+            db::insert_processing(&pool, "failed", bytes, Some(&hash), "D:/target/x.mp4", "failed").await.unwrap();
+            sqlx::query("UPDATE media_assets SET status = 'error', mezzanine_ok = 0, duration_ms = 1000, qc_verdict_key = ?1, warnings = '[\"source_probe_failed\"]'")
+                .bind(qc_verdict_key(&hash, &cfg)).execute(&pool).await.unwrap();
+            let none = bootstrap::ToolPaths { ffmpeg: Default::default(), ffprobe: Default::default() };
+            // As the dispatcher does it with a file from the watcher.
+            let offer = |queue: &jobs::JobQueue| {
+                let job = queue.find_pending_by_input_path(&src.to_string_lossy());
+                tokio::task::block_in_place(|| {
+                    process_file_sync(queue, &none, Path::new(&cfg.paths.target_folder), &src, &cfg, &pool, Default::default(), job)
+                });
+            };
+            let saved = async |id: &str, phase: &str| {
+                for _ in 0..200 {
+                    let now: Option<String> = sqlx::query_scalar("SELECT phase FROM transcode_jobs WHERE id = ?1").bind(id).fetch_optional(&pool).await.unwrap();
+                    if now.as_deref() == Some(phase) { return }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                panic!("{down:?}: never saved as {phase}");
+            };
+
+            let (queue, persister) = start().await;
+            offer(&queue);
+            let id = queue.all().remove(0).id;
+            assert_eq!(queue.get(&id).unwrap().phase, jobs::JobPhase::Skipped);
+            queue.requeue_for_retry(&id, "retry").unwrap();
+            if down != Down::BeforeItBegins {
+                begin_probing(&queue, &cfg, &id, "again", bytes);
+                saved(&id, "probing").await;
+            }
+            if down == Down::StoppedInTheMiddle {
+                queue.requeue_interrupted(&id);
+            }
+            saved(&id, if down == Down::InTheMiddle { "probing" } else { "queued" }).await;
+            persister.unwrap().abort();
+
+            let (queue, _persister) = start().await;
+            offer(&queue);
+            let after = queue.get(&id).unwrap();
+            assert_eq!((queue.all().len(), after.phase), (1, jobs::JobPhase::Failed), "{down:?}: {:?}", after.error);
+            // Looked at and no video, not "the worker crashed".
+            assert_ne!(after.error_category.as_deref(), Some("lease_expired"), "{down:?}");
+            saved(&id, "failed").await;
+
+            // One question, one answer: the next start leaves the file alone,
+            // also when the job was ended by somebody who does not know the
+            // mark (1.0.0, or the recovery above).
+            sqlx::query("UPDATE transcode_jobs SET look_again = 1").execute(&pool).await.unwrap();
+            let (queue, _persister) = start().await;
+            assert!(!queue.get(&id).unwrap().look_again, "{down:?}");
+            offer(&queue);
+            assert!(queue.all().iter().all(|j| j.id == id || j.phase == jobs::JobPhase::Skipped), "{down:?}");
+            assert_eq!(queue.get(&id).unwrap().phase, jobs::JobPhase::Failed, "{down:?}");
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// Handoff #1: the first offer of a file the operator cancelled asks
