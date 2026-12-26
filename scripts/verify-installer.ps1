@@ -37,7 +37,7 @@ function Wait-For($what, [scriptblock]$is, $seconds = 90) {
     throw "Waited $seconds s for $what"
 }
 function Install-Setup([string[]]$with) {
-    $p = Start-Process -FilePath $Setup -ArgumentList (@("/S") + $with) -PassThru -Wait
+    $p = Start-Process -FilePath $Setup -ArgumentList (@("/S") + @($with | Where-Object { $_ })) -PassThru -Wait
     $p.ExitCode
 }
 # The uninstaller goes on in a copy of itself, and its own process ends at once.
@@ -47,7 +47,7 @@ function Remove-Setup($dir) {
 }
 function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Send-Json($method, $path, $body) { Invoke-RestMethod "$api$path" -Method $method -ContentType "application/json" -Body ($body | ConvertTo-Json) -UseBasicParsing }
-function Get-Assets { $a = Invoke-RestMethod "$api/api/v2/assets" -UseBasicParsing; if ($a.assets) { $a.assets } else { $a } }
+function Get-Assets { $a = Invoke-RestMethod "$api/api/v2/assets" -UseBasicParsing; $a }
 function Get-Kept { (Get-Assets | Where-Object { $_.display_name -in "film", "part of it" } | Sort-Object uuid | ForEach-Object { "$($_.uuid) $($_.parent_uuid) $($_.trim_in_ms) $($_.trim_out_ms) $($_.duration_ms) $($_.status) $($_.current_path)" }) -join "`n" }
 function New-Film($called, $seconds, $size) {
     & "$Ffmpeg\ffmpeg.exe" -v error -y -f lavfi -i "testsrc2=s=${size}:r=25:d=$seconds" -f lavfi -i "sine=d=$seconds" -c:v libx264 -preset ultrafast -c:a aac "$media\$called.mp4"
