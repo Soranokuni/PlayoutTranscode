@@ -42,21 +42,22 @@ if (-not $Part) {
     return
 }
 . (Join-Path $repo "installer\install.ps1") -Action None
-$OnlyOne += "Test$Part"
+$OnlyOne += "Test$Port"
 
 # ---- The stand-ins -------------------------------------------------------------------------------
 
-$fake = $null       # the service: Path, Process, Stuck, Silent
+$fake = $null       # the service: Path, Process, Stuck, Silent, Crashed, Slow (seconds to stop), StopAt
 $others = @()       # programs that are said to run
 function Get-Svc {
     if (-not $fake) { return }
+    if ($fake.StopAt -and (Get-Date) -gt $fake.StopAt) { $fake.StopAt = $null; $fake.Process.Kill(); $fake.Process.WaitForExit() }
     $alive = $fake.Process -and -not $fake.Process.HasExited
-    @{ State = $(if ($alive -or $fake.Silent) { "Running" } else { "Stopped" }); ProcessId = $(if ($alive) { $fake.Process.Id } else { 0 }); Path = $fake.Path; Account = $Account }
+    @{ State = $(if ($fake.StopAt) { "Stop Pending" } elseif ($alive -or $fake.Silent) { "Running" } else { "Stopped" }); ProcessId = $(if ($alive) { $fake.Process.Id } else { 0 }); Path = $fake.Path; Crashed = $fake.Crashed -and -not $alive }
 }
 function Send-SvcStop { if (-not $fake.Stuck -and $fake.Process -and -not $fake.Process.HasExited) { $fake.Process.Kill(); $fake.Process.WaitForExit() } }
 function Send-SvcStart {
     $now = Get-Svc
-    if ($now.State -eq "Running") { return }
+    if ($now.State -ne "Stopped") { return }
     if ($fake.Path -notmatch '^"([^"]+)" service-run (.*)$') { throw "a service that Windows could not start: $($fake.Path)" }
     $exe = $Matches[1]; $rest = $Matches[2]
     if ($rest -notmatch '^(--data-dir "[^"]+") (--config "[^"]+")$') { throw "not the settings of a service: $rest" }
@@ -169,9 +170,11 @@ try {
     Assert-Up "b"
     $realHealth = ${function:Get-Health}
     $others = @(@{ Id = 1; Parent = 1; Name = "casparcg.exe" })
-    foreach ($air in @{ on_air = $true; heard = $true; code = 10 }, @{ on_air = $false; heard = $true; code = 0 }, @{ on_air = $false; heard = $false; code = 10 }, @{ on_air = $false; heard = $true; contact_lost = $true; code = 10 }) {
+    # As src/air_guard.rs says it. "Off air" once, and never heard again: contact_lost stays false. The last is of a version before off_air_now.
+    foreach ($air in @{ on_air = $true; heard = $true; off_air_now = $false; code = 10 }, @{ on_air = $false; heard = $true; off_air_now = $true; code = 0 },
+        @{ on_air = $null; heard = $false; off_air_now = $false; code = 10 }, @{ on_air = $false; heard = $true; contact_lost = $false; off_air_now = $false; code = 10 }, @{ on_air = $false; heard = $true; code = 10 }) {
         function Get-Health { [pscustomobject]@{ service = "PlayoutTranscode"; version = "x"; air_guard = [pscustomobject]$air } }
-        Is "with Aether saying $($air.on_air), heard $($air.heard), lost $($air.contact_lost)" (Run "Check") $air.code
+        Is "with Aether saying $($air.on_air), heard $($air.heard), off air now $($air.off_air_now)" (Run "Check") $air.code
     }
     ${function:Get-Health} = $realHealth
     Is "with a clear yes" (Run "Install" $c -Yes) 0
@@ -180,6 +183,12 @@ try {
     Is "one started by hand, with yes" (Run "Install" $a -Yes) 20
     $others = @()
     Assert-Up "c"
+
+    Case "the service had just crashed"
+    $fake.Process.Kill(); $fake.Process.WaitForExit(); $fake.Crashed = $true
+    Is "exit code" (Run "Install" (New-Version "e")) 0
+    Assert-Up "e"
+    $fake.Crashed = $false
 
     Case "the service was stopped"
     Send-SvcStop
@@ -251,8 +260,36 @@ try {
     Is "install, exit code" (Run "Install" (New-Version "d")) 20
     Is "uninstall, exit code" (Run "Uninstall") 20
     Is "the same program still runs" $fake.Process.Id $id
-    $fake.Stuck = $false; $StopLimit = 20
+    $fake.Stuck = $false; Assert-Up "c"
+    # It takes the request, and is done with it a while after the installer has given up.
+    function Send-SvcStop { if ($fake.StopAt -or -not $fake.Process -or $fake.Process.HasExited) { return }; $fake.StopAt = (Get-Date).AddSeconds($fake.Slow) }
+    $fake.Slow = 6
+    Is "stops too late, exit code" (Run "Install" (New-Version "d")) 20
+    Is "it was started again" ($fake.Process.Id -ne $id) $true
     Assert-Up "c"
+    $fake.Slow = 0; $StopLimit = 20
+
+    Case "something in the version before is held open"
+    $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
+    Is "the first upgrade, exit code" (Run "Install" (New-Version "d")) 0
+    Is "the version on disk" (Get-Parts $app) "d"
+    $id = $fake.Process.Id
+    Is "the second, exit code" (Run "Install" (New-Version "f")) 20
+    Is "the same program still runs" $fake.Process.Id $id
+    Is "the version on disk" (Get-Parts $app) "d"
+    $held.Dispose()
+    Is "when it is let go, exit code" (Run "Install" (New-Version "f")) 0
+    Assert-Up "f"
+    Is "the version before" (Get-Parts "$app\previous") "d"
+
+    Case "the old files cannot go back"
+    $realUndo = ${function:Undo-Switch}
+    function Undo-Switch { throw "something else is wrong" }
+    Is "exit code" (Run "Install" (New-Version "g" "$env:WINDIR\System32\where.exe")) 22
+    ${function:Undo-Switch} = $realUndo
+    Is "the next time, exit code" (Run "Install" (New-Version "h")) 0
+    Assert-Up "h"
+    Is "the version before" (Get-Parts "$app\previous") "f"
 
     } else {
     Is "exit code" (Run "Install" (New-Version "c")) 0
@@ -288,6 +325,41 @@ try {
     Assert-Up "d"
     Is "the version before is the whole old one" (Get-Parts "$app\previous") "c"
 
+
+    Case "the note of an upgrade that was cut short is damaged"
+    foreach ($damage in "", "`0`0`0`0", "C:\somewhere`n1|LICENSE") {
+        $before = Get-Parts $app
+        Send-SvcStop
+        $script:left = 5
+        function Move-Any($from, $to, $aside) { if (--$script:left -lt 0) { throw "cut" }; & $realMove $from $to $aside }
+        try { Switch-Files (New-Version "i") } catch { }
+        ${function:Move-Any} = $realMove
+        Is "it was cut in the middle" ((Get-Parts $app) -ne $before) $true
+        [IO.File]::WriteAllText("$app\.old\.moving", $damage)
+        Undo-Switch
+        Is "put right" ((Get-Parts $app) -replace "i$") $before
+        Is "leftovers" (Test-Path -LiteralPath "$app\.old") $false
+        Is "the version before" (Get-Parts "$app\previous") "c"
+    }
+    # Cut after the note was deleted, with what an undo had left still there.
+    New-Item -ItemType Directory "$app\.old\.undone" | Out-Null
+    Send-SvcStart
+    Is "back, exit code" (Run "Previous") 0
+    Assert-Up "c"
+    Remove-Item -LiteralPath "$app\previous" -Recurse
+    Is "back without a version before, exit code" (Run "Previous") 20
+    Assert-Up "c"
+
+    Case "where the data is, when the service line does not say"
+    $keep = $fake; $here = $app
+    foreach ($line in @('"D:\Program Files\X\PlayoutTranscode.exe" service-run', "$env:ProgramData\PlayoutTranscode"), @('D:\Program Files (x86)\X\PlayoutTranscode.exe run', "$env:ProgramData\PlayoutTranscode"),
+        @('"D:\Play out\PlayoutTranscode.exe" service-run', "D:\Play out"), @('"D:\X\PlayoutTranscode.exe" service-run --data-dir D:\Data\', "D:\Data"), @('"D:\X\PlayoutTranscode.exe" service-run --data-dir "D:\My data\"', "D:\My data"), @('"D:\X\PlayoutTranscode.exe" service-run --data-dir=E:\', "E:\.")) {
+        $fake = @{ Path = $line[0] }
+        Read-Places
+        Is $line[0] $DataDir $line[1]
+        Is "its settings" $ConfigPath "$($line[1])\config.toml"
+    }
+    $fake = $keep; Read-Places
 
     if ($Baseline) {
         Case "from 1.0.0, and back"

@@ -140,6 +140,28 @@ try {
     Assert-New
     Is "exit code" (Remove-Setup $app) 0
 
+    Case "a disk that fills up"
+    $vhd = "$env:TEMP\small.vhd"
+    "create vdisk file=`"$vhd`" maximum=800 type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=V" | diskpart.exe | Out-Host
+    try {
+        $app = "V:\Play"
+        Is "exit code" (Install-Setup "/D=$app") 0
+        Assert-New
+        $id = (Get-Svc).ProcessId
+        # In the middle of the writing: the room that is left goes to another file.
+        $p = Start-Process -FilePath $Setup -ArgumentList "/S", "/D=$app" -PassThru; [void]$p.Handle
+        [void](Wait-For "the new files" { Test-Path -LiteralPath "$app\.new\Requirements" } 60)
+        & fsutil.exe file createnew V:\fill ((Get-PSDrive V).Free - 1MB) | Out-Host
+        $p.WaitForExit()
+        Is "full while it writes, exit code" $p.ExitCode 20
+        Is "leftovers" (Test-Path -LiteralPath "$app\.new") $false
+        Is "exit code when it is full from the beginning" (Install-Setup "/D=$app") 20
+        Is "the service was left alone" (Get-Svc).ProcessId $id
+        Remove-Item V:\fill
+        Assert-New
+        Is "exit code" (Remove-Setup $app) 0
+    } finally { "select vdisk file=`"$vhd`"`ndetach vdisk" | diskpart.exe | Out-Null }
+
     Case "a new PC, without anything"
     Rename-Item -LiteralPath $data "$name-kept"
     $app = "$env:ProgramFiles\$name"

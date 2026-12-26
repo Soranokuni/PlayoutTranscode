@@ -175,12 +175,23 @@ Function .onVerifyInstDir
   ${EndIf}
 FunctionEnd
 
-Section "Install"
+; The disk filled up while the files were written.
+Function .onInstFailed
+  SetOutPath "$PLUGINSDIR"
+  RMDir /r "$INSTDIR\.new"
+  RMDir "$INSTDIR"
+  SetErrorLevel 20
+FunctionEnd
+
+Section "Install" SecInstall
   InitPluginsDir
   File "/oname=$PLUGINSDIR\install.ps1" "..\dist\installer\install.ps1"
 
   ; Before a single file is written: is there something to interrupt?
-  Push "-Action Check"
+  SectionGetSize ${SecInstall} $0
+  IntOp $0 $0 / 1024
+  IntOp $0 $0 + 50
+  Push "-Action Check -NeedMB $0"
   Call RunAndAsk
   ${If} $Code <> 0
     Call Fail

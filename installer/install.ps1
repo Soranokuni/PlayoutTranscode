@@ -31,6 +31,8 @@ param(
     [ValidateSet("en", "el")][string]$Language = "en",
     # The last message goes here too, for the window of the installer.
     [string]$Report = "",
+    # How much room the new files need beside the old ones.
+    [int]$NeedMB = 0,
     [int]$StopLimit = 90,
     [int]$StartLimit = 120
 )
@@ -44,7 +46,9 @@ $OnlyOne = "Global\PlayoutTranscodeInstaller"
 
 function Get-Svc {
     $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
-    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName; Account = $s.StartName } }
+    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName
+        # Down by an accident: Windows starts it again in a moment, or has given up. 1077 is "not started yet".
+        Crashed = $s.State -eq "Stopped" -and $s.StartMode -eq "Auto" -and $s.ExitCode -notin 0, 1077 } }
 }
 function Send-SvcStop { & sc.exe stop $ServiceName | Out-Null }
 function Send-SvcStart { & sc.exe start $ServiceName | Out-Null }
@@ -120,11 +124,13 @@ function Read-Places {
     if (-not $data) { $data = [Environment]::GetEnvironmentVariable("PLAYOUT_TRANSCODE_DATA", "Machine") }
     if (-not $data) {
         $dir = Split-Path $exe
-        $under = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ -and "$dir\".StartsWith("$_\", "OrdinalIgnoreCase") }
+        $under = $dir -split '[\\/]' | Where-Object { $_.Trim() -in "Program Files", "Program Files (x86)", "ProgramFiles" }
         # A new one never keeps its data beside the program, wherever that is.
         $data = if ($under -or -not $script:Svc) { Join-Path $env:ProgramData $ServiceName } else { $dir }
     }
-    if (-not $config) { $config = Join-Path $data "config.toml" }
+    # A \ at the end would escape the quote after it.
+    $data = $data.TrimEnd("\"); if ($data.EndsWith(":")) { $data += "\." }
+    if (-not $config) { $config = [IO.Path]::Combine($data, "config.toml") }   # not Join-Path: its drive may be away
     $script:DataDir = $data; $script:ConfigPath = $config
 }
 function Get-ServicePath { '"{0}" service-run --data-dir "{1}" --config "{2}"' -f (Join-Path $InstallDir $ExeName), $script:DataDir, $script:ConfigPath }
@@ -165,7 +171,8 @@ function Get-Busy {
     $air = if ($health) { $health.air_guard }
     $player = $programs | Where-Object { $_.Name -match '^(casparcg|aether|playout_app)' } | Select-Object -First 1
     if ($air -and $air.on_air) { Say "- Aether says that it is on air." "- Ο Aether λέει ότι είναι στον αέρα." }
-    elseif ($player -and -not ($air -and $air.heard -and -not $air.contact_lost)) {
+    # Older versions do not say how old the last word of Aether is, and then it does not count.
+    elseif ($player -and -not ($air -and $air.off_air_now)) {
         Say "- $($player.Name) is running on this PC, and it is not known if it is on air." "- Σε αυτό το PC τρέχει το $($player.Name), και δεν είναι γνωστό αν είναι στον αέρα."
     }
 }
@@ -181,6 +188,11 @@ function Assert-NoOther {
     $other = Get-Programs | Where-Object { $_.Path -and $_.Id -ne $PID -and $_.Id -ne $mine -and ($mine -eq 0 -or $_.Parent -ne $mine) -and $_.Name -eq $ExeName -and
         $_.Path.StartsWith("$InstallDir\", "OrdinalIgnoreCase") } | Select-Object -First 1
     if ($other) { Stop-With 20 (Say "$($other.Path) was started by hand and is still open (process $($other.Id)). Close it first." "Το $($other.Path) άνοιξε με το χέρι και τρέχει ακόμη (διεργασία $($other.Id)). Κλείσε το πρώτα.") }
+}
+
+function Assert-Room {
+    $free = try { (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($InstallDir))).AvailableFreeSpace / 1MB } catch { return }
+    if ($free -lt $NeedMB) { Stop-With 20 (Say "The disk of $InstallDir has $([int]$free) MB free, and $NeedMB are needed. Nothing was changed." "Ο δίσκος του $InstallDir έχει $([int]$free) MB ελεύθερα, και χρειάζονται $NeedMB. Δεν άλλαξε τίποτα.") }
 }
 
 # ---- Stop and start ------------------------------------------------------------------------------
@@ -206,8 +218,11 @@ function Start-AndWait {
     $until = (Get-Date).AddSeconds($StartLimit); $down = 0
     while ((Get-Date) -lt $until) {
         Start-Sleep -Milliseconds 500
-        if ((Get-Svc).State -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application" } ; continue }
+        $state = (Get-Svc).State
+        if ($state -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application" } ; continue }
         $down = 0
+        # One that is stopping can still answer.
+        if ($state -ne "Running") { continue }
         $h = Get-Health
         if ($h) {
             Log "Version $($h.version) answers at $(Get-Url)"
@@ -216,6 +231,18 @@ function Start-AndWait {
         }
     }
     "it did not answer at $(Get-Url) in $StartLimit seconds"
+}
+# It was asked to stop and did not in time. It may still do it, and then nobody would start it.
+function Resume-AfterStop {
+    $until = (Get-Date).AddSeconds($StartLimit); $steady = 0
+    while ((Get-Date) -lt $until) {
+        $state = (Get-Svc).State
+        if ($state -eq "Stopped") { return Start-AndWait }
+        # It has not taken the request at all.
+        if ($state -eq "Running" -and (Get-Health)) { if (++$steady -ge 10) { return } } else { $steady = 0 }
+        Start-Sleep -Milliseconds 500
+    }
+    "it is still stopping"
 }
 
 # ---- The files -----------------------------------------------------------------------------------
@@ -234,17 +261,31 @@ function Assert-Whole($dir) {
     if ($bad) { Stop-With 20 (Say "The new files are not whole ($bad). Is the disk full? Nothing was changed." "Τα νέα αρχεία δεν είναι πλήρη ($bad). Μήπως γέμισε ο δίσκος; Δεν άλλαξε τίποτα.") }
 }
 
+# .old holds what was moved out of the way, and .moving in it says how to undo that. The note is there
+# from before the first move until the new version has answered: where the files came from, a line for
+# each (was there one before? 1/0), and an end, so that half a note is not taken for a whole one.
 $OldDir = { Join-Path $InstallDir ".old" }
-# The note is there from before the first move until the new version has answered. First where the files
-# came from, then a line for each: was there one before (1/0), and its name.
 $Note = { Join-Path (& $OldDir) ".moving" }
+
+function Write-Note([string[]]$lines) {
+    $s = [IO.File]::Create("$(& $Note).new")
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`nend")
+        $s.Write($bytes, 0, $bytes.Length)
+        # On the disk itself before the first file moves.
+        $s.Flush($true)
+    } finally { $s.Dispose() }
+    [IO.File]::Move("$(& $Note).new", (& $Note))
+}
 
 function Switch-Files($from) {
     $old = & $OldDir
+    # What is in there would be taken for the version of now.
+    if (Test-Any $old) { throw "$old is still there" }
     New-Item -ItemType Directory -Force $InstallDir, $old | Out-Null
     # The program last: whatever starts before that is still the old one, whole.
     $names = @(Get-ChildItem -LiteralPath $from -Force | Sort-Object { $_.Name -eq $ExeName }, Name | ForEach-Object { $_.Name })
-    [IO.File]::WriteAllLines((& $Note), [string[]]@($from; $names | ForEach-Object { "$([int](Test-Any (Join-Path $InstallDir $_)))|$_" }))
+    Write-Note @($from; $names | ForEach-Object { "$([int](Test-Any (Join-Path $InstallDir $_)))|$_" })
     foreach ($name in $names) {
         $new = Join-Path $from $name; $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name
         if (-not (Test-Any $here)) { Move-Any $new $here }
@@ -252,32 +293,40 @@ function Switch-Files($from) {
         else { Move-Any $here $aside; Move-Any $new $here }
     }
 }
-# Can be stopped at any point and run again.
+# Can be stopped at any point and run again. What goes back is what is there to go back, and not what a
+# note says: the note only tells which files are new.
 function Undo-Switch {
     $old = & $OldDir
     if (-not (Test-Any (& $Note))) { return }
+    $from, $lines = [IO.File]::ReadAllText((& $Note)) -split "`n"
+    if (-not $lines -or $lines[-1] -ne "end") { Log "The note of what was moved is damaged. The old files go back all the same"; $from = ""; $lines = @() }
     $bin = Join-Path $old ".undone"
     Remove-Tree $bin
-    New-Item -ItemType Directory $bin | Out-Null
-    $from, $lines = [IO.File]::ReadAllLines((& $Note))
     # On the way back to the version before: that one is kept.
-    if ((Split-Path $from -Leaf) -eq "previous" -and (Test-Any $from)) { $bin = $from }
+    if ($from -and (Split-Path $from -Leaf) -eq "previous" -and (Test-Any $from)) { $bin = $from } else { New-Item -ItemType Directory $bin | Out-Null }
+    foreach ($name in Get-ChildItem -LiteralPath $old -Force | Where-Object { $_.Name -notin ".moving", ".moving.new", ".undone" } | ForEach-Object { $_.Name }) {
+        $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name; $out = Join-Path $bin $name
+        if (-not (Test-Any $here)) { Move-Any $aside $here }
+        elseif ($name -eq $ExeName) { Move-Any $aside $here $out }
+        else { Move-Any $here $out; Move-Any $aside $here }
+    }
     foreach ($line in $lines) {
-        $was, $name = $line -split "\|", 2
-        $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name
-        if ($was -eq "1" -and -not (Test-Any $aside)) { continue }
-        if (Test-Any $here) { Move-Any $here (Join-Path $bin $name) }
-        if ($was -eq "1") { Move-Any $aside $here }
+        if ($line -match '^0\|(.+)$' -and (Test-Any (Join-Path $InstallDir $Matches[1]))) { Move-Any (Join-Path $InstallDir $Matches[1]) (Join-Path $bin $Matches[1]) }
     }
     Remove-Item -LiteralPath (& $Note)
-    try { Remove-Tree $old } catch { Log "$old can be deleted: $_" }
+    Clear-Old
+}
+# With no note, .old is either the whole version before, or what an undo has left.
+function Clear-Old {
+    $old = & $OldDir; $previous = Join-Path $InstallDir "previous"
+    if (-not (Test-Any $old)) { return }
+    try {
+        if (Test-Any (Join-Path $old $ExeName)) { Remove-Tree $previous; Move-Any $old $previous } else { Remove-Tree $old }
+    } catch { Log "$old could not be put away: $($_.Exception.Message)" }
 }
 function Complete-Switch {
-    $old = & $OldDir; $previous = Join-Path $InstallDir "previous"
     if (Test-Any (& $Note)) { Remove-Item -LiteralPath (& $Note) }
-    if (-not (Test-Any $old)) { return }
-    if (-not (Get-ChildItem -LiteralPath $old -Force)) { Remove-Tree $old; return }
-    try { Remove-Tree $previous; Move-Any $old $previous } catch { Log "The version before stays in ${old}: $_" }
+    Clear-Old
 }
 
 function Set-Links([bool]$new) {
@@ -292,6 +341,9 @@ function Set-Links([bool]$new) {
 
 # ---- The actions ---------------------------------------------------------------------------------
 
+function Assert-From($from) {
+    if ($from -and -not (Test-Any (Join-Path $from $ExeName))) { Stop-With 20 (Say "There is no version in $from. Nothing was changed." "Δεν υπάρχει έκδοση στο $from. Δεν άλλαξε τίποτα.") }
+}
 function Install-It($from) {
     if ($Action -eq "Install") { Assert-Whole $from }
     if (-not $from -and -not (Test-Any (Join-Path $InstallDir $ExeName))) { Stop-With 20 "$ExeName is not in $InstallDir" }
@@ -299,28 +351,36 @@ function Install-It($from) {
     Assert-Quiet
     $before = $script:Svc
     $ran = $before -and $before.State -ne "Stopped"
+    # Or an upgrade that was cut short has left it down.
+    $crashed = $before -and -not $ran -and ($before.Crashed -or (Test-Any (& $Note)))
     New-Item -ItemType Directory -Force (Join-Path $script:DataDir "logs") | Out-Null
     $script:LogFile = Join-Path $script:DataDir "logs\installer.log"
     Log "$Action in $InstallDir, data in $script:DataDir"
 
+    if (-not (Test-Any (& $Note))) {
+        Clear-Old
+        if (Test-Any (& $OldDir)) { Stop-With 20 (Say "$(& $OldDir) could not be put away. Is something in it or in `"previous`" open? Nothing was changed." "Το $(& $OldDir) δεν μπόρεσε να μετακινηθεί. Μήπως κάτι μέσα του ή μέσα στο `"previous`" είναι ανοιχτό; Δεν άλλαξε τίποτα.") }
+        Assert-From $from
+    }
+
     if ($ran) {
         Log "Stopping the service"
         if (-not (Stop-AndWait)) {
-            # It may still stop, later, and then nobody would start it.
-            $again = Start-AndWait
-            $and = if ($again) { Say "It does not answer either: restart the PC when it can be done." "Ούτε απαντά: κάνε επανεκκίνηση του PC όταν γίνεται." } else { Say "It is running." "Τρέχει κανονικά." }
+            $again = Resume-AfterStop
+            $and = if ($again) { Say "And now $again. Restart the PC when it can be done." "Τώρα δεν απαντά ($again). Κάνε επανεκκίνηση του PC όταν γίνεται." } else { Say "It is running." "Τρέχει κανονικά." }
             Stop-With $(if ($again) { 22 } else { 20 }) (Say "The service did not stop in $StopLimit seconds, so nothing was changed. $and" "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν άλλαξε τίποτα. $and")
         }
     }
     $made = $false; $moved = $false
     try {
-        if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch }
-        elseif (Test-Any (& $OldDir)) { Complete-Switch }
+        if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch; Assert-From $from }
         if ($from) { Log "Changing the files"; $moved = $true; Switch-Files $from }
         $path = Get-ServicePath
         if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
         elseif ($before.Path -ne $path) { Log "The service starts from $InstallDir now"; Set-SvcPath $path }
-        if ($ran -or -not $before) {
+        if ($ran -or $crashed -or -not $before) {
+            # Windows itself starts one that has crashed, and that could have been in the middle.
+            if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
             Log "Starting the service"
             $why = Start-AndWait
             if ($why) { throw "The new version did not start: $why" }
@@ -333,8 +393,13 @@ function Install-It($from) {
             if (-not (Stop-AndWait)) { throw "the service does not stop" }
             if ($made) { Remove-Svc }
             elseif ($before -and (Get-Svc).Path -ne $before.Path) { Set-SvcPath $before.Path }
-            if ($moved) { Undo-Switch }
-            if ($ran) { $why = Start-AndWait; if ($why) { throw $why } }
+            try { if ($moved) { Undo-Switch } }
+            finally {
+                # Also with files that did not go back: what there is may work.
+                if ($crashed) { Send-SvcStart }
+                $why = if ($ran) { Start-AndWait }
+            }
+            if ($why) { throw $why }
         } catch {
             Log "And the version before is not back: $_"
             Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $_`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $_`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
@@ -344,7 +409,7 @@ function Install-It($from) {
     }
     # From here on the new version is in place and works, whatever happens to a shortcut.
     try { Set-Links (-not $before) } catch { Log "No shortcut: $_" }
-    $done = if (-not $ran -and $before) { Say "Done. The service was stopped, and stays stopped." "Έγινε. Η υπηρεσία ήταν σταματημένη, και μένει σταματημένη." } else { Say "Done. PlayoutTranscode is at $(Get-Url)" "Έγινε. Το PlayoutTranscode είναι στο $(Get-Url)" }
+    $done = if (-not $ran -and -not $crashed -and $before) { Say "Done. The service was stopped, and stays stopped." "Έγινε. Η υπηρεσία ήταν σταματημένη, και μένει σταματημένη." } else { Say "Done. PlayoutTranscode is at $(Get-Url)" "Έγινε. Το PlayoutTranscode είναι στο $(Get-Url)" }
     if (-not $before) {
         $done += "`r`n`r`n" + (Say "The account of the service, $Account, needs the right to change the media folders:" "Ο λογαριασμός της υπηρεσίας, $Account, θέλει δικαίωμα αλλαγής στους φακέλους των media:") +
             "`r`nicacls `"<folder>`" /grant `"${Account}:(OI)(CI)M`" /T"
@@ -361,6 +426,7 @@ function Uninstall-It {
         if ((Test-Any (Join-Path $script:DataDir "logs"))) { $script:LogFile = Join-Path $script:DataDir "logs\installer.log" }
         Log "Removing the service"
         if (-not (Stop-AndWait)) { Stop-With 20 (Say "The service did not stop in $StopLimit seconds, so nothing was removed." "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν αφαιρέθηκε τίποτα.") }
+        $script:Changed = $true
         Remove-Svc
         foreach ($dir in Get-LinkFolders) { $f = Join-Path $dir "PlayoutTranscode.url"; if (Test-Any $f) { Remove-Item -LiteralPath $f } }
     }
@@ -369,6 +435,7 @@ function Uninstall-It {
     $sums = Join-Path $InstallDir "SHA256SUMS.txt"
     if (Test-Any $sums) { $names += [IO.File]::ReadAllLines($sums) | Where-Object { $_ } | ForEach-Object { ($_ -split "  ", 2)[1] } }
     $dirs = New-Object System.Collections.Generic.HashSet[string]
+    $script:Changed = $true
     foreach ($name in $names) {
         $file = Join-Path $InstallDir $name
         if (Test-Any $file) { Remove-Item -LiteralPath $file -Force }
@@ -385,7 +452,7 @@ function Uninstall-It {
 
 # Returns the exit code. The last message is in $script:Text.
 function Invoke-Action {
-    $code = 0; $script:LogFile = ""
+    $code = 0; $script:LogFile = ""; $script:Changed = $false
     $one = New-Object Threading.Mutex $false, $OnlyOne
     try {
         $script:InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
@@ -393,19 +460,15 @@ function Invoke-Action {
         if (-not $mine) { Stop-With 20 (Say "Another installation is running." "Τρέχει ήδη μια εγκατάσταση.") }
         Read-Places
         $said = switch ($Action) {
-            "Check" { Assert-NoOther; Assert-Quiet }
+            "Check" { Assert-Room; Assert-NoOther; Assert-Quiet }
             "Register" { Install-It "" }
             "Install" { if (-not $From) { throw "-From is missing" }; Install-It ([IO.Path]::GetFullPath($From).TrimEnd("\")) }
-            "Previous" {
-                $back = Join-Path $InstallDir "previous"
-                if (-not (Test-Any (Join-Path $back $ExeName))) { Stop-With 20 (Say "There is no version before this one in $back" "Δεν υπάρχει προηγούμενη έκδοση στο $back") }
-                Install-It $back
-            }
+            "Previous" { Install-It (Join-Path $InstallDir "previous") }
             "Uninstall" { Uninstall-It }
         }
     } catch {
         $code = $_.Exception.Data["code"]; $said = $_.Exception.Message
-        if (-not $code) { $code = 20; Log ($_ | Out-String) }
+        if (-not $code) { $code = if ($script:Changed) { 22 } else { 20 }; Log ($_ | Out-String) }
     } finally { if ($mine) { $one.ReleaseMutex() }; $one.Dispose() }
     $script:Text = @($said) -join "`r`n"
     $code
