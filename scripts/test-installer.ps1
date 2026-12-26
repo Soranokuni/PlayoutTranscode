@@ -231,6 +231,18 @@ try {
     $copies = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name | ForEach-Object { $_.Name })
     Is "copies that are kept" $copies.Count 5
     Is "the new one is one of them" ($copies[-1] -gt "upgrade-2026") $true
+    # The clock was ahead, and is right again.
+    foreach ($day in 1..6) { New-Item -ItemType Directory "$data\backups\upgrade-2091010$day-120000" | Out-Null }
+    Backup-Data
+    Is "the new one, by a clock that went back" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-$(Get-Date -Format yyyyMMdd)-*").Count 1
+    Is "copies" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*").Count 5
+    Remove-Item -Path "$data\backups\upgrade-2091*" -Recurse
+
+    Case "secrets in the copy of the settings"
+    $many = @('[server]', 'web_port = 4353', 'api_token = "S1"', '# api_token = "S2"', 'x = { a = 1, api_token = "S3" }', 'secret = """', 'S4', '"""', '"my-password" = "S5"', 'last = 1')
+    $safe = @(Hide-Secrets $many)
+    Is "a secret" ($safe -match "S\d") ""
+    Is "the rest" (($safe -match '^(\[server\]|web_port = 4353|last = 1)$') -join ",") "[server],web_port = 4353,last = 1"
     Is "what is not of the installer" ((Test-Path -LiteralPath "$data\backups\of a person") -and (Test-Path -LiteralPath "$data\backups\media_assets-2020-01-01.db")) $true
     Is "the version on disk" (Get-Parts $app) "f"
 
@@ -260,8 +272,35 @@ try {
     Is "exit code" (Run "Install" (New-Version "h")) 0
     ${function:Read-Places} = $realPlaces
     Is "settings and database" (Get-Data) $was
+    # Names that the service gives, and one of a person that is almost the same.
+    foreach ($f in "config.20261225-201500.bak.toml", "config.mine.bak.toml", "hardware-test.tmp", "backups\.media_assets-2026-12-25.db.1.tmp") { Set-Content -LiteralPath "$data\$f" "x" }
+
+    # An older folder of the program, whose uninstaller is still there.
+    $keep = $app; $id = $fake.Process.Id; $all = @(Get-ChildItem -LiteralPath $data -Recurse -File).Count
+    $app = Join-Path $root "older"; Copy-Item -LiteralPath (New-Version "o") $app -Recurse
+    Is "of an older folder, exit code" (Run "Uninstall" -Purge) 0
+    Is "said" ($Text -match "another folder") $true
+    Is "what is left of it" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+    $app = $keep
+    Is "the same program still runs" $fake.Process.Id $id
+    Is "the files of the data" @(Get-ChildItem -LiteralPath $data -Recurse -File).Count $all
+
+    $path = $fake.Path; $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"C:\.`""
+    Is "data in the root of a disk, exit code" (Run "Uninstall" -Purge) 20
+    Is "the same program still runs" $fake.Process.Id $id
+    $fake.Path = $path
+
+    $realRemove = ${function:Remove-Svc}
+    function Remove-Svc { & $realRemove; $script:held = [IO.File]::Open("$data\media_assets.db", "Open", "Read", "ReadWrite") }
+    Is "with the database open, exit code" (Run "Uninstall" -Purge) 22
+    ${function:Remove-Svc} = $realRemove
+    Is "said where" $Text.Contains($data) $true
+    Is "settings and database" (Get-Data) $was
+    $held.Dispose()
+    function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
     Is "exit code" (Run "Uninstall" -Purge) 0
-    Is "what is left" ((Get-ChildItem -LiteralPath $data -Recurse -File | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object) -join " ") "bin.txt film.mp4 logs\notes.txt media\film.mp4 media\sidecars\film.uuid.json"
+    ${function:Read-Places} = $realPlaces
+    Is "what is left" ((Get-ChildItem -LiteralPath $data -Recurse -File | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object) -join " ") "bin.txt config.mine.bak.toml film.mp4 logs\notes.txt media\film.mp4 media\sidecars\film.uuid.json"
     New-Item -ItemType Directory -Force "$data\logs" | Out-Null
     [IO.File]::WriteAllText("$data\logs\installer.log", $log)
 
@@ -271,7 +310,7 @@ try {
     Assert-Up "c"
 
     Case "a file is locked"
-    $d = New-Version "d"
+    $d = New-Version "d"; $MoveTries = 4
     foreach ($locked in "web-ui\dist\index.html", "PlayoutTranscode.exe", "Requirements\ffmpeg\bin\ffmpeg.txt") {
         if ($locked -eq "PlayoutTranscode.exe") {
             # The program itself cannot be held while it runs, so from the moment that it has stopped.
@@ -287,6 +326,7 @@ try {
         $d = New-Version "d"
     }
     Is "the version before is still kept" (Get-Parts "$app\previous") "b"
+    $MoveTries = 30
 
     Case "the new files are not whole, as with a full disk"
     [IO.File]::WriteAllText("$d\web-ui\dist\index.html", ""); $id = $fake.Process.Id
@@ -356,6 +396,7 @@ try {
     $fake.Slow = 0; $StopLimit = 20
 
     Case "something in the version before is held open"
+    $MoveTries = 4
     $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
     Is "the first upgrade, exit code" (Run "Install" (New-Version "d")) 0
     Is "the version on disk" (Get-Parts $app) "d"
@@ -364,6 +405,7 @@ try {
     Is "the same program still runs" $fake.Process.Id $id
     Is "the version on disk" (Get-Parts $app) "d"
     $held.Dispose()
+    $MoveTries = 30
     Is "when it is let go, exit code" (Run "Install" (New-Version "f")) 0
     Assert-Up "f"
     Is "the version before" (Get-Parts "$app\previous") "d"

@@ -49,6 +49,7 @@ $Account = "NT AUTHORITY\LocalService"
 $ExeName = "PlayoutTranscode.exe"
 $OnlyOne = "Global\PlayoutTranscodeInstaller"
 $KeepBackups = 5
+$MoveTries = 30       # half a second each
 
 # ---- Windows. The tests put their own in place of these. -----------------------------------------
 
@@ -113,7 +114,7 @@ function Move-Any($from, $to, $aside) {
             else { [IO.File]::Move($from, $to) }
             return
         } catch {
-            if ($try -ge 6) { throw (Say "$from could not be moved. Is something in it open? ($($_.Exception.InnerException.Message))" "Το $from δεν μετακινήθηκε. Μήπως κάτι μέσα του είναι ανοιχτό; ($($_.Exception.InnerException.Message))") }
+            if ($try -ge $MoveTries) { throw (Say "$from could not be moved. Is something in it open? ($($_.Exception.InnerException.Message))" "Το $from δεν μετακινήθηκε. Μήπως κάτι μέσα του είναι ανοιχτό; ($($_.Exception.InnerException.Message))") }
             Start-Sleep -Milliseconds 500
         }
     }
@@ -375,6 +376,16 @@ function Set-Links([bool]$new) {
 # With the service stopped. What the database has not taken in yet is in its -wal. The settings go
 # without their secrets: a copy is easier to come by than the original, and nobody remembers it.
 # The daily backups of the service are in the same folder, and it counts and deletes only its own.
+# A comment can hold an old one, and a table on one line or a text of many lines is left out whole.
+function Hide-Secrets([string[]]$lines) {
+    $until = ""
+    foreach ($line in $lines) {
+        if ($until) { if ($line.Contains($until)) { $until = "" }; continue }
+        if ($line -notmatch 'token|password|secret|credential|api_?key') { $line; continue }
+        if ($line -match '^\s*([\w.\-"'']*(?:token|password|secret|credential|api_?key)[\w.\-"'']*)\s*=\s*(.*)$') { "$($Matches[1]) = `"`"  # not copied"; $value = $Matches[2] } else { "# a line with a secret was here"; $value = $line }
+        foreach ($q in '"""', "'''") { if (([regex]::Matches($value, $q)).Count -eq 1) { $until = $q } }
+    }
+}
 function Backup-Data {
     $files = @(Get-DbFiles | Split-Path -Leaf)
     if (-not $files -and -not (Test-Any $script:ConfigPath)) { return }
@@ -389,17 +400,17 @@ function Backup-Data {
             if ((Get-FileHash -LiteralPath (Join-Path $script:DataDir $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path "$to.part" $name)).Hash) { throw "$name is not the same in the copy" }
         }
         if (Test-Any $script:ConfigPath) {
-            $lines = [IO.File]::ReadAllLines($script:ConfigPath) | ForEach-Object { $_ -replace '^(\s*[\w.\-"'']*(?:token|password|secret|credential|api_?key)[\w.\-"'']*\s*=).*$', '$1 ""  # not copied' }
-            [IO.File]::WriteAllLines((Join-Path "$to.part" "config.toml"), [string[]]@($lines), (New-Object Text.UTF8Encoding $false))
+            [IO.File]::WriteAllLines((Join-Path "$to.part" "config.toml"), [string[]]@(Hide-Secrets ([IO.File]::ReadAllLines($script:ConfigPath))), (New-Object Text.UTF8Encoding $false))
         }
         Move-Any "$to.part" $to
     } catch {
         $why = $_.Exception.Message
         try { Remove-Tree "$to.part" } catch { }
-        throw (Say "The database could not be copied first, so nothing was upgraded. Is the disk full? ($why)" "Δεν έγινε πρώτα αντίγραφο της βάσης, οπότε δεν έγινε αναβάθμιση. Μήπως γέμισε ο δίσκος; ($why)")
+        throw (Say "The database could not be copied first, so nothing was upgraded. Is the disk full, or the database open in another program? ($why)" "Δεν έγινε πρώτα αντίγραφο της βάσης, οπότε δεν έγινε αναβάθμιση. Μήπως γέμισε ο δίσκος, ή η βάση είναι ανοιχτή σε άλλο πρόγραμμα; ($why)")
     }
     Log "The database and the settings, as they were, are in $to"
-    Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*" | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}$' } | Sort-Object Name -Descending | Select-Object -Skip $KeepBackups |
+    # Never the one of now, which is not the last by name when the clock was ahead before.
+    Get-ChildItem -LiteralPath $all -Directory -Filter "upgrade-*" | Where-Object { $_.Name -match '^upgrade-\d{8}-\d{6}$' -and $_.FullName -ne $to } | Sort-Object Name -Descending | Select-Object -Skip ($KeepBackups - 1) |
         ForEach-Object { try { Remove-Tree $_.FullName } catch { Log "An old copy stays: $_" } }
 }
 function Copy-Any($from, $to) { [IO.File]::Copy($from, $to) }
@@ -407,13 +418,21 @@ function Copy-Any($from, $to) { [IO.File]::Copy($from, $to) }
 # Only what the service itself makes, by name. Somebody may have put the media in here too.
 function Remove-Data {
     $gone = @{
-        "." = "config.toml", "config.toml.tmp", "media_assets.db", "media_assets.db-wal", "media_assets.db-shm", "toolchain-hashes.json", "hardware-test.json", "playout-transcode.lock"
-        "backups" = "media_assets-*.db", "pre-migration-*.db", ".pre-migration-*.tmp"
+        "." = "config.toml", "config.toml.tmp", "media_assets.db", "media_assets.db-wal", "media_assets.db-shm", "toolchain-hashes.json", "toolchain-hashes.json.tmp", "hardware-test.json", "hardware-test.tmp", "playout-transcode.lock"
+        "backups" = "media_assets-*.db", ".media_assets-*.tmp", "pre-migration-*.db", ".pre-migration-*.tmp"
         "logs" = "*.log", "*.????-??-??"
         "previews" = "*.thumb.jpg", "*.film.jpg", "*.wave.json", "*.tmp"
-        "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe"
+        "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "*.exe.old", "ffmpeg-temp.zip"
     }
+    $db = Join-Path $script:DataDir "media_assets.db"
+    # Throws while anything has it open, and then nothing of it is deleted.
+    if (Test-Any $db) { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose() }
     if (Test-Any $script:ConfigPath) { Remove-Item -LiteralPath $script:ConfigPath -Force }
+    # What the page of the settings has kept of it, with the token.
+    $dir = Split-Path $script:ConfigPath
+    if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force } }
+    Remove-Tree (Join-Path $script:DataDir "hardware-test.tmp.d")
+    Get-Item -Path "$([WildcardPattern]::Escape((Join-Path $script:DataDir "bin")))\.staging-*" -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Tree $_.FullName }
     $script:LogFile = ""
     foreach ($sub in $gone.Keys) {
         $dir = [IO.Path]::GetFullPath((Join-Path $script:DataDir $sub))
@@ -507,8 +526,12 @@ function Install-It($from) {
 }
 
 function Uninstall-It {
-    # Of another folder, if there are two: that one stays.
-    if ($script:Svc -and $script:Svc.Path.TrimStart('"', " ") -notlike "$([WildcardPattern]::Escape($InstallDir))\*") { $script:Svc = $null }
+    # Of another folder, if there are two: that one stays, and the data that it works with.
+    $other = ""
+    if ($script:Svc -and $script:Svc.Path.TrimStart('"', " ") -notlike "$([WildcardPattern]::Escape($InstallDir))\*") { $other = $script:Svc.Path; $script:Svc = $null }
+    if ($Purge -and -not $other -and [IO.Path]::GetPathRoot($script:DataDir).TrimEnd("\") -eq [IO.Path]::GetFullPath($script:DataDir).TrimEnd("\")) {
+        Stop-With 20 (Say "The settings and the database are in $script:DataDir, among everything else of that disk. Remove without them, and delete them by hand. Nothing was changed." "Οι ρυθμίσεις και η βάση είναι στο $script:DataDir, μαζί με όλα τα άλλα του δίσκου. Κάνε αφαίρεση χωρίς αυτά, και σβήσε τα με το χέρι. Δεν άλλαξε τίποτα.")
+    }
     Assert-NoOther
     if ($script:Svc) {
         Assert-Quiet
@@ -536,8 +559,11 @@ function Uninstall-It {
     }
     foreach ($d in ".old", ".new", "previous") { Remove-Tree (Join-Path $InstallDir $d) }
     Log "Removed"
+    if ($other) { return (Say "The program in $InstallDir was removed. The service runs from another folder and stays, with its settings and its database: $other" "Το πρόγραμμα στο $InstallDir αφαιρέθηκε. Η υπηρεσία τρέχει από άλλο φάκελο και μένει, με τις ρυθμίσεις και τη βάση της: $other") }
     if ($Purge) {
-        Remove-Data
+        try { Remove-Data } catch {
+            Stop-With 22 (Say "PlayoutTranscode was removed, but not all of its data. Delete the rest by hand: $script:DataDir and $script:ConfigPath ($_)" "Το PlayoutTranscode αφαιρέθηκε, αλλά όχι όλα τα δεδομένα του. Σβήσε τα υπόλοιπα με το χέρι: $script:DataDir και $script:ConfigPath ($_)")
+        }
         return (Say "PlayoutTranscode was removed, with its settings and its database. The media and their sidecars are where they were." "Το PlayoutTranscode αφαιρέθηκε, μαζί με τις ρυθμίσεις και τη βάση του. Τα media και τα sidecars τους είναι εκεί που ήταν.")
     }
     Say "PlayoutTranscode was removed. The settings and the database are still in $script:DataDir, and the media where they were." "Το PlayoutTranscode αφαιρέθηκε. Οι ρυθμίσεις και η βάση είναι ακόμη στο $script:DataDir, και τα media εκεί που ήταν."

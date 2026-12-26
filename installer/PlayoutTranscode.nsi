@@ -257,9 +257,12 @@ FunctionEnd
 Section "Uninstall"
   InitPluginsDir
   File "/oname=$PLUGINSDIR\install.ps1" "..\dist\installer\install.ps1"
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(PURGE)" /SD IDNO IDNO keep
-  StrCpy $Purge "-Purge"
-keep:
+  ; With /PURGE it has been said already.
+  ${If} $Purge == ""
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(PURGE)" /SD IDNO IDNO keep
+    StrCpy $Purge "-Purge"
+  keep:
+  ${EndIf}
   Push "-Action Uninstall $Purge"
   Call un.RunAndAsk
   ${If} $Code <> 0

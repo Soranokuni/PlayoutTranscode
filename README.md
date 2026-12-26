@@ -577,7 +577,9 @@ and 11. It is made with `scripts\build-installer.ps1` (see
   stay where they are. It asks if the settings and the database should go too (the
   answer that is ready is No; silent: `uninstall.exe /S /PURGE`). Even then the
   media and their sidecars stay, and any file that the service did not make. A
-  password of the email server stays in the Credential Manager of the service.
+  password of the email server stays in the Credential Manager of the service. So
+  does `.playouttranscode-registry.json` in the target folder: a new installation
+  refuses that folder, and says why, until this file is deleted.
 - **Silent:** `/S`, and `/D=<folder>` last, without quotes. Exit codes: `0` done;
   `10` something would be interrupted, nothing changed (`/YES` goes on); `20` not
   done, nothing changed; `21` not done, the version before is back; `22` not done,
