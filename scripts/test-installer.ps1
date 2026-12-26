@@ -160,6 +160,41 @@ try {
     Is "the settings in the copy" ($settings.Contains("web_port = $Port") -and $settings.Contains('api_token = ""')) $true
     Is "the token in the copy" $settings.Contains("not-to-be-seen") $false
 
+    Case "the last change is still in the -wal, and the copy alone has it"
+    Add-Type 'using System; using System.Runtime.InteropServices; public static class Db {
+        const string D = "winsqlite3.dll"; // of Windows
+        [DllImport(D, CharSet = CharSet.Unicode)] static extern int sqlite3_open16(string file, out IntPtr db);
+        [DllImport(D, CharSet = CharSet.Unicode)] static extern int sqlite3_prepare16_v2(IntPtr db, string sql, int bytes, out IntPtr st, IntPtr tail);
+        [DllImport(D)] static extern int sqlite3_step(IntPtr st);
+        [DllImport(D)] static extern IntPtr sqlite3_column_text16(IntPtr st, int column);
+        [DllImport(D)] static extern int sqlite3_finalize(IntPtr st);
+        [DllImport(D)] static extern int sqlite3_close(IntPtr db);
+        public static string One(string file, string sql) {
+            IntPtr db, st; string r = null;
+            if (sqlite3_open16(file, out db) != 0) throw new Exception("open " + file);
+            if (sqlite3_prepare16_v2(db, sql, -1, out st, IntPtr.Zero) != 0) { sqlite3_close(db); throw new Exception("prepare " + sql); }
+            if (sqlite3_step(st) == 100) r = Marshal.PtrToStringUni(sqlite3_column_text16(st, 0));
+            sqlite3_finalize(st); sqlite3_close(db); return r;
+        }
+    }'
+    [void](Invoke-RestMethod "$(Get-Url)/api/folders/colors" -Method Put -UseBasicParsing -ContentType "application/json" -Headers @{ Authorization = "Bearer not-to-be-seen-0123456789abcdef"; "X-Aether-Client" = "test" } -Body '{"virtual_folder":"/last","color":"#123456"}')
+    # The program is cut off, as always here, and does not put its -wal away.
+    $realBackup = ${function:Backup-Data}
+    function Backup-Data { $script:wal = (Get-Item -LiteralPath "$data\media_assets.db-wal").Length; & $realBackup }
+    Is "exit code" (Run "Install" (New-Version "a")) 0
+    ${function:Backup-Data} = $realBackup
+    Is "something was in the -wal" ($wal -gt 0) $true
+    $last = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name -Descending)[0].FullName
+    $colour = "SELECT color FROM virtual_folder_colors WHERE virtual_folder = '/last'"
+    New-Item -ItemType Directory "$root\half", "$root\alone" | Out-Null
+    Copy-Item -LiteralPath "$last\media_assets.db" "$root\half"
+    Is "the change without the -wal" ([Db]::One("$root\half\media_assets.db", $colour)) ""
+    Copy-Item -Path "$last\media_assets.db*" "$root\alone"
+    Is "the change in the copy" ([Db]::One("$root\alone\media_assets.db", $colour)) "#123456"
+    Is "the copy is a whole database" ([Db]::One("$root\alone\media_assets.db", "PRAGMA integrity_check")) "ok"
+    Is "exit code" (Run "Install" (New-Version "b")) 0
+    Assert-Up "b"
+
     Case "back to the version before, and forth"
     Is "exit code" (Run "Previous") 0
     Assert-Up "a"
@@ -217,6 +252,15 @@ try {
 
     Case "the service had just crashed"
     $fake.Process.Kill(); $fake.Process.WaitForExit(); $fake.Crashed = $true
+    # Windows starts it again in the middle of the copy.
+    $realCopy = ${function:Copy-Any}; $before = @(Get-ChildItem -LiteralPath "$data\backups").Count
+    function Copy-Any($from, $to) { Send-SvcStart; for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 }; & $realCopy $from $to }
+    Is "started during the copy, exit code" (Run "Install" (New-Version "e")) 21
+    ${function:Copy-Any} = $realCopy
+    Is "copies" @(Get-ChildItem -LiteralPath "$data\backups").Count $before
+    for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 }
+    Assert-Up "c"
+    $fake.Process.Kill(); $fake.Process.WaitForExit()
     Is "exit code" (Run "Install" (New-Version "e")) 0
     Assert-Up "e"
     $fake.Crashed = $false

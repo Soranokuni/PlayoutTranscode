@@ -486,6 +486,9 @@ function Install-It($from) {
     try {
         if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch; Assert-From $from }
         # Also without a service: data of an earlier installation is taken over just the same.
+        # Windows may just have started one that had crashed. If it does that during the copy, the copy is
+        # refused, because the files are not the same or are open.
+        if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
         Backup-Data
         if ($from) { Log "Changing the files"; $moved = $true; Switch-Files $from }
         $path = Get-ServicePath
