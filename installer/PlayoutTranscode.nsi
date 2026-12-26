@@ -69,7 +69,7 @@ Function ${un}RunScript
   Delete "$PLUGINSDIR\said.txt"
   ; This program is 32-bit. The PowerShell that sees the same folders and services as the rest is the other one.
   StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  nsExec::ExecToLog '"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install.ps1" $0 -InstallDir "$INSTDIR" -Language $Lang -Report "$PLUGINSDIR\said.txt" $Yes'
+  nsExec::ExecToLog '"$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\install.ps1" $0 -InstallDir "$INSTDIR" -Language $Lang -Report "$PLUGINSDIR\said.txt" -Asked "$PLUGINSDIR\asked.txt" $Yes'
   Pop $Code
   StrCpy $Said ""
   ClearErrors
@@ -94,20 +94,15 @@ Function ${un}RunScript
   Pop $0
 FunctionEnd
 
-; Again until it is not a question any more.
+; Again until it is not a question any more. A yes is only for what the question showed (asked.txt).
 Function ${un}RunAndAsk
   Exch $0
+  again:
   Push $0
   Call ${un}RunScript
   ${If} $Code == 10
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$Said$\r$\n$\r$\n$(GO_ON)" /SD IDNO IDYES go
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$Said$\r$\n$\r$\n$(GO_ON)" /SD IDNO IDYES again
     StrCpy $Said "$Said$\r$\n$\r$\n$(NOT_NOW)"
-    Goto end
-  go:
-    StrCpy $Yes "-Yes"
-    Push $0
-    Call ${un}RunScript
-  end:
   ${EndIf}
   Pop $0
 FunctionEnd
@@ -180,7 +175,10 @@ Function .onInstFailed
   SetOutPath "$PLUGINSDIR"
   RMDir /r "$INSTDIR\.new"
   RMDir "$INSTDIR"
-  SetErrorLevel 20
+  ; Also after Fail, which has set its own.
+  ${If} $Code = 0
+    SetErrorLevel 20
+  ${EndIf}
 FunctionEnd
 
 Section "Install" SecInstall

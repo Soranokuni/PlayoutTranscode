@@ -176,6 +176,22 @@ try {
         function Get-Health { [pscustomobject]@{ service = "PlayoutTranscode"; version = "x"; air_guard = [pscustomobject]$air } }
         Is "with Aether saying $($air.on_air), heard $($air.heard), off air now $($air.off_air_now)" (Run "Check") $air.code
     }
+    # The window: a yes to an encode is not a yes to the channel, which came on air while the files were copied.
+    $Asked = "$root\asked.txt"
+    $encode = @{ Id = 1; Parent = $id; Name = "ffmpeg.exe" }; $others = @($encode)
+    $air = @{ on_air = $false; off_air_now = $true }
+    function Get-Health { [pscustomobject]@{ service = "PlayoutTranscode"; version = "x"; air_guard = [pscustomobject]$air } }
+    Is "an encode, the first time" (Run "Check") 10
+    Is "after the yes" (Run "Check") 0
+    $air = @{ on_air = $true; off_air_now = $false }
+    Is "on air since then" (Run "Install" $c) 10
+    Is "said" ($Text -match "on air") $true
+    Is "the same program still runs" $fake.Process.Id $id
+    $others = @(); Is "after the yes to that" (Run "Check") 0
+    $air = @{ on_air = $false; off_air_now = $true }; Is "off air" (Run "Check") 0
+    $air = @{ on_air = $true; off_air_now = $false }; Is "on air again" (Run "Check") 10
+    $others = @($encode); Is "with /YES for everything" (Run "Check" -Yes) 0
+    $Asked = ""; $others = @(@{ Id = 1; Parent = 1; Name = "casparcg.exe" })
     ${function:Get-Health} = $realHealth
     Is "with a clear yes" (Run "Install" $c -Yes) 0
     Assert-Up "c"
@@ -205,6 +221,9 @@ try {
 
     Case "removed"
     Set-Content -LiteralPath "$app\web-ui\notes.txt" "x"
+    $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
+    Is "with a file held open, exit code" (Run "Uninstall") 22
+    $held.Dispose()
     Is "exit code" (Run "Uninstall") 0
     Is "the service" ($null -eq $fake) $true
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
@@ -254,6 +273,25 @@ try {
     ${function:Undo-Switch} = $realUndo; ${function:Send-SvcStart} = $realStart; $StartLimit = 60
     Assert-Up "c"
 
+    Case "a copy from another folder has the port"
+    $foreign = "$root\foreign"; New-Item -ItemType Directory "$foreign\data" | Out-Null
+    Copy-Item -Path "$(New-Version "x")\*" $foreign -Recurse
+    [IO.File]::WriteAllText("$foreign\data\config.toml", [IO.File]::ReadAllText("$data\config.toml").Replace($root, "$foreign\data"))
+    $realSwitch = ${function:Switch-Files}; $StartLimit = 8
+    # The service is said to run, and does not listen.
+    function Send-SvcStart { $fake.Silent = $true }
+    function Switch-Files($from) {
+        & $realSwitch $from
+        $script:stranger = Start-Process -FilePath "$foreign\PlayoutTranscode.exe" -ArgumentList "--data-dir `"$foreign\data`" run" -WindowStyle Hidden -PassThru
+        for ($i = 0; $i -lt 60 -and $stranger.Id -notin @(Get-PortOwners); $i++) { Start-Sleep -Milliseconds 250 }
+        Is "it listens" ($stranger.Id -in @(Get-PortOwners)) $true
+    }
+    function Undo-Switch { $stranger.Kill(); $stranger.WaitForExit(); ${function:script:Send-SvcStart} = $realStart; $script:StartLimit = 60; & $realUndo }
+    Is "exit code" (Run "Install" (New-Version "d")) 21
+    Is "said who has it" ($Text -match "Port $Port is taken by PlayoutTranscode \(process $($stranger.Id)\)") $true
+    ${function:Undo-Switch} = $realUndo; ${function:Switch-Files} = $realSwitch; ${function:Send-SvcStart} = $realStart; $StartLimit = 60
+    Assert-Up "c"
+
     Case "the service does not stop"
     $fake.Stuck = $true; $StopLimit = 2; $id = $fake.Process.Id
     function Send-SvcStop { if (-not $fake.Stuck -and $fake.Process -and -not $fake.Process.HasExited) { $fake.Process.Kill(); $fake.Process.WaitForExit() } }
@@ -285,8 +323,10 @@ try {
     Case "the old files cannot go back"
     $realUndo = ${function:Undo-Switch}
     function Undo-Switch { throw "something else is wrong" }
+    $starts = 0; function Send-SvcStart { $script:starts++; & $realStart }
     Is "exit code" (Run "Install" (New-Version "g" "$env:WINDIR\System32\where.exe")) 22
-    ${function:Undo-Switch} = $realUndo
+    Is "a start all the same" $starts 2
+    ${function:Undo-Switch} = $realUndo; ${function:Send-SvcStart} = $realStart
     Is "the next time, exit code" (Run "Install" (New-Version "h")) 0
     Assert-Up "h"
     Is "the version before" (Get-Parts "$app\previous") "f"
@@ -310,7 +350,11 @@ try {
             try { Undo-Switch } catch { }
             ${function:Move-Any} = $realMove
         }
+        $script:gone = 0
+        function Move-Any($from, $to, $aside) { & $realMove $from $to $aside; if (-not (Test-Path -LiteralPath "$app\PlayoutTranscode.exe")) { $script:gone++ } }
         Undo-Switch
+        ${function:Move-Any} = $realMove
+        Is "moments without a program on the way back" $gone 0
         Is "after $cut moves, put right" (Get-Parts $app) "c"
         $steps++
         if ($whole) { break }
@@ -389,7 +433,7 @@ try {
     Is "the token in the log" $log.Contains("not-to-be-seen") $false
     Is "the log says something" ($log.Length -gt 1000) $true
 } finally {
-    if ($fake -and $fake.Process -and -not $fake.Process.HasExited) { $fake.Process.Kill(); $fake.Process.WaitForExit() }
+    foreach ($p in $fake.Process, $stranger) { if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit() } }
     for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $root); $i++) { Start-Sleep -Milliseconds 300; Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if (Test-Path -LiteralPath $root) { $failed += "left behind: $root" }

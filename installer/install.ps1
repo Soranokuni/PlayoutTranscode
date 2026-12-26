@@ -28,6 +28,9 @@ param(
     [string]$From = "",
     # Interrupt encodes, and go on while the channel may be on air.
     [switch]$Yes,
+    # For a window that asks. What the last question showed is kept in this file, and running again with it
+    # is a yes to exactly that: for anything new the answer is 10 once more.
+    [string]$Asked = "",
     [ValidateSet("en", "el")][string]$Language = "en",
     # The last message goes here too, for the window of the installer.
     [string]$Report = "",
@@ -80,6 +83,8 @@ function Grant-DataDir {
     & icacls.exe $script:DataDir /grant "${Account}:(OI)(CI)M" /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Log "icacls returned $LASTEXITCODE. The service may not be able to write to $script:DataDir." }
 }
+# Only the process that listens there can answer for the service.
+function Get-PortOwners { Get-NetTCPConnection -State Listen -LocalPort (Get-Url).Split(":")[-1] -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
 function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
 # ---- Small things --------------------------------------------------------------------------------
@@ -150,8 +155,10 @@ function Get-Url {
     if ($address.Contains(":")) { $address = "[$address]" }
     "http://${address}:$port"
 }
+# Of the service, and not of a copy that somebody has opened from another folder on the same port.
 function Get-Health {
     try {
+        if ((Get-Svc).ProcessId -notin @(Get-PortOwners)) { return }
         $r = [Net.WebRequest]::Create("$(Get-Url)/api/health"); $r.Timeout = 3000; $r.Proxy = $null
         $answer = $r.GetResponse()
         try { $h = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd() | ConvertFrom-Json } finally { $answer.Dispose() }
@@ -165,22 +172,26 @@ function Get-Busy {
     $programs = @(Get-Programs)
     if ($script:Svc -and $script:Svc.ProcessId) {
         $n = @($programs | Where-Object { $_.Parent -eq $script:Svc.ProcessId -and $_.Name -match '^ff(mpeg|probe)\.exe$' }).Count
-        if ($n) { Say "- FFmpeg is working on a file. That file starts again from its beginning afterwards." "- Το FFmpeg δουλεύει ένα αρχείο. Το αρχείο αυτό θα ξαναρχίσει μετά από την αρχή." }
+        if ($n) { @{ Kind = "encode"; Text = Say "- FFmpeg is working on a file. That file starts again from its beginning afterwards." "- Το FFmpeg δουλεύει ένα αρχείο. Το αρχείο αυτό θα ξαναρχίσει μετά από την αρχή." } }
     }
     $health = if ($script:Svc -and $script:Svc.State -ne "Stopped") { Get-Health }
     $air = if ($health) { $health.air_guard }
     $player = $programs | Where-Object { $_.Name -match '^(casparcg|aether|playout_app)' } | Select-Object -First 1
-    if ($air -and $air.on_air) { Say "- Aether says that it is on air." "- Ο Aether λέει ότι είναι στον αέρα." }
+    if ($air -and $air.on_air) { @{ Kind = "air"; Text = Say "- Aether says that it is on air." "- Ο Aether λέει ότι είναι στον αέρα." } }
     # Older versions do not say how old the last word of Aether is, and then it does not count.
     elseif ($player -and -not ($air -and $air.off_air_now)) {
-        Say "- $($player.Name) is running on this PC, and it is not known if it is on air." "- Σε αυτό το PC τρέχει το $($player.Name), και δεν είναι γνωστό αν είναι στον αέρα."
+        @{ Kind = "maybe air"; Text = Say "- $($player.Name) is running on this PC, and it is not known if it is on air." "- Σε αυτό το PC τρέχει το $($player.Name), και δεν είναι γνωστό αν είναι στον αέρα." }
     }
 }
 function Assert-Quiet {
     $why = @(Get-Busy)
+    $known = @(if ($Asked -and (Test-Any $Asked)) { [IO.File]::ReadAllLines($Asked) })
+    # What has ended since is forgotten: if it comes back, it is new.
+    if ($Asked) { [IO.File]::WriteAllLines($Asked, [string[]]@($why | ForEach-Object { $_.Kind })) }
     if (-not $why) { return }
-    if ($Yes) { Log ("Going on, as asked, although:`r`n" + ($why -join "`r`n")); return }
-    Stop-With 10 ($why -join "`r`n")
+    $text = ($why | ForEach-Object { $_.Text }) -join "`r`n"
+    if ($Yes -or -not ($why | Where-Object { $_.Kind -notin $known })) { Log "Going on, as asked, although:`r`n$text"; return }
+    Stop-With 10 $text
 }
 # A copy that somebody started by hand holds the database, and the service would not start beside it.
 function Assert-NoOther {
@@ -212,6 +223,10 @@ function Stop-AndWait {
         Start-Sleep -Milliseconds 300
     }
 }
+function Get-PortNote {
+    $id = Get-PortOwners | Where-Object { $_ -ne (Get-Svc).ProcessId } | Select-Object -First 1
+    if ($id) { ". Port $((Get-Url).Split(":")[-1]) is taken by $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name) (process $id)" }
+}
 # Returns why not, or nothing.
 function Start-AndWait {
     Send-SvcStart
@@ -219,7 +234,7 @@ function Start-AndWait {
     while ((Get-Date) -lt $until) {
         Start-Sleep -Milliseconds 500
         $state = (Get-Svc).State
-        if ($state -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application" } ; continue }
+        if ($state -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application$(Get-PortNote)" } ; continue }
         $down = 0
         # One that is stopping can still answer.
         if ($state -ne "Running") { continue }
@@ -230,7 +245,7 @@ function Start-AndWait {
             return
         }
     }
-    "it did not answer at $(Get-Url) in $StartLimit seconds"
+    "it did not answer at $(Get-Url) in $StartLimit seconds$(Get-PortNote)"
 }
 # It was asked to stop and did not in time. It may still do it, and then nobody would start it.
 function Resume-AfterStop {
