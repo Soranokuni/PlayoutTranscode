@@ -265,14 +265,14 @@ try {
     Assert-Up "e"
     $fake.Process.Kill(); $fake.Process.WaitForExit()
     $realRoom = ${function:Assert-RoomForCopy}
-    function Assert-RoomForCopy { & $realRoom; Send-SvcStart }
+    function Assert-RoomForCopy { & $realRoom; Send-SvcStart; for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 } }
     Is "started just before the copy, exit code" (Run "Install" (New-Version "j")) 0
     ${function:Assert-RoomForCopy} = $realRoom
     Assert-Up "j"
     # It wrote, put its -wal away, wrote again and fell, all between two files of the copy.
     Send-SvcStop
     foreach ($f in "media_assets.db", "media_assets.db-wal") { [IO.File]::Copy("$data\$f", "$root\$f") }
-    function Copy-Any($from, $to) { & $realCopy $from $to; if ($from -like "*.db") { [IO.File]::AppendAllText($from, "x") } }
+    function Copy-Any($from, $to) { & $realCopy $from $to; if ($from -like "*-wal") { [IO.File]::AppendAllText("$data\media_assets.db", "x") } }
     Is "a database that changed after its copy" $(try { Backup-Data; "taken" } catch { "refused" }) "refused"
     ${function:Copy-Any} = $realCopy
     foreach ($f in "media_assets.db", "media_assets.db-wal") { [IO.File]::Copy("$root\$f", "$data\$f", $true) }
