@@ -499,6 +499,36 @@ pub enum Processed {
     SameSourceRuns(i64),
 }
 
+/// A job that was here already is looked at (again).
+fn begin_probing(
+    queue: &jobs::JobQueue,
+    config: &config::AppConfig,
+    id: &str,
+    uuid: &str,
+    fingerprint: i64,
+) {
+    let _ = queue.transition(id, jobs::JobPhase::Probing, Some("Probing".to_string()), |j| {
+        j.waiting_for_slot = false;
+        j.priority = Default::default();
+        j.uuid = Some(uuid.to_string());
+        j.fingerprint = Some(fingerprint);
+        j.error = None;
+        j.error_category = None;
+        j.finished_at = None;
+        // Here and not only when the encode is planned: with the 1 of a new
+        // record, a crash while the file is looked at was its last attempt.
+        j.max_attempts = config.effective_retry_policy().max_attempts.max(1);
+        // A record re-queued by crash recovery kept the progress of the run
+        // that died, so a probing job showed "54%".
+        j.progress = 0.0;
+        j.current_frame = 0;
+        j.current_time_ms = 0;
+        j.encode_fps = 0.0;
+        j.encode_bitrate.clear();
+        j.encode_speed.clear();
+    });
+}
+
 pub fn process_file_sync(
     queue: &jobs::JobQueue,
     tools: &bootstrap::ToolPaths,
@@ -1662,29 +1692,7 @@ fn process_file_inner(
     // the id, created_at and attempt count all carry over.
     let job = match existing_job.as_ref() {
         Some(prior) => {
-            let uuid = metadata_uuid.clone();
-            let _ = queue.transition(
-                &prior.id,
-                jobs::JobPhase::Probing,
-                Some("Probing".to_string()),
-                |j| {
-                    j.waiting_for_slot = false;
-                    j.priority = Default::default();
-                    j.uuid = Some(uuid);
-                    j.fingerprint = Some(fingerprint);
-                    j.error = None;
-                    j.error_category = None;
-                    j.finished_at = None;
-                    // A record re-queued by crash recovery kept the progress
-                    // of the run that died, so a probing job showed "54%".
-                    j.progress = 0.0;
-                    j.current_frame = 0;
-                    j.current_time_ms = 0;
-                    j.encode_fps = 0.0;
-                    j.encode_bitrate.clear();
-                    j.encode_speed.clear();
-                },
-            );
+            begin_probing(queue, config, &prior.id, &metadata_uuid, fingerprint);
             queue.get(&prior.id).unwrap_or_else(|| prior.clone())
         }
         None => {
@@ -6085,8 +6093,7 @@ mod tests {
             assert_eq!(queue.get(&id).unwrap().phase, jobs::JobPhase::Skipped);
             queue.requeue_for_retry(&id, "retry").unwrap();
             if down != Down::BeforeItBegins {
-                queue.update(&id, |j| j.max_attempts = 2);
-                queue.transition(&id, jobs::JobPhase::Probing, None, |_| {}).unwrap();
+                begin_probing(&queue, &cfg, &id, "again", bytes);
                 saved(&id, "probing").await;
             }
             if down == Down::StoppedInTheMiddle {
@@ -6099,11 +6106,19 @@ mod tests {
             offer(&queue);
             let after = queue.get(&id).unwrap();
             assert_eq!((queue.all().len(), after.phase), (1, jobs::JobPhase::Failed), "{down:?}: {:?}", after.error);
+            // Looked at and no video, not "the worker crashed".
+            assert_ne!(after.error_category.as_deref(), Some("lease_expired"), "{down:?}");
             saved(&id, "failed").await;
 
-            // One question, one answer: the next start leaves the file alone.
+            // One question, one answer: the next start leaves the file alone,
+            // also when the job was ended by somebody who does not know the
+            // mark (1.0.0, or the recovery above).
+            sqlx::query("UPDATE transcode_jobs SET look_again = 1").execute(&pool).await.unwrap();
             let (queue, _persister) = start().await;
             assert!(!queue.get(&id).unwrap().look_again, "{down:?}");
+            offer(&queue);
+            assert!(queue.all().iter().all(|j| j.id == id || j.phase == jobs::JobPhase::Skipped), "{down:?}");
+            assert_eq!(queue.get(&id).unwrap().phase, jobs::JobPhase::Failed, "{down:?}");
             pool.close().await;
             let _ = std::fs::remove_dir_all(&root);
         }
