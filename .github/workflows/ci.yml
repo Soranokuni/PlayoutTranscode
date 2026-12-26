@@ -244,6 +244,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -253,6 +255,10 @@ jobs:
         with:
           path: ffmpeg-zip
           key: ffmpeg-zip-${{ hashFiles('src/bootstrap.rs') }}
+
+      # The runners do not have it any more. The version we build with here too.
+      - name: Get NSIS
+        run: choco install nsis --version 3.13.0 --yes --no-progress
 
       # In the PowerShell of Windows itself, which is what a PC has.
       - name: scripts/build-installer.ps1
