@@ -1,101 +1,496 @@
-# Registers the service after its files are in place. Run as administrator, from the folder of the program.
-#
-# T2-1: the service is registered against `service-run`, the Service Control
-# Manager entry point, not `run`. `run` is a plain console program: the SCM
-# waits for a status report that never arrives and fails the start with
-# error 1053 after 30 s, which is why "Install as Windows Service" never
-# produced a working service (F-11).
-#
-# It runs as NT AUTHORITY\LocalService, not LocalSystem: the service needs
-# filesystem access to the media folders and nothing else, and LocalSystem
-# hands a compromised FFmpeg invocation the whole machine.
-#
-# Because LocalService cannot write under Program Files, all mutable state
-# lives in %ProgramData%\PlayoutTranscode (T2-2), created and ACL'd here.
+﻿<#
+.SYNOPSIS
+    Installs, upgrades and removes PlayoutTranscode. PlayoutTranscode-Setup.exe runs this; so can a person, as administrator.
+
+.DESCRIPTION
+    Register    (no -Action) The files are in this folder already: make the service and start it.
+    Check       What would be interrupted now. Changes nothing.
+    Install     Put the files of -From in place of the ones in -InstallDir.
+    Previous    Back to the version before the last upgrade, which is kept in <InstallDir>\previous.
+    Uninstall   Remove the service and the program. Settings, database, sidecars and media stay.
+
+    An upgrade stops the service, moves the old files aside, moves the new ones in, and starts it.
+    If anything in this goes wrong, also if the new version does not come up, the old files go back
+    and the old version starts. If the PC goes down half way, the next run puts it right.
+
+    The service runs `service-run`, the entry point of the Service Control Manager, and not `run`: that
+    one is a console program, and its start fails with error 1053. The account is NT AUTHORITY\LocalService:
+    it needs the media folders and nothing else. It cannot write under Program Files, so everything that
+    changes is in %ProgramData%\PlayoutTranscode.
+
+    Exit codes: 0 done. 10 something is running that has to be interrupted: again with -Yes. 20 not done, and
+    nothing was changed. 21 not done, the version before is back. 22 not done, and a person has to look.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("Register", "Check", "Install", "Previous", "Uninstall", "None")][string]$Action = "Register",
+    [string]$InstallDir = $PSScriptRoot,
+    [string]$From = "",
+    # Interrupt encodes, and go on while the channel may be on air.
+    [switch]$Yes,
+    # For a window that asks. What the last question showed is kept in this file, and running again with it
+    # is a yes to exactly that: for anything new the answer is 10 once more.
+    [string]$Asked = "",
+    [ValidateSet("en", "el")][string]$Language = "en",
+    # The last message goes here too, for the window of the installer.
+    [string]$Report = "",
+    # How much room the new files need beside the old ones.
+    [int]$NeedMB = 0,
+    [int]$StopLimit = 90,
+    [int]$StartLimit = 120
+)
 $ErrorActionPreference = "Stop"
-Write-Host "=== PlayoutTranscode Post-Install ===" -ForegroundColor Cyan
+$ServiceName = "PlayoutTranscode"
+$Account = "NT AUTHORITY\LocalService"
+$ExeName = "PlayoutTranscode.exe"
+$OnlyOne = "Global\PlayoutTranscodeInstaller"
 
-$exeDir  = $PSScriptRoot
-$exePath = Join-Path $exeDir "PlayoutTranscode.exe"
-if (-not (Test-Path -LiteralPath $exePath)) {
-    Write-Error "PlayoutTranscode.exe not found at $exePath"
-    exit 1
+# ---- Windows. The tests put their own in place of these. -----------------------------------------
+
+function Get-Svc {
+    $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
+    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName
+        # Down by an accident: Windows starts it again in a moment, or has given up. 1077 is "not started yet".
+        Crashed = $s.State -eq "Stopped" -and $s.StartMode -eq "Auto" -and $s.ExitCode -notin 0, 1077 } }
 }
+function Send-SvcStop { & sc.exe stop $ServiceName | Out-Null }
+function Send-SvcStart { & sc.exe start $ServiceName | Out-Null }
+# Not sc.exe: Windows PowerShell loses the quotes that a path inside an argument needs.
+function New-Svc($path) {
+    $r = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
+        Name = $ServiceName; DisplayName = "PlayoutTranscode Media Service"; PathName = $path; ServiceType = [byte]16
+        ErrorControl = [byte]1; StartMode = "Automatic"; DesktopInteract = $false; StartName = $Account; StartPassword = ""
+    }
+    if ($r.ReturnValue -ne 0) { throw "Windows did not make the service ($($r.ReturnValue))" }
+    & sc.exe description $ServiceName "Automated broadcast media transcoding service" | Out-Null
+    # After a crash: again in 5 s, then 30 s, then every 60 s. Counted from zero every day.
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
+}
+function Set-SvcPath($path) {
+    $r = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" | Invoke-CimMethod -MethodName Change -Arguments @{ PathName = $path }
+    if ($r.ReturnValue -ne 0) { throw "Windows did not change the path of the service ($($r.ReturnValue))" }
+}
+function Remove-Svc {
+    & sc.exe delete $ServiceName | Out-Null
+    # Not at once: it waits for whoever has it open, such as services.msc.
+    for ($i = 0; $i -lt 30 -and (Get-Svc); $i++) { Start-Sleep -Milliseconds 500 }
+    if (Get-Svc) { Log "The service goes away when services.msc is closed, or at the next start of the PC." }
+}
+function Get-Programs {
+    Get-CimInstance Win32_Process | ForEach-Object { @{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Name = $_.Name; Path = $_.ExecutablePath } }
+}
+function Grant-DataDir {
+    & icacls.exe $script:DataDir /grant "${Account}:(OI)(CI)M" /T /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { Log "icacls returned $LASTEXITCODE. The service may not be able to write to $script:DataDir." }
+}
+# Only the process that listens there can answer for the service.
+function Get-PortOwners { Get-NetTCPConnection -State Listen -LocalPort (Get-Url).Split(":")[-1] -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
+function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
-$svcName    = "PlayoutTranscode"
-$svcAccount = "NT AUTHORITY\LocalService"
-$dataDir    = Join-Path $env:ProgramData "PlayoutTranscode"
-$logDir     = Join-Path $dataDir "logs"
-$configPath = Join-Path $dataDir "config.toml"
+# ---- Small things --------------------------------------------------------------------------------
 
-New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-New-Item -ItemType Directory -Path $logDir  -Force | Out-Null
-
-if (-not (Test-Path -LiteralPath $configPath)) {
-    $example = Join-Path $exeDir "config.toml.example"
-    if (Test-Path -LiteralPath $example) {
-        Copy-Item -LiteralPath $example -Destination $configPath
-        Write-Host "Created default config at $configPath" -ForegroundColor Green
-        Write-Host "Edit it to set the watch and target folders." -ForegroundColor Yellow
+function Say($en, $el) { if ($Language -eq "el") { $el } else { $en } }
+function Log($text) {
+    Write-Host $text
+    if (-not $script:LogFile) { return }
+    try { [IO.File]::AppendAllText($script:LogFile, "$(Get-Date -Format s)  $text`r`n") } catch { }
+}
+function Stop-With([int]$code, $text) { $e = New-Object Exception $text; $e.Data["code"] = $code; throw $e }
+function Test-Any($path) { Test-Path -LiteralPath $path }
+function Remove-Tree($path) { if (Test-Any $path) { Remove-Item -LiteralPath $path -Recurse -Force } }
+# A scanner of viruses opens what has just been written, for a moment.
+function Move-Any($from, $to, $aside) {
+    for ($try = 1; ; $try++) {
+        try {
+            # In one step, so there is no moment without a program.
+            if ($aside) { [IO.File]::Replace($from, $to, $aside, $true) }
+            elseif ([IO.Directory]::Exists($from)) { [IO.Directory]::Move($from, $to) }
+            else { [IO.File]::Move($from, $to) }
+            return
+        } catch {
+            if ($try -ge 6) { throw (Say "$from could not be moved. Is something in it open? ($($_.Exception.InnerException.Message))" "Το $from δεν μετακινήθηκε. Μήπως κάτι μέσα του είναι ανοιχτό; ($($_.Exception.InnerException.Message))") }
+            Start-Sleep -Milliseconds 500
+        }
     }
 }
 
-# The service account needs Modify on the data directory: config.toml, the
-# asset registry, the rotated logs and any downloaded toolchain all live there.
-Write-Host "Granting $svcAccount Modify on $dataDir" -ForegroundColor Yellow
-& icacls.exe $dataDir /grant "${svcAccount}:(OI)(CI)M" /T /C | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "icacls returned $LASTEXITCODE. The service may not be able to write to $dataDir."
+# ---- Where everything is -------------------------------------------------------------------------
+
+# From the service that is there, whoever made it. The rules without --data-dir are those of src/paths.rs.
+function Read-Places {
+    $script:Svc = Get-Svc
+    $exe = Join-Path $InstallDir $ExeName; $data = ""; $config = ""
+    if ($script:Svc) {
+        $line = $script:Svc.Path
+        if ($line -match '^\s*"([^"]+)"' -or $line -match '^\s*(.+?\.exe)') { $exe = $Matches[1] }
+        if ($line -match '--data-dir[ =]+(?:"([^"]+)"|(\S+))') { $data = "$($Matches[1])$($Matches[2])" }
+        if ($line -match '--config[ =]+(?:"([^"]+)"|(\S+))') { $config = "$($Matches[1])$($Matches[2])" }
+    }
+    if (-not $data) { $data = [Environment]::GetEnvironmentVariable("PLAYOUT_TRANSCODE_DATA", "Machine") }
+    if (-not $data) {
+        $dir = Split-Path $exe
+        $under = $dir -split '[\\/]' | Where-Object { $_.Trim() -in "Program Files", "Program Files (x86)", "ProgramFiles" }
+        # A new one never keeps its data beside the program, wherever that is.
+        $data = if ($under -or -not $script:Svc) { Join-Path $env:ProgramData $ServiceName } else { $dir }
+    }
+    # A \ at the end would escape the quote after it.
+    $data = $data.TrimEnd("\"); if ($data.EndsWith(":")) { $data += "\." }
+    if (-not $config) { $config = [IO.Path]::Combine($data, "config.toml") }   # not Join-Path: its drive may be away
+    $script:DataDir = $data; $script:ConfigPath = $config
+}
+function Get-ServicePath { '"{0}" service-run --data-dir "{1}" --config "{2}"' -f (Join-Path $InstallDir $ExeName), $script:DataDir, $script:ConfigPath }
+
+# Only the address: nothing else is read from the settings, and nothing of them is ever shown.
+function Get-Url {
+    $port = 4353; $address = "127.0.0.1"
+    if (Test-Any $script:ConfigPath) {
+        $section = ""
+        foreach ($line in [IO.File]::ReadAllLines($script:ConfigPath)) {
+            if ($line -match '^\s*\[([^\]]+)\]') { $section = $Matches[1].Trim() }
+            elseif ($section -eq "server" -and $line -match '^\s*web_port\s*=\s*(\d+)') { $port = $Matches[1] }
+            elseif ($section -eq "server" -and $line -match '^\s*bind_address\s*=\s*["'']([^"'']+)["'']') { $address = $Matches[1].Trim().Trim("[]") }
+        }
+    }
+    if ($address -in "0.0.0.0", "::", "localhost") { $address = "127.0.0.1" }
+    if ($address.Contains(":")) { $address = "[$address]" }
+    "http://${address}:$port"
+}
+# Of the service, and not of a copy that somebody has opened from another folder on the same port.
+function Get-Health {
+    try {
+        if ((Get-Svc).ProcessId -notin @(Get-PortOwners)) { return }
+        $r = [Net.WebRequest]::Create("$(Get-Url)/api/health"); $r.Timeout = 3000; $r.Proxy = $null
+        $answer = $r.GetResponse()
+        try { $h = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd() | ConvertFrom-Json } finally { $answer.Dispose() }
+        if ($h.service -eq $ServiceName) { $h }
+    } catch { }
 }
 
-# Re-registering is the supported upgrade path; sc.exe cannot edit obj= and
-# binPath= atomically, and a stale binPath is how a half-upgraded install
-# keeps launching the old entry point.
-$existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if ($existing) {
-    Write-Host "Service $svcName exists; stopping and removing it..." -ForegroundColor Yellow
-    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-    & sc.exe delete $svcName | Out-Null
-    # sc.exe delete is asynchronous; wait for the name to be released.
-    for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Service -Name $svcName -ErrorAction SilentlyContinue)) { break }
+# ---- What is running -----------------------------------------------------------------------------
+
+function Get-Busy {
+    $programs = @(Get-Programs)
+    if ($script:Svc -and $script:Svc.ProcessId) {
+        $n = @($programs | Where-Object { $_.Parent -eq $script:Svc.ProcessId -and $_.Name -match '^ff(mpeg|probe)\.exe$' }).Count
+        if ($n) { @{ Kind = "encode"; Text = Say "- FFmpeg is working on a file. That file starts again from its beginning afterwards." "- Το FFmpeg δουλεύει ένα αρχείο. Το αρχείο αυτό θα ξαναρχίσει μετά από την αρχή." } }
+    }
+    $health = if ($script:Svc -and $script:Svc.State -ne "Stopped") { Get-Health }
+    $air = if ($health) { $health.air_guard }
+    $player = $programs | Where-Object { $_.Name -match '^(casparcg|aether|playout_app)' } | Select-Object -First 1
+    if ($air -and $air.on_air) { @{ Kind = "air"; Text = Say "- Aether says that it is on air." "- Ο Aether λέει ότι είναι στον αέρα." } }
+    # Older versions do not say how old the last word of Aether is, and then it does not count.
+    elseif ($player -and -not ($air -and $air.off_air_now)) {
+        @{ Kind = "maybe air"; Text = Say "- $($player.Name) is running on this PC, and it is not known if it is on air." "- Σε αυτό το PC τρέχει το $($player.Name), και δεν είναι γνωστό αν είναι στον αέρα." }
+    }
+}
+function Assert-Quiet {
+    $why = @(Get-Busy)
+    $known = @(if ($Asked -and (Test-Any $Asked)) { [IO.File]::ReadAllLines($Asked) })
+    # What has ended since is forgotten: if it comes back, it is new.
+    if ($Asked) { [IO.File]::WriteAllLines($Asked, [string[]]@($why | ForEach-Object { $_.Kind })) }
+    if (-not $why) { return }
+    $text = ($why | ForEach-Object { $_.Text }) -join "`r`n"
+    if ($Yes -or -not ($why | Where-Object { $_.Kind -notin $known })) { Log "Going on, as asked, although:`r`n$text"; return }
+    Stop-With 10 $text
+}
+# A copy that somebody started by hand holds the database, and the service would not start beside it.
+function Assert-NoOther {
+    $mine = if ($script:Svc) { $script:Svc.ProcessId } else { 0 }
+    $other = Get-Programs | Where-Object { $_.Path -and $_.Id -ne $PID -and $_.Id -ne $mine -and ($mine -eq 0 -or $_.Parent -ne $mine) -and $_.Name -eq $ExeName -and
+        $_.Path.StartsWith("$InstallDir\", "OrdinalIgnoreCase") } | Select-Object -First 1
+    if ($other) { Stop-With 20 (Say "$($other.Path) was started by hand and is still open (process $($other.Id)). Close it first." "Το $($other.Path) άνοιξε με το χέρι και τρέχει ακόμη (διεργασία $($other.Id)). Κλείσε το πρώτα.") }
+}
+
+function Assert-Room {
+    $free = try { (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($InstallDir))).AvailableFreeSpace / 1MB } catch { return }
+    if ($free -lt $NeedMB) { Stop-With 20 (Say "The disk of $InstallDir has $([int]$free) MB free, and $NeedMB are needed. Nothing was changed." "Ο δίσκος του $InstallDir έχει $([int]$free) MB ελεύθερα, και χρειάζονται $NeedMB. Δεν άλλαξε τίποτα.") }
+}
+
+# ---- Stop and start ------------------------------------------------------------------------------
+
+function Stop-AndWait {
+    $svc = Get-Svc
+    if (-not $svc) { return $true }
+    $id = $svc.ProcessId
+    $until = (Get-Date).AddSeconds($StopLimit); $ask = Get-Date
+    while ($true) {
+        $svc = Get-Svc
+        # Its process too: until that is gone, its files and its lock are held.
+        if ($svc.State -eq "Stopped" -and -not ($id -and (Get-Process -Id $id -ErrorAction SilentlyContinue))) { return $true }
+        if ((Get-Date) -gt $until) { return $false }
+        if ($svc.State -ne "Stopped" -and (Get-Date) -ge $ask) { Send-SvcStop; $ask = (Get-Date).AddSeconds(5) }
+        if ($svc.ProcessId) { $id = $svc.ProcessId }
+        Start-Sleep -Milliseconds 300
+    }
+}
+function Get-PortNote {
+    $id = Get-PortOwners | Where-Object { $_ -ne (Get-Svc).ProcessId } | Select-Object -First 1
+    if ($id) { ". Port $((Get-Url).Split(":")[-1]) is taken by $((Get-Process -Id $id -ErrorAction SilentlyContinue).Name) (process $id)" }
+}
+# Returns why not, or nothing.
+function Start-AndWait {
+    Send-SvcStart
+    $until = (Get-Date).AddSeconds($StartLimit); $down = 0
+    while ((Get-Date) -lt $until) {
+        Start-Sleep -Milliseconds 500
+        $state = (Get-Svc).State
+        if ($state -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application$(Get-PortNote)" } ; continue }
+        $down = 0
+        # One that is stopping can still answer.
+        if ($state -ne "Running") { continue }
+        $h = Get-Health
+        if ($h) {
+            Log "Version $($h.version) answers at $(Get-Url)"
+            if ($h.ingest_error) { Log "It says: $($h.ingest_error)" }
+            return
+        }
+    }
+    "it did not answer at $(Get-Url) in $StartLimit seconds$(Get-PortNote)"
+}
+# It was asked to stop and did not in time. It may still do it, and then nobody would start it.
+function Resume-AfterStop {
+    $until = (Get-Date).AddSeconds($StartLimit); $steady = 0
+    while ((Get-Date) -lt $until) {
+        $state = (Get-Svc).State
+        if ($state -eq "Stopped") { return Start-AndWait }
+        # It has not taken the request at all.
+        if ($state -eq "Running" -and (Get-Health)) { if (++$steady -ge 10) { return } } else { $steady = 0 }
         Start-Sleep -Milliseconds 500
     }
+    "it is still stopping"
 }
 
-$binPath = '"{0}" service-run --data-dir "{1}" --config "{2}"' -f $exePath, $dataDir, $configPath
-& sc.exe create $svcName binPath= $binPath start= auto obj= $svcAccount DisplayName= "PlayoutTranscode Media Service" | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Error "sc.exe create failed with $LASTEXITCODE"; exit 1 }
+# ---- The files -----------------------------------------------------------------------------------
 
-& sc.exe description $svcName "Automated broadcast media transcoding service" | Out-Null
-
-# Restart after a crash: 5 s, then 30 s, then every 60 s; the failure count
-# resets daily so a long-lived service is not permanently in "failed" state.
-& sc.exe failure $svcName reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
-
-& sc.exe start $svcName | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "sc.exe start returned $LASTEXITCODE. Check $logDir and 'sc query $svcName'."
+# Every file with its SHA-256, before anything is stopped: a full disk or a bad download ends here.
+function Assert-Whole($dir) {
+    $sums = Join-Path $dir "SHA256SUMS.txt"
+    $bad = if (-not (Test-Any $sums)) { "SHA256SUMS.txt" } else {
+        foreach ($line in [IO.File]::ReadAllLines($sums)) {
+            if (-not $line) { continue }
+            $sha, $name = $line -split "  ", 2
+            $file = Join-Path $dir $name
+            if (-not (Test-Any $file) -or (Get-FileHash -LiteralPath $file).Hash -ne $sha) { $name; break }
+        }
+    }
+    if ($bad) { Stop-With 20 (Say "The new files are not whole ($bad). Is the disk full? Nothing was changed." "Τα νέα αρχεία δεν είναι πλήρη ($bad). Μήπως γέμισε ο δίσκος; Δεν άλλαξε τίποτα.") }
 }
 
-# Desktop shortcut
-$desktop      = [Environment]::GetFolderPath("CommonDesktopDirectory")
-$shortcutPath = Join-Path $desktop "PlayoutTranscode.url"
-$webUrl       = "http://127.0.0.1:4353"
-"[InternetShortcut]`r`nURL=$webUrl" | Out-File -FilePath $shortcutPath -Encoding ASCII
+# .old holds what was moved out of the way, and .moving in it says how to undo that. The note is there
+# from before the first move until the new version has answered: where the files came from, a line for
+# each (was there one before? 1/0), and an end, so that half a note is not taken for a whole one.
+$OldDir = { Join-Path $InstallDir ".old" }
+$Note = { Join-Path (& $OldDir) ".moving" }
 
-# Start Menu folder
-$startMenu = Join-Path ([Environment]::GetFolderPath("CommonPrograms")) "PlayoutTranscode"
-New-Item -ItemType Directory -Path $startMenu -Force | Out-Null
-Copy-Item -LiteralPath $shortcutPath -Destination (Join-Path $startMenu "PlayoutTranscode Web UI.url") -Force
+function Write-Note([string[]]$lines) {
+    $s = [IO.File]::Create("$(& $Note).new")
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n") + "`nend")
+        $s.Write($bytes, 0, $bytes.Length)
+        # On the disk itself before the first file moves.
+        $s.Flush($true)
+    } finally { $s.Dispose() }
+    [IO.File]::Move("$(& $Note).new", (& $Note))
+}
 
-Write-Host ""
-Write-Host "Installation complete." -ForegroundColor Green
-Write-Host "  Service account : $svcAccount"
-Write-Host "  Data directory  : $dataDir"
-Write-Host "  Config          : $configPath"
-Write-Host "  Web UI          : $webUrl"
-Write-Host ""
-Write-Host "Grant $svcAccount Modify on the watch and target folders before starting ingest:" -ForegroundColor Yellow
-Write-Host "  icacls ""<watch folder>"" /grant ""$svcAccount`:(OI)(CI)M"" /T" -ForegroundColor Yellow
-Write-Host "  icacls ""<target folder>"" /grant ""$svcAccount`:(OI)(CI)M"" /T" -ForegroundColor Yellow
+function Switch-Files($from) {
+    $old = & $OldDir
+    # What is in there would be taken for the version of now.
+    if (Test-Any $old) { throw "$old is still there" }
+    New-Item -ItemType Directory -Force $InstallDir, $old | Out-Null
+    # The program last: whatever starts before that is still the old one, whole.
+    $names = @(Get-ChildItem -LiteralPath $from -Force | Sort-Object { $_.Name -eq $ExeName }, Name | ForEach-Object { $_.Name })
+    Write-Note @($from; $names | ForEach-Object { "$([int](Test-Any (Join-Path $InstallDir $_)))|$_" })
+    foreach ($name in $names) {
+        $new = Join-Path $from $name; $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name
+        if (-not (Test-Any $here)) { Move-Any $new $here }
+        elseif ($name -eq $ExeName) { Move-Any $new $here $aside }
+        else { Move-Any $here $aside; Move-Any $new $here }
+    }
+}
+# Can be stopped at any point and run again. What goes back is what is there to go back, and not what a
+# note says: the note only tells which files are new.
+function Undo-Switch {
+    $old = & $OldDir
+    if (-not (Test-Any (& $Note))) { return }
+    $from, $lines = [IO.File]::ReadAllText((& $Note)) -split "`n"
+    if (-not $lines -or $lines[-1] -ne "end") { Log "The note of what was moved is damaged. The old files go back all the same"; $from = ""; $lines = @() }
+    $bin = Join-Path $old ".undone"
+    Remove-Tree $bin
+    # On the way back to the version before: that one is kept.
+    if ($from -and (Split-Path $from -Leaf) -eq "previous" -and (Test-Any $from)) { $bin = $from } else { New-Item -ItemType Directory $bin | Out-Null }
+    foreach ($name in Get-ChildItem -LiteralPath $old -Force | Where-Object { $_.Name -notin ".moving", ".moving.new", ".undone" } | ForEach-Object { $_.Name }) {
+        $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name; $out = Join-Path $bin $name
+        if (-not (Test-Any $here)) { Move-Any $aside $here }
+        elseif ($name -eq $ExeName) { Move-Any $aside $here $out }
+        else { Move-Any $here $out; Move-Any $aside $here }
+    }
+    foreach ($line in $lines) {
+        if ($line -match '^0\|(.+)$' -and (Test-Any (Join-Path $InstallDir $Matches[1]))) { Move-Any (Join-Path $InstallDir $Matches[1]) (Join-Path $bin $Matches[1]) }
+    }
+    Remove-Item -LiteralPath (& $Note)
+    Clear-Old
+}
+# With no note, .old is either the whole version before, or what an undo has left.
+function Clear-Old {
+    $old = & $OldDir; $previous = Join-Path $InstallDir "previous"
+    if (-not (Test-Any $old)) { return }
+    try {
+        if (Test-Any (Join-Path $old $ExeName)) { Remove-Tree $previous; Move-Any $old $previous } else { Remove-Tree $old }
+    } catch { Log "$old could not be put away: $($_.Exception.Message)" }
+}
+function Complete-Switch {
+    if (Test-Any (& $Note)) { Remove-Item -LiteralPath (& $Note) }
+    Clear-Old
+}
+
+function Set-Links([bool]$new) {
+    foreach ($dir in Get-LinkFolders) {
+        $file = Join-Path $dir "PlayoutTranscode.url"
+        # One that a person has deleted does not come back.
+        if (-not $new -and -not (Test-Any $file)) { continue }
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        [IO.File]::WriteAllText($file, "[InternetShortcut]`r`nURL=$(Get-Url)`r`n")
+    }
+}
+
+# ---- The actions ---------------------------------------------------------------------------------
+
+function Assert-From($from) {
+    if ($from -and -not (Test-Any (Join-Path $from $ExeName))) { Stop-With 20 (Say "There is no version in $from. Nothing was changed." "Δεν υπάρχει έκδοση στο $from. Δεν άλλαξε τίποτα.") }
+}
+function Install-It($from) {
+    if ($Action -eq "Install") { Assert-Whole $from }
+    if (-not $from -and -not (Test-Any (Join-Path $InstallDir $ExeName))) { Stop-With 20 "$ExeName is not in $InstallDir" }
+    Assert-NoOther
+    Assert-Quiet
+    $before = $script:Svc
+    $ran = $before -and $before.State -ne "Stopped"
+    # Or an upgrade that was cut short has left it down.
+    $crashed = $before -and -not $ran -and ($before.Crashed -or (Test-Any (& $Note)))
+    New-Item -ItemType Directory -Force (Join-Path $script:DataDir "logs") | Out-Null
+    $script:LogFile = Join-Path $script:DataDir "logs\installer.log"
+    Log "$Action in $InstallDir, data in $script:DataDir"
+
+    if (-not (Test-Any (& $Note))) {
+        Clear-Old
+        if (Test-Any (& $OldDir)) { Stop-With 20 (Say "$(& $OldDir) could not be put away. Is something in it or in `"previous`" open? Nothing was changed." "Το $(& $OldDir) δεν μπόρεσε να μετακινηθεί. Μήπως κάτι μέσα του ή μέσα στο `"previous`" είναι ανοιχτό; Δεν άλλαξε τίποτα.") }
+        Assert-From $from
+    }
+
+    if ($ran) {
+        Log "Stopping the service"
+        if (-not (Stop-AndWait)) {
+            $again = Resume-AfterStop
+            $and = if ($again) { Say "And now $again. Restart the PC when it can be done." "Τώρα δεν απαντά ($again). Κάνε επανεκκίνηση του PC όταν γίνεται." } else { Say "It is running." "Τρέχει κανονικά." }
+            Stop-With $(if ($again) { 22 } else { 20 }) (Say "The service did not stop in $StopLimit seconds, so nothing was changed. $and" "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν άλλαξε τίποτα. $and")
+        }
+    }
+    $made = $false; $moved = $false
+    try {
+        if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch; Assert-From $from }
+        if ($from) { Log "Changing the files"; $moved = $true; Switch-Files $from }
+        $path = Get-ServicePath
+        if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
+        elseif ($before.Path -ne $path) { Log "The service starts from $InstallDir now"; Set-SvcPath $path }
+        if ($ran -or $crashed -or -not $before) {
+            # Windows itself starts one that has crashed, and that could have been in the middle.
+            if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
+            Log "Starting the service"
+            $why = Start-AndWait
+            if ($why) { throw "The new version did not start: $why" }
+        } else { Log "The service was stopped before, and stays stopped" }
+        if ($moved) { Complete-Switch }
+    } catch {
+        $what = $_.Exception.Message
+        Log "Not done: $what"
+        try {
+            if (-not (Stop-AndWait)) { throw "the service does not stop" }
+            if ($made) { Remove-Svc }
+            elseif ($before -and (Get-Svc).Path -ne $before.Path) { Set-SvcPath $before.Path }
+            try { if ($moved) { Undo-Switch } }
+            finally {
+                # Also with files that did not go back: what there is may work.
+                if ($crashed) { Send-SvcStart }
+                $why = if ($ran) { Start-AndWait }
+            }
+            if ($why) { throw $why }
+        } catch {
+            Log "And the version before is not back: $_"
+            Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $_`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $_`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
+        }
+        Log "The version before is back"
+        Stop-With 21 (Say "$what`r`n`r`nEverything is as it was before." "$what`r`n`r`nΌλα είναι όπως ήταν πριν.")
+    }
+    # From here on the new version is in place and works, whatever happens to a shortcut.
+    try { Set-Links (-not $before) } catch { Log "No shortcut: $_" }
+    $done = if (-not $ran -and -not $crashed -and $before) { Say "Done. The service was stopped, and stays stopped." "Έγινε. Η υπηρεσία ήταν σταματημένη, και μένει σταματημένη." } else { Say "Done. PlayoutTranscode is at $(Get-Url)" "Έγινε. Το PlayoutTranscode είναι στο $(Get-Url)" }
+    if (-not $before) {
+        $done += "`r`n`r`n" + (Say "The account of the service, $Account, needs the right to change the media folders:" "Ο λογαριασμός της υπηρεσίας, $Account, θέλει δικαίωμα αλλαγής στους φακέλους των media:") +
+            "`r`nicacls `"<folder>`" /grant `"${Account}:(OI)(CI)M`" /T"
+    }
+    $done
+}
+
+function Uninstall-It {
+    # Of another folder, if there are two: that one stays.
+    if ($script:Svc -and $script:Svc.Path.TrimStart('"', " ") -notlike "$([WildcardPattern]::Escape($InstallDir))\*") { $script:Svc = $null }
+    Assert-NoOther
+    if ($script:Svc) {
+        Assert-Quiet
+        if ((Test-Any (Join-Path $script:DataDir "logs"))) { $script:LogFile = Join-Path $script:DataDir "logs\installer.log" }
+        Log "Removing the service"
+        if (-not (Stop-AndWait)) { Stop-With 20 (Say "The service did not stop in $StopLimit seconds, so nothing was removed." "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν αφαιρέθηκε τίποτα.") }
+        $script:Changed = $true
+        Remove-Svc
+        foreach ($dir in Get-LinkFolders) { $f = Join-Path $dir "PlayoutTranscode.url"; if (Test-Any $f) { Remove-Item -LiteralPath $f } }
+    }
+    # Only what this program has put there. The folder can hold other things, and its own data too.
+    $names = @("SHA256SUMS.txt", "install.ps1", $ExeName)
+    $sums = Join-Path $InstallDir "SHA256SUMS.txt"
+    if (Test-Any $sums) { $names += [IO.File]::ReadAllLines($sums) | Where-Object { $_ } | ForEach-Object { ($_ -split "  ", 2)[1] } }
+    $dirs = New-Object System.Collections.Generic.HashSet[string]
+    $script:Changed = $true
+    foreach ($name in $names) {
+        $file = Join-Path $InstallDir $name
+        if (Test-Any $file) { Remove-Item -LiteralPath $file -Force }
+        for ($d = Split-Path $name; $d; $d = Split-Path $d) { [void]$dirs.Add($d) }
+    }
+    foreach ($d in $dirs | Sort-Object Length -Descending) {
+        $d = Join-Path $InstallDir $d
+        if ((Test-Any $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d }
+    }
+    foreach ($d in ".old", ".new", "previous") { Remove-Tree (Join-Path $InstallDir $d) }
+    Log "Removed"
+    Say "PlayoutTranscode was removed. The settings and the database are still in $script:DataDir, and the media where they were." "Το PlayoutTranscode αφαιρέθηκε. Οι ρυθμίσεις και η βάση είναι ακόμη στο $script:DataDir, και τα media εκεί που ήταν."
+}
+
+# Returns the exit code. The last message is in $script:Text.
+function Invoke-Action {
+    $code = 0; $script:LogFile = ""; $script:Changed = $false
+    $one = New-Object Threading.Mutex $false, $OnlyOne
+    try {
+        $script:InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
+        $mine = try { $one.WaitOne(0) } catch [Threading.AbandonedMutexException] { $true }
+        if (-not $mine) { Stop-With 20 (Say "Another installation is running." "Τρέχει ήδη μια εγκατάσταση.") }
+        Read-Places
+        $said = switch ($Action) {
+            "Check" { Assert-Room; Assert-NoOther; Assert-Quiet }
+            "Register" { Install-It "" }
+            "Install" { if (-not $From) { throw "-From is missing" }; Install-It ([IO.Path]::GetFullPath($From).TrimEnd("\")) }
+            "Previous" { Install-It (Join-Path $InstallDir "previous") }
+            "Uninstall" { Uninstall-It }
+        }
+    } catch {
+        $code = $_.Exception.Data["code"]; $said = $_.Exception.Message
+        if (-not $code) { $code = if ($script:Changed) { 22 } else { 20 }; Log ($_ | Out-String) }
+    } finally { if ($mine) { $one.ReleaseMutex() }; $one.Dispose() }
+    $script:Text = @($said) -join "`r`n"
+    $code
+}
+
+if ($Action -eq "None") { return }
+$code = Invoke-Action
+if ($Text) { Write-Host $Text }
+if ($Report) { [IO.File]::WriteAllText($Report, $Text, [Text.Encoding]::Unicode) }
+exit $code

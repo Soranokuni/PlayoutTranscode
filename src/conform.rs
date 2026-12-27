@@ -1041,7 +1041,7 @@ mod tests {
                     assert_eq!(it.kept.is_ok(), *wanted, "{name}: {:?}", it.kept);
                     // Exactly as long as the normal encode, picture and sound.
                     if let Some([copy, normal]) = &it.lengths {
-                        if *name == "silent.mp4" {
+                        if it.src.audio_codec == "none" {
                             // `-shortest` ends the silence of the encode some
                             // packets late, how many depends on the threads.
                             // Ours has to end with the picture all the same.

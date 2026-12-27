@@ -68,8 +68,9 @@ Route definitions: `src/server.rs:52-84`. `PUT /trim` and `PUT /rating` (correct
 
 `air_guard` (additive, also in `/api/service/status` and `GET /api/v2/host-hint`) says what the on-air
 limit does: `{"enabled": bool, "mode": "normal" | "guarded", "on_air": bool | null, "heard": bool, "headroom": "ok" |
-"tight" | null, "contact_lost": bool, "cpu_percent": int | null, "cpu_limit": "applied" | "refused" | "stuck"
-| null}`. `on_air` is null until a hint has ever come, and `heard` says whether one came since the service started; `refused` means Windows did not take the CPU
+"tight" | null, "contact_lost": bool, "off_air_now": bool, "cpu_percent": int | null, "cpu_limit": "applied" | "refused" | "stuck"
+| null}`. `on_air` is null until a hint has ever come, and `heard` says whether one came since the service started; `off_air_now` is true only while an Aether on this computer is
+heard and says that it is not on air (the installer asks before it stops the service, unless it is); `refused` means Windows did not take the CPU
 share, and one job at a time with fewer threads is what is left. `stuck` means the
 limit is over and Windows did not lift it; the service tries again at the next hint.
 

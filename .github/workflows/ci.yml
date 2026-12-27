@@ -233,7 +233,8 @@ jobs:
           if-no-files-found: ignore
 
   # What a broadcast PC gets, built as it is built here or on an ARM64 laptop,
-  # and looked at: whole, and every program in it x64. Nothing is uploaded.
+  # and looked at: whole, and every program in it x64. Then installed for real
+  # on the runner, over 1.0.0 too, and removed. Nothing is uploaded.
   installer:
     name: installer (x64)
     runs-on: windows-latest
@@ -243,6 +244,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -253,7 +256,57 @@ jobs:
           path: ffmpeg-zip
           key: ffmpeg-zip-${{ hashFiles('src/bootstrap.rs') }}
 
+      # The runners do not have it any more. The version we build with here too.
+      - name: Get NSIS
+        run: choco install nsis --version 3.13.0 --yes --no-progress
+
       # In the PowerShell of Windows itself, which is what a PC has.
       - name: scripts/build-installer.ps1
         shell: powershell
         run: .\scripts\build-installer.ps1 -FfmpegCache ffmpeg-zip
+
+      # 1.0.0, which the stations have. Built once, from its tag.
+      - uses: actions/cache/restore@v6
+        id: baseline
+        with:
+          path: baseline-1.0.0
+          key: baseline-1.0.0
+      - uses: actions/checkout@v7
+        if: steps.baseline.outputs.cache-hit != 'true'
+        with:
+          ref: baseline-2026-12
+          path: baseline-source
+      - name: Build 1.0.0
+        if: steps.baseline.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location baseline-source
+          cargo build --release --locked
+          if ($LASTEXITCODE) { throw 'cargo' }
+          Push-Location web-ui
+          npm ci --no-audit --no-fund; if ($LASTEXITCODE) { throw 'npm ci' }
+          npm run build; if ($LASTEXITCODE) { throw 'npm run build' }
+          Pop-Location
+          # Its build script carries its install.ps1 inside it.
+          $script = [regex]::Match((Get-Content scripts/build-installer.ps1 -Raw), "(?s)installScript = @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+          if (-not $script) { throw 'no install.ps1' }
+          Pop-Location
+          New-Item -ItemType Directory baseline-1.0.0/web-ui | Out-Null
+          Copy-Item baseline-source/target/release/PlayoutTranscode.exe baseline-1.0.0
+          Copy-Item baseline-source/web-ui/dist baseline-1.0.0/web-ui/dist -Recurse
+          Set-Content baseline-1.0.0/install.ps1 $script -Encoding UTF8
+      # Here, and not at the end: a check that fails must not cost this build again.
+      - uses: actions/cache/save@v6
+        if: steps.baseline.outputs.cache-hit != 'true'
+        with:
+          path: baseline-1.0.0
+          key: baseline-1.0.0
+
+      - name: scripts/test-installer.ps1
+        shell: powershell
+        run: .\scripts\test-installer.ps1 -Baseline baseline-1.0.0
+
+      - name: scripts/verify-installer.ps1
+        shell: powershell
+        run: .\scripts\verify-installer.ps1 -Setup (Get-Item dist\PlayoutTranscode-Setup-*.exe).FullName -Baseline baseline-1.0.0 -Ffmpeg dist\installer\Requirements\ffmpeg\bin

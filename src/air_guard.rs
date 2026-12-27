@@ -246,10 +246,7 @@ impl AirGuard {
 
     fn off_air_at(&self, now: Instant) -> bool {
         let st = self.state.lock();
-        st.can_slow_down()
-            && st.heard_in_this_run
-            && st.heard.is_some_and(|h| !h.on_air)
-            && !st.contact_lost(now)
+        st.can_slow_down() && st.off_air(now)
     }
 
     pub fn status(&self) -> serde_json::Value {
@@ -268,6 +265,9 @@ impl AirGuard {
             "heard": st.heard_in_this_run,
             "headroom": st.heard.map(|h| h.headroom),
             "contact_lost": guarded && st.contact_lost(now),
+            // For the installer, which would stop this service. Not the
+            // opposite of `on_air`: that one can be old.
+            "off_air_now": st.off_air(now),
             "cpu_percent": st.applied.map(|l| l.cpu_percent),
             // "refused": Windows did not take the CPU share; one job at a
             // time, fewer threads and low priority are what is left. "stuck":
@@ -343,6 +343,11 @@ impl State {
     /// The limit is over and Windows did not take it off.
     fn still_limited(&self) -> bool {
         self.applied.is_none() && self.cpu_refused.is_some()
+    }
+
+    /// Aether is there right now and says so.
+    fn off_air(&self, now: Instant) -> bool {
+        self.heard_in_this_run && self.heard.is_some_and(|h| !h.on_air) && !self.contact_lost(now)
     }
 
     fn contact_lost(&self, now: Instant) -> bool {
@@ -813,6 +818,26 @@ mod tests {
         // Aether comes back, still on air.
         assert!(g.hint_at(hint(true, None), true, late).1);
         assert_eq!(g.mode(), Mode::Guarded);
+    }
+
+    /// The installer stops this service without asking only on this word.
+    #[test]
+    fn off_air_now_is_only_said_while_aether_is_heard() {
+        let (g, _, _) = guard(false);
+        let t0 = Instant::now();
+        let now = |g: &AirGuard, s: u64| g.status_at(t0 + Duration::from_secs(s))["off_air_now"].clone();
+        assert_eq!(now(&g, 0), false, "no Aether");
+        g.hint_at(hint(false, None), true, t0);
+        assert_eq!((now(&g, 14), now(&g, 16)), (true.into(), false.into()), "gone since then");
+        g.hint_at(hint(true, None), true, t0);
+        assert_eq!(now(&g, 1), false);
+        g.hint_at(hint(false, None), true, t0);
+        let (after, _, _) = guard(false);
+        after.restore(&g.saved().unwrap());
+        assert_eq!(now(&after, 0), false, "of the run before");
+        // With the limit switched off it is just as true.
+        g.configure(&AirGuardConfig { enabled: false, ..Default::default() });
+        assert_eq!(now(&g, 1), true);
     }
 
     #[test]
