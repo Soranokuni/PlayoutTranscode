@@ -15,6 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { fetchAgain } from './fetch-again.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PIN = join(ROOT, 'src/aether/source.json')
@@ -50,9 +51,7 @@ async function read(commit, path) {
   if (clone) {
     return execFileSync('git', ['-C', clone, 'show', `${commit}:${path}`], { maxBuffer: 1 << 26 })
   }
-  const r = await fetch(`https://raw.githubusercontent.com/${REPO}/${commit}/${path}`)
-  if (!r.ok) throw new Error(`${path} at ${commit}: HTTP ${r.status}`)
-  return Buffer.from(await r.arrayBuffer())
+  return fetchAgain(`https://raw.githubusercontent.com/${REPO}/${commit}/${path}`)
 }
 
 /** The rules at the top level of a stylesheet, with their selectors. */
