@@ -148,8 +148,13 @@ pub fn acquire_with(
         );
     }
     // Only for people, scripts and 1.0.0 to read: without it the lock holds all the same.
-    if let Err(e) = std::fs::write(&path, format!("{pid}\n")) {
-        tracing::warn!("Could not write the process id in {}: {}", path.display(), e);
+    // Again for a while too: a backup that reads it lets nobody write.
+    while let Err(e) = std::fs::write(&path, format!("{pid}\n")) {
+        if began.elapsed() >= patience {
+            tracing::warn!("Could not write the process id in {}: {}", path.display(), e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Ok(InstanceLock { path, pid, file: Some(file) })
 }
@@ -446,6 +451,26 @@ mod tests {
         drop(file);
         assert!(std::fs::remove_file(lock.path()).is_err());
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_pid_is_written_when_a_backup_has_read_the_leftover() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmpdir("backup");
+        let path = dir.join(LOCK_FILE_NAME);
+        std::fs::write(&path, "9999\n").unwrap();
+        let backup = File::options().read(true).share_mode(1).open(&path).unwrap();
+        let reads = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(backup);
+        });
+        let lock = acquire_with(&dir, 5353, |_| true, Duration::from_secs(20)).unwrap();
+        assert_eq!(read_pid(lock.path()), Some(5353));
+        reads.join().unwrap();
+        drop(lock);
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
