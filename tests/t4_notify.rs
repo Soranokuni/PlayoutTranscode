@@ -274,6 +274,11 @@ fn times() -> Times {
     }
 }
 
+/// For what does not test the limits: a slow computer is not a receiver that is away.
+fn patient() -> Times {
+    Times { email: Duration::from_secs(15), webhook: Duration::from_secs(10), ..times() }
+}
+
 struct Site {
     base: TestServer,
     url: String,
@@ -521,18 +526,24 @@ async fn what_a_person_did_and_what_was_done_already_is_not_told() {
 
 #[tokio::test]
 async fn many_failures_together_are_one_message() {
-    let (smtp, http) = (Smtp::new(Mail::Takes), Http::ok());
-    let s = site().await;
-    s.set(json!({ "language": "en", "email": email(smtp.port), "webhook": webhook(&http) })).await;
-    for i in 0..5 {
-        s.fail(&format!("clip{i}.mov"));
+    // No time at all is a registry that takes longer to write one down than the
+    // collecting lasts: what already waits goes along all the same.
+    for together in [times().together, Duration::ZERO] {
+        let (smtp, http) = (Smtp::new(Mail::Takes), Http::ok());
+        let first = site().await;
+        first.stop().await;
+        let s = open(first.base, first.store, Times { together, ..patient() }, room_unknown).await;
+        s.set(json!({ "language": "en", "email": email(smtp.port), "webhook": webhook(&http) })).await;
+        for i in 0..5 {
+            s.fail(&format!("clip{i}.mov"));
+        }
+        until("both", || smtp.count() >= 1 && http.count() >= 1).await;
+        a_while().await;
+        assert_eq!((smtp.count(), http.count()), (1, 1), "{together:?}");
+        let body: Value = serde_json::from_str(&http.got.lock().unwrap()[0].1).unwrap();
+        assert_eq!((body["title"].as_str(), body["items"].as_array().unwrap().len()), (Some("5 files failed"), 5));
+        assert!(smtp.mails.lock().unwrap()[0].contains("Subject: PlayoutTranscode: 5 files failed\r\n"));
     }
-    until("both", || smtp.count() == 1 && http.count() == 1).await;
-    a_while().await;
-    assert_eq!((smtp.count(), http.count()), (1, 1));
-    let body: Value = serde_json::from_str(&http.got.lock().unwrap()[0].1).unwrap();
-    assert_eq!((body["title"].as_str(), body["items"].as_array().unwrap().len()), (Some("5 files failed"), 5));
-    assert!(smtp.mails.lock().unwrap()[0].contains("Subject: PlayoutTranscode: 5 files failed\r\n"));
 }
 
 #[tokio::test]
@@ -725,7 +736,9 @@ async fn a_name_with_line_breaks_adds_no_header() {
 #[tokio::test]
 async fn low_space_is_told_once_until_there_is_clearly_more() {
     static FREE_GB: AtomicU64 = AtomicU64::new(600);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
     fn room(_: &Path) -> (bool, Option<Space>) {
+        LOOKS.fetch_add(1, Ordering::SeqCst);
         let free_bytes = FREE_GB.load(Ordering::SeqCst) * 1_000_000_000;
         (true, Some(Space { free_bytes, total_bytes: 4_000_000_000_000 }))
     }
@@ -733,12 +746,16 @@ async fn low_space_is_told_once_until_there_is_clearly_more() {
     let first = site().await;
     first.set(json!({ "webhook": webhook(&http) })).await;
     first.stop().await;
-    let s = open(first.base, first.store, times(), room).await;
+    let s = open(first.base, first.store, patient(), room).await;
     let goes = |gb: u64, want: usize| {
         let http = &http;
         async move {
             FREE_GB.store(gb, Ordering::SeqCst);
-            a_while().await;
+            // One may have begun before this. A look begins only when what the last one
+            // found is on its way and written down.
+            let looks = LOOKS.load(Ordering::SeqCst);
+            until("three looks", || LOOKS.load(Ordering::SeqCst) >= looks + 3).await;
+            until("what is told", || http.count() >= want).await;
             assert_eq!(http.count(), want, "at {gb} GB");
         }
     };
@@ -747,20 +764,24 @@ async fn low_space_is_told_once_until_there_is_clearly_more() {
     goes(520, 1).await;
     goes(470, 1).await;
     s.stop().await;
-    let _s = open(s.base, s.store, times(), room).await;
+    let _s = open(s.base, s.store, patient(), room).await;
     goes(470, 1).await;
     goes(560, 1).await;
     goes(499, 2).await;
+    // They are told in the order they were found, so nothing else is under way.
+    let told: Vec<String> = sqlx::query_scalar("SELECT reason FROM notices ORDER BY at").fetch_all(&*_s.base.pool).await.unwrap();
+    assert_eq!(told, ["low_space:480:500", "low_space:499:500"]);
     // One that is turned on later has not heard of it.
     let smtp = Smtp::new(Mail::Takes);
     _s.set(json!({ "email": email(smtp.port) })).await;
     until("the mail", || smtp.count() == 1).await;
     let _s = {
         _s.stop().await;
-        open(_s.base, _s.store, times(), room).await
+        open(_s.base, _s.store, patient(), room).await
     };
+    goes(499, 3).await;
     a_while().await;
-    assert_eq!(smtp.count(), 1, "not again after a restart");
+    assert_eq!((smtp.count(), http.count()), (1, 3), "not again after a restart");
     let body: Value = serde_json::from_str(&http.got.lock().unwrap()[0].1).unwrap();
     assert_eq!(body["kind"], "low_space");
     assert_eq!(body["message"], "Μένουν 480 GB στον δίσκο του φακέλου προγράμματος. Το όριο είναι 500 GB.");

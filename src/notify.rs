@@ -423,6 +423,14 @@ impl Clerk {
                 Some(item) = rx.recv() => self.take(item).await,
                 _ = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
             }
+            // What has happened by now goes along. Each is written down first, and where
+            // that takes longer than the collecting, each would be a message of its own.
+            if self.together.iter().any(|(_, until, _)| *until <= Instant::now()) {
+                for _ in 0..rx.len() {
+                    let Ok(item) = rx.try_recv() else { break };
+                    self.take(item).await;
+                }
+            }
             let now = Instant::now();
             while let Some(i) = self.together.iter().position(|(_, until, _)| *until <= now) {
                 let (kind, _, items) = self.together.swap_remove(i);
