@@ -828,12 +828,15 @@ function Clear-Secrets {
             Log "This version cannot delete its secrets"; return $false
         }
         $began = (Get-Date).AddSeconds(-1); $until = (Get-Date).AddSeconds($ForgetLimit)
-        $sc = Send-SvcForget; $answer = ""
+        $sc = Send-SvcForget; $answer = ""; $down = 0
         while (-not $answer -and (Get-Date) -lt $until) {
             Start-Sleep -Milliseconds 300
             $refused = $sc.HasExited -and $sc.ExitCode -ne 0
+            # Gone without a word: not waited for until Windows starts it again, as after a crash, in 5 s.
+            if ($sc.HasExited -and (Get-Svc).State -eq "Stopped") { $down++ }
             $answer = Get-ForgetAnswer $began
-            if ($refused -and -not $answer) { $answer = "Windows did not start the service ($($sc.ExitCode))" }
+            if ($answer) { break }
+            if ($refused) { $answer = "Windows did not start the service ($($sc.ExitCode))" } elseif ($down -ge 4) { $answer = "The service ended without an answer" }
         }
         Log $(if ($answer) { $answer } else { "The service did not answer in $ForgetLimit seconds" })
         # It ends by itself. If not, it is in the way, and the service is deleted next.
