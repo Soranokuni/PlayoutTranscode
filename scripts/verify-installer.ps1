@@ -118,7 +118,7 @@ function Assert-Writes {
     [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1000; trim_out_ms = 5000 })
     Is "the films, their trims and sub-clips" (Get-Kept) $kept
 }
-# A command of the README, as a person types it in PowerShell. The code of the last program, and what it said.
+# A command of the README, as a person types it in PowerShell. 0 if it went well, or 1, and what it said.
 $readme = [IO.File]::ReadAllText("$PSScriptRoot\..\README.md").Replace("`r", "")
 function Invoke-Written([string]$line, [switch]$Elsewhere) {
     if (-not $Elsewhere) { Is "in the README: $line" $readme.Contains($line) $true }

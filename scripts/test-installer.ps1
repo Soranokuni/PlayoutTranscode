@@ -245,6 +245,47 @@ try {
     Assert-Up "b"
     Is "the install.ps1 that is there" (Get-Script) "ours"
     Is "the version before" (Get-Parts "$app\previous") "a"
+    # Neither the old nor the new version comes up, and a person has to look.
+    [IO.File]::WriteAllText("$app\install.ps1", "# of 1.0.0")
+    $realUndo = ${function:Undo-Switch}; function Undo-Switch { & $realUndo; throw "something else is wrong" }
+    Is "and nothing comes back, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 22
+    ${function:Undo-Switch} = $realUndo
+    Is "the install.ps1 that is there" (Get-Script) "ours"
+    Send-SvcStart
+    # The first upgrade from 1.0.0, cut short by an installer that did not know this, and no version before.
+    $away = "$root\version a"; Move-Item -LiteralPath "$app\previous" $away
+    foreach ($moves in 5, 100) {
+        Send-SvcStop
+        [IO.File]::WriteAllText("$app\install.ps1", "# of 1.0.0")
+        $script:left = $moves
+        function Move-Any($from, $to, $aside) { if (--$script:left -lt 0) { throw "cut" }; & $realMove $from $to $aside }
+        try { Switch-Files (New-Version "f") } catch { }
+        ${function:Move-Any} = $realMove
+        Send-SvcStart
+        Is "cut after $moves moves, exit code" (Run "Previous") 0
+        Assert-Up "b"
+        Is "the install.ps1 that is there" (Get-Script) "ours"
+        Is "again, exit code" (Run "Previous") 20
+        Assert-Up "b"
+    }
+    Move-Item -LiteralPath $away "$app\previous"
+    # Read-only, both of them.
+    [IO.File]::WriteAllText("$app\previous\install.ps1", "# of 1.0.0"); [IO.File]::WriteAllText("$app\previous\install.ps1.new", "half")
+    "", ".new" | ForEach-Object { (Get-Item -LiteralPath "$app\previous\install.ps1$_").IsReadOnly = $true }
+    Is "read-only, exit code" (Run "Previous") 0
+    Is "the install.ps1 that is there" (Get-Script) "ours"
+    Is "and forth, exit code" (Run "Previous") 0
+    Assert-Up "b"
+    # As a person runs it, the file itself changes places while it works.
+    New-Item -ItemType Directory "$root\itself", "$root\other" | Out-Null
+    [IO.File]::WriteAllText("$root\itself\install.ps1", $new4, (New-Object Text.UTF8Encoding $true))
+    foreach ($f in "install.ps1", "PlayoutTranscode.exe") { [IO.File]::WriteAllText("$root\other\$f", "# of 1.0.0") }
+    & {
+        . "$root\itself\install.ps1" -Action None
+        [IO.File]::WriteAllText("$root\itself\install.ps1", "# of 1.0.0")
+        Add-WayBack "$root\other"
+    }
+    Is "what it gives is what it was" ([IO.File]::ReadAllText("$root\other\install.ps1") -ceq $new4) $true
 
     Case "an encode is running, or the channel may be on air"
     $c = New-Version "c"; $id = $fake.Process.Id
