@@ -158,8 +158,14 @@ fn cards_and_drivers() -> String {
 
 /// Whether a CasparCG runs on this computer, whoever started it. An Aether of
 /// an older version never says that it is on air. `None`: cannot tell.
-#[cfg(target_os = "windows")]
 pub fn casparcg_runs() -> Option<bool> {
+    any_process(|_, name| is_casparcg(name))
+}
+
+/// Whether `wanted` says yes to the id and the name of a process of this
+/// computer, whoever started it. `None`: cannot tell.
+#[cfg(target_os = "windows")]
+pub(crate) fn any_process(wanted: impl Fn(u32, &str) -> bool) -> Option<bool> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -177,7 +183,7 @@ pub fn casparcg_runs() -> Option<bool> {
         while more && !found {
             let name = &entry.szExeFile;
             let long = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-            found = is_casparcg(&String::from_utf16_lossy(&name[..long]));
+            found = wanted(entry.th32ProcessID, &String::from_utf16_lossy(&name[..long]));
             more = Process32NextW(all, &mut entry) != 0;
         }
         let whole = found || GetLastError() == ERROR_NO_MORE_FILES;
@@ -187,9 +193,12 @@ pub fn casparcg_runs() -> Option<bool> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn casparcg_runs() -> Option<bool> {
-    let mut processes = std::fs::read_dir("/proc").ok()?.flatten().map(|p| p.path().join("comm"));
-    Some(processes.any(|comm| std::fs::read_to_string(comm).is_ok_and(|name| is_casparcg(name.trim()))))
+pub(crate) fn any_process(wanted: impl Fn(u32, &str) -> bool) -> Option<bool> {
+    Some(std::fs::read_dir("/proc").ok()?.flatten().any(|p| {
+        let id = p.file_name().to_str().and_then(|id| id.parse().ok());
+        let name = std::fs::read_to_string(p.path().join("comm"));
+        id.zip(name.ok()).is_some_and(|(id, name)| wanted(id, name.trim()))
+    }))
 }
 
 fn is_casparcg(name: &str) -> bool {
