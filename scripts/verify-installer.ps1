@@ -8,6 +8,7 @@
     -ThrowAwayPC. What can be tried without installing is in test-installer.ps1.
 
     The film that 1.0.0 has taken in keeps its uuid, trims and sub-clip through every upgrade.
+    The commands that the README gives to people are taken from there and run as they are.
     What an ordinary user may read is asked as one, who is made for this and deleted at the end.
 
 .PARAMETER Setup
@@ -117,6 +118,13 @@ function Assert-Writes {
     [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1000; trim_out_ms = 5000 })
     Is "the films, their trims and sub-clips" (Get-Kept) $kept
 }
+# A command of the README, as a person types it in PowerShell. 0 if it went well, or 1, and what it said.
+$readme = [IO.File]::ReadAllText("$PSScriptRoot\..\README.md").Replace("`r", "")
+function Invoke-Written([string]$line, [switch]$Elsewhere) {
+    if (-not $Elsewhere) { Is "in the README: $line" $readme.Contains($line) $true }
+    $said = & powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'; $line; if (-not `$?) { exit 1 }"))) | Out-String
+    @{ Code = $LASTEXITCODE; Said = $said }
+}
 function Assert-New {
     $s = Get-Svc
     Is "service" "$($s.State) $($s.StartMode) $($s.StartName)" "Running Auto NT AUTHORITY\LocalService"
@@ -144,6 +152,11 @@ try {
     Case "1.0.0, as it installs itself, with a film"
     New-Item -ItemType Directory "$media\watch", "$media\target", $app, $data | Out-Null
     & icacls.exe $media /grant "NT AUTHORITY\LocalService:(OI)(CI)M" /T /Q | Out-Null
+    foreach ($one in "watch", "target") {
+        $line = [regex]::Match($readme, "icacls `"<$one folder>`" .*").Value
+        Is "rights of the $one folder" (Invoke-Written -Elsewhere $line.Replace("<$one folder>", "$media\$one")).Code 0
+        Is "they are there" ((& icacls.exe "$media\$one" | Out-String) -match "LOCAL SERVICE:\(OI\)\(CI\)\(M\)") $true
+    }
     Copy-Item "$Baseline\*" $app -Recurse
     New-Item -ItemType Directory "$app\Requirements\ffmpeg\bin" -Force | Out-Null
     Copy-Item "$Ffmpeg\ff*.exe" "$app\Requirements\ffmpeg\bin"
@@ -162,6 +175,29 @@ try {
     # So that a "no" further down is known to come from the installer.
     Is "with 1.0.0 an ordinary user reads" (Get-Readable "$data\config.toml", "$data\media_assets.db") "yes config.toml, yes media_assets.db"
 
+    Case "1.0.0 after a power cut, when its number has gone to another program"
+    Is "the program of the service" ((Invoke-Written -Elsewhere "sc.exe qc PlayoutTranscode").Said -match 'BINARY_PATH_NAME.*\\PlayoutTranscode\.exe"') $true
+    # Its number is now the one of this process, which 1.0.0 is let look at. The services of Windows it is not.
+    Add-Type -Namespace OfTheTest -Name Rights -MemberDefinition '
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetKernelObjectSecurity(IntPtr what, uint part, byte[] rights);
+        public static bool Open(byte[] rights) { return SetKernelObjectSecurity(GetCurrentProcess(), 4, rights); }'
+    $all = New-Object Security.AccessControl.RawSecurityDescriptor "D:(A;;GA;;;WD)"
+    $bytes = New-Object byte[] $all.BinaryLength
+    $all.GetBinaryForm($bytes, 0)
+    Is "1.0.0 may look at this process" ([OfTheTest.Rights]::Open($bytes)) $true
+    Stop-Service $name
+    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
+    [IO.File]::WriteAllText("$data\playout-transcode.lock", "$PID")
+    & sc.exe start $name | Out-Null
+    Start-Sleep 5
+    Is "it does not start" (Get-Svc).State "Stopped"
+    # As in the notes for the station.
+    Is "nothing of it runs" (Invoke-Written -Elsewhere "Get-Process PlayoutTranscode -ErrorAction SilentlyContinue").Said.Trim() ""
+    Is "the file goes" (Invoke-Written -Elsewhere "Remove-Item `"C:\ProgramData\PlayoutTranscode\playout-transcode.lock`"").Code 0
+    Is "it starts" (Invoke-Written -Elsewhere "Start-Service PlayoutTranscode").Code 0
+    [void](Wait-For "1.0.0" { (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version -eq "1.0.0" })
+
     Case "upgrade from 1.0.0"
     Is "exit code" (Install-Setup) 0
     Assert-New
@@ -171,16 +207,27 @@ try {
     Assert-Closed
 
     Case "back to 1.0.0 with the folder closed, and forth"
-    foreach ($to in "1.0.0", $version) {
+    # Three times the same command, as somebody in a hurry does it.
+    $back = "powershell -ExecutionPolicy Bypass -File `"$app\install.ps1`" -Action Previous"
+    foreach ($to in "1.0.0", $version, "1.0.0") {
         Wait-Quiet
-        # As the README says it. The install.ps1 of 1.0.0 cannot do this, so forth it is the one that was put away.
-        if ($to -eq "1.0.0") { & powershell.exe -ExecutionPolicy Bypass -File "$app\install.ps1" -Action Previous | Out-Host }
-        else { & powershell.exe -ExecutionPolicy Bypass -File "$app\previous\install.ps1" -Action Previous -InstallDir $app | Out-Host }
-        Is "exit code" $LASTEXITCODE 0
+        $r = Invoke-Written $back
+        Write-Host $r.Said
+        Is "exit code" $r.Code 0
         Is "version" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $to
         Assert-Closed
+        if ($to -eq $version) { Assert-New }
     }
+
+    Case "the install.ps1 of 1.0.0 has taken the service away, and then the new installer"
+    Copy-Item -LiteralPath "$app\install.ps1.before" "$app\install.ps1"
+    Is "it is the one of 1.0.0" (Get-FileHash -LiteralPath "$app\install.ps1").Hash (Get-FileHash -LiteralPath "$Baseline\install.ps1").Hash
+    Wait-Quiet
+    Write-Host (Invoke-Written $back).Said
+    Is "a service is left" ([bool](Get-Svc)) $false
+    Is "exit code" (Install-Setup) 0
     Assert-New
+    Assert-Closed
 
     Case "a portable copy that an ordinary user opens on the same data"
     $r = Start-AsUser "$app\$name.exe" "--data-dir `"$data`" run --config `"$data\config.toml`""
@@ -196,6 +243,36 @@ try {
     Start-Service $name
     [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
     Is "the films, their trims and sub-clips" (Get-Kept) $kept
+
+    # After the one above: only the five newest copies stay.
+    Case "from one 4 to the one before, and forth"
+    Is "exit code" (Install-Setup) 0
+    foreach ($way in "back", "forth") {
+        Wait-Quiet
+        $r = Invoke-Written "powershell -ExecutionPolicy Bypass -File `"$app\install.ps1`" -Action Previous"
+        Is "$way, exit code" $r.Code 0
+        Assert-New
+    }
+    Wait-Quiet
+    # What the notes for the station say: right for every version of the installer.
+    Is "with the folder, exit code" (Invoke-Written -Elsewhere "powershell -ExecutionPolicy Bypass -File `"C:\Program Files\PlayoutTranscode\install.ps1`" -Action Previous -InstallDir `"C:\Program Files\PlayoutTranscode`"").Code 0
+    Assert-New
+
+    Case "a new token"
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    $r = Invoke-Written "& `"$app\PlayoutTranscode.exe`" gen-token"
+    $token = [regex]::Match($r.Said, "(?m)^\s*([A-Za-z0-9_-]{43})\s*$").Groups[1].Value
+    Is "exit code" $r.Code 0
+    Is "it is shown, and in the settings" ($token -and [IO.File]::ReadAllText("$data\config.toml").Contains($token)) $true
+    Is "an ordinary user reads" (Get-Readable "$data\config.toml") "no config.toml"
+    Is "start again" (Invoke-Written "Restart-Service PlayoutTranscode").Code 0
+    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    Is "without it" $(try { [void](Get-Assets); "open" } catch { [int]$_.Exception.Response.StatusCode }) 401
+    Is "with it" @(Invoke-RestMethod "$api/api/v2/assets" -Headers @{ "X-Api-Token" = $token } -UseBasicParsing | ForEach-Object { $_ }).Count 2
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    Restart-Service $name
+    [void](Wait-For "the service" { Get-Assets })
+    Assert-New
 
     Case "upgrade from one 4 to the next"
     $id = (Get-Svc).ProcessId
@@ -331,8 +408,24 @@ try {
     Is "it waits for its setup" ([IO.File]::ReadAllText("$data\config.toml") -match "(?m)^initialized = false") $true
     Is "an ordinary user reads" (Get-Readable "$data\config.toml", "$data\logs\installer.log") "no config.toml, yes installer.log"
     Is "listening only here" ((Get-NetTCPConnection -LocalPort 4353 -State Listen).LocalAddress | Select-Object -Unique) "127.0.0.1"
-    Is "exit code, with its data" (Remove-Setup $app "/PURGE") 0
-    Is "its data" (Test-Path -LiteralPath $data) $false
+
+    Case "the service made by hand, and then all of it removed, as the README says"
+    & sc.exe stop $name | Out-Null
+    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
+    & sc.exe delete $name | Out-Null
+    [void](Wait-For "the end of the service" { -not (Get-Svc) })
+    $lines = [regex]::Match($readme, "(?s)sc\.exe create PlayoutTranscode \^.*?restart/60000").Value
+    [IO.File]::WriteAllText("$env:TEMP\by hand.cmd", "@echo off`r`n" + $lines.Replace("`n", "`r`n"))
+    & "$env:TEMP\by hand.cmd" | Out-Host
+    Remove-Item "$env:TEMP\by hand.cmd"
+    Is "service line" (Get-Svc).PathName "`"$app\$name.exe`" service-run --data-dir `"$data`" --config `"$data\config.toml`""
+    Is "after a crash" ([regex]::Matches((& sc.exe qfailure $name | Out-String), "RESTART -- Delay").Count) 3
+    Start-Service $name
+    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    [void](Invoke-Written "& `"$app\uninstall.exe`" /S /PURGE")
+    [void](Wait-For "the end of its data" { -not (Test-Path -LiteralPath $data) })
+    Is "service" ([bool](Get-Svc)) $false
+    [void](Wait-For "the end of the program" { -not (Test-Path -LiteralPath $app) } 30)
 } catch {
     $failed++
     Write-Host "FAIL  $_`n$($_.ScriptStackTrace)" -ForegroundColor Red

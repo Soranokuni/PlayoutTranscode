@@ -252,7 +252,8 @@ The data directory may not be used as the watch or target folder.
 > purge, service stop — to the whole LAN, so the service refuses to start. The
 > reason and the fix are in the log, and in the Windows Event Log (Application)
 > when it runs as a service.
-> Generate a token with `PlayoutTranscode gen-token`; it is required on every
+> Generate a token with `PlayoutTranscode gen-token` (as administrator, for the
+> service that is installed); it is required on every
 > `/api/**` call except `GET /api/health` and `GET /api/v2/health`.
 
 ```toml
@@ -582,19 +583,34 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   directory is any other than `C:\ProgramData\PlayoutTranscode`, or if a media folder
   is in it (Aether and CasparCG open the clips as an ordinary user), only
   `config.toml` and its copies are closed. `logs\installer.log` says what was done. After the first
-  upgrade that does this, make a new token (`gen-token`) if other people use the PC:
-  they could have read the old one.
+  upgrade that does this, make a new token if other people use the PC: they could
+  have read the old one. Off air, in a PowerShell of an administrator:
+
+  ```powershell
+  & "C:\Program Files\PlayoutTranscode\PlayoutTranscode.exe" gen-token
+  Restart-Service PlayoutTranscode
+  ```
+
+  It is shown once; the same goes into the settings of Aether. The file is written
+  anew, so comments in it are lost: on the settings page they stay.
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
   administrator:
-  `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous
+  ```
+
   If it says that FFmpeg is working or that the channel may be on air, nothing was
-  changed: wait, or add `-Yes`.
-  To undo that after going back to 1.0.0, whose `install.ps1` does not know this:
-  the same with `...\PlayoutTranscode\previous\install.ps1` and
-  `-InstallDir "C:\Program Files\PlayoutTranscode"` at the end.
+  changed: wait, or add `-Yes`. The same command once more is forth again, also after
+  going back to 1.0.0: `install.ps1` stays the new one then, and the one of 1.0.0 is
+  beside it as `install.ps1.before`. Do not run this on a PC that has had nothing but
+  1.0.0. Its own `install.ps1` looks at no `-Action`: it stops and deletes the service
+  without asking. If that has happened, run the new installer: the service comes back
+  with its settings and its database.
 - **Remove:** from the Windows settings. Settings, database, sidecars and media
   stay where they are. It asks if the settings and the database should go too (the
-  answer that is ready is No; silent: `uninstall.exe /S /PURGE`). Even then the
+  answer that is ready is No). Silent, with all of that, in a PowerShell of an
+  administrator: `& "C:\Program Files\PlayoutTranscode\uninstall.exe" /S /PURGE`; without `/PURGE` they stay. Even then the
   media and their sidecars stay, and any file that the service did not make. A
   password of the email server stays in the Credential Manager of the service. So
   does `.playouttranscode-registry.json` in the target folder: a new installation
@@ -618,7 +634,8 @@ Windows are stand-ins. `scripts\verify-installer.ps1` installs for real, in CI.
 ## Running as a Windows Service
 
 The installer registers the service against the `service-run` subcommand, which
-is the Service Control Manager entry point:
+is the Service Control Manager entry point. By hand, in a command prompt (`cmd`) of an
+administrator:
 
 ```
 sc.exe create PlayoutTranscode ^
@@ -660,7 +677,7 @@ cargo build --release
 
 ### 2. Run Interactively
 ```powershell
-cargo run --release -- --config config.toml
+cargo run --release -- run --config config.toml
 ```
 
 ### 3. Build What Is Installed on a PC

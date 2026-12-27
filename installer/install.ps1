@@ -7,6 +7,7 @@
     Check       What would be interrupted now. Changes nothing.
     Install     Put the files of -From in place of the ones in -InstallDir.
     Previous    Back to the version before the last upgrade, which is kept in <InstallDir>\previous.
+                Once more is forth again. This file stays in its place for that: see Add-WayBack.
     Uninstall   Remove the service and the program. Settings, database, sidecars and media stay.
                 With -Purge the settings, the database, their backups and the logs go too. Never the
                 media and their sidecars.
@@ -50,6 +51,7 @@ param(
 $ErrorActionPreference = "Stop"
 # Not as a default up there: with -File, Windows PowerShell does not know it yet.
 if (-not $InstallDir) { $InstallDir = $PSScriptRoot }
+$Self = [IO.File]::ReadAllBytes($PSCommandPath)     # now: the file changes places while this works
 $ServiceName = "PlayoutTranscode"
 $Account = "NT AUTHORITY\LocalService"
 $ExeName = "PlayoutTranscode.exe"
@@ -654,6 +656,18 @@ function Remove-Data {
 function Assert-From($from) {
     if ($from -and -not (Test-Any (Join-Path $from $ExeName))) { Stop-With 20 (Say "There is no version in $from. Nothing was changed." "Δεν υπάρχει έκδοση στο $from. Δεν άλλαξε τίποτα.") }
 }
+# The install.ps1 of 1.0.0 looks at no -Action: whatever it is told, it stops the service, deletes it, and in
+# Windows PowerShell cannot make it again. So the same command a second time would leave the PC without a
+# service. In a folder with such a version this file takes that name, and the old one is kept beside it. In
+# the folder of the version of now from the beginning, so that it is there however the upgrade ends.
+function Add-WayBack($dir) {
+    if (-not $dir -or -not (Test-Any (Join-Path $dir $ExeName))) { return }
+    $file = Join-Path $dir "install.ps1"; $there = Test-Any $file
+    if ($there -and [IO.File]::ReadAllText($file) -match 'ValidateSet\([^)]*"Previous"') { return }
+    foreach ($f in $file, "$file.new") { if (Test-Any $f) { [IO.File]::SetAttributes($f, "Normal") } }
+    [IO.File]::WriteAllBytes("$file.new", $Self)
+    Move-Any "$file.new" $file $(if ($there) { "$file.before" })
+}
 function Install-It($from) {
     if ($Action -eq "Install") { Assert-Whole $from }
     if (-not $from -and -not (Test-Any (Join-Path $InstallDir $ExeName))) { Stop-With 20 "$ExeName is not in $InstallDir" }
@@ -672,6 +686,8 @@ function Install-It($from) {
         if (Test-Any (& $OldDir)) { Stop-With 20 (Say "$(& $OldDir) could not be put away. Is something in it or in `"previous`" open? Nothing was changed." "Το $(& $OldDir) δεν μπόρεσε να μετακινηθεί. Μήπως κάτι μέσα του ή μέσα στο `"previous`" είναι ανοιχτό; Δεν άλλαξε τίποτα.") }
         Assert-From $from
         Assert-RoomForCopy
+        Add-WayBack $InstallDir
+        Add-WayBack $from
     }
 
     if ($ran) {
@@ -684,7 +700,15 @@ function Install-It($from) {
     }
     $made = $false; $moved = $false
     try {
-        if (Test-Any (& $Note)) { Log "An earlier upgrade was cut short: its files go back first"; Undo-Switch; Assert-From $from }
+        if (Test-Any (& $Note)) {
+            Log "An earlier upgrade was cut short: its files go back first"
+            Undo-Switch
+            Add-WayBack $InstallDir
+            # That was the way back already, if there is none before it.
+            if ($Action -eq "Previous" -and -not (Test-Any (Join-Path $from $ExeName)) -and (Test-Any (Join-Path $InstallDir $ExeName))) { $from = "" }
+            Assert-From $from
+            Add-WayBack $from
+        }
         # Also without a service: data of an earlier installation is taken over just the same.
         # Windows may just have started one that had crashed. If it does that during the copy, the copy is
         # refused, because the files are not the same or are open.
@@ -758,7 +782,7 @@ function Uninstall-It {
         foreach ($dir in Get-LinkFolders) { $f = Join-Path $dir "PlayoutTranscode.url"; if (Test-Any $f) { Remove-Item -LiteralPath $f } }
     }
     # Only what this program has put there. The folder can hold other things, and its own data too.
-    $names = @("SHA256SUMS.txt", "install.ps1", $ExeName)
+    $names = @("SHA256SUMS.txt", "install.ps1", "install.ps1.before", "install.ps1.new", $ExeName)
     $sums = Join-Path $InstallDir "SHA256SUMS.txt"
     if (Test-Any $sums) { $names += [IO.File]::ReadAllLines($sums) | Where-Object { $_ -match '^[0-9a-f]{64}  [^.\\/]' -and $_ -notmatch '\.\.|:' } | ForEach-Object { $_.Substring(66) } }   # it may be damaged
     $dirs = New-Object System.Collections.Generic.HashSet[string]
