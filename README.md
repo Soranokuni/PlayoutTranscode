@@ -601,12 +601,12 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   ```
 
   If it says that FFmpeg is working or that the channel may be on air, nothing was
-  changed: wait, or add `-Yes`. Once more is forth again. Not after going back to 1.0.0, whose `install.ps1` does
-  not know this; then it is
-
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\previous\install.ps1" -Action Previous -InstallDir "C:\Program Files\PlayoutTranscode"
-  ```
+  changed: wait, or add `-Yes`. The same command once more is forth again, also after
+  going back to 1.0.0: `install.ps1` stays the new one then, and the one of 1.0.0 is
+  beside it as `install.ps1.before`. Do not run this on a PC that has had nothing but
+  1.0.0. Its own `install.ps1` looks at no `-Action`: it stops and deletes the service
+  without asking. If that has happened, run the new installer: the service comes back
+  with its settings and its database.
 - **Remove:** from the Windows settings. Settings, database, sidecars and media
   stay where they are. It asks if the settings and the database should go too (the
   answer that is ready is No). Silent, with all of that, in a PowerShell of an

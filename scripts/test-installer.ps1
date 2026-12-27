@@ -209,6 +209,43 @@ try {
     Assert-Up "b"
     Is "the version before" (Get-Parts "$app\previous") "a"
 
+    Case "back to a version whose install.ps1 knows no way back, such as 1.0.0"
+    # The same command again and again, from the same place.
+    $new4 = [IO.File]::ReadAllText((Join-Path $repo "installer\install.ps1"))
+    function Get-Script { $t = [IO.File]::ReadAllText("$app\install.ps1"); if ($t -ceq $new4) { "ours" } else { $t } }
+    [IO.File]::WriteAllText("$app\previous\install.ps1", "# of 1.0.0")
+    foreach ($to in "a", "b", "a", "b") {
+        Is "to $to, exit code" (Run "Previous") 0
+        Assert-Up $to
+        Is "the install.ps1 that is there" (Get-Script) "ours"
+    }
+    Is "its own is kept" ([IO.File]::ReadAllText("$app\install.ps1.before")) "# of 1.0.0"
+    # It cannot be changed: that is known before anything stops.
+    [IO.File]::WriteAllText("$app\previous\install.ps1", "# of 1.0.0"); $MoveTries = 2; $id = $fake.Process.Id
+    $held = [IO.File]::Open("$app\previous\install.ps1", "Open", "Read", "Read")
+    Is "it is held open, exit code" (Run "Previous") 20
+    $held.Dispose(); $MoveTries = 30
+    Is "the same program still runs" $fake.Process.Id $id
+    # The PC went down in the middle of it.
+    Send-SvcStop
+    $script:left = 5
+    function Move-Any($from, $to, $aside) { if (--$script:left -lt 0) { throw "cut" }; & $realMove $from $to $aside }
+    try { Switch-Files "$app\previous" } catch { }
+    ${function:Move-Any} = $realMove
+    Is "it was cut in the middle" (Test-Path -LiteralPath "$app\.old\.moving") $true
+    Send-SvcStart
+    Is "after that, exit code" (Run "Previous") 0
+    Assert-Up "a"
+    Is "the install.ps1 that is there" (Get-Script) "ours"
+    Is "and forth, exit code" (Run "Previous") 0
+    Assert-Up "b"
+    # An upgrade that fails leaves the old version there, and somebody may try the command then.
+    [IO.File]::WriteAllText("$app\install.ps1", "# of 1.0.0")
+    Is "an upgrade that fails, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 21
+    Assert-Up "b"
+    Is "the install.ps1 that is there" (Get-Script) "ours"
+    Is "the version before" (Get-Parts "$app\previous") "a"
+
     Case "an encode is running, or the channel may be on air"
     $c = New-Version "c"; $id = $fake.Process.Id
     foreach ($what in @{ Id = 1; Parent = $id; Name = "ffmpeg.exe" }, @{ Id = 1; Parent = 1; Name = "casparcg.exe" }, @{ Id = 1; Parent = 1; Name = "Aether.exe" }) {
@@ -748,6 +785,8 @@ try {
         & (Join-Path $PSScriptRoot "check-payload.ps1") $app
         Is "back, exit code" (Run "Previous") 0
         Is "version" (Get-Health).version "1.0.0"
+        Is "the install.ps1 that is there" (Get-FileHash -LiteralPath "$app\install.ps1").Hash (Get-FileHash -LiteralPath "$repo\installer\install.ps1").Hash
+        Is "the one of 1.0.0" (Get-FileHash -LiteralPath "$app\install.ps1.before").Hash (Get-FileHash -LiteralPath "$Baseline\install.ps1").Hash
         Is "forth, exit code" (Run "Previous") 0
         Is "version" ((Get-Health).version -ne "1.0.0") $true
         Is "1.0.0 beside the new one" (Get-Second "$Baseline\PlayoutTranscode.exe") "refused"

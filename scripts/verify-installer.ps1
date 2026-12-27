@@ -207,17 +207,27 @@ try {
     Assert-Closed
 
     Case "back to 1.0.0 with the folder closed, and forth"
-    foreach ($to in "1.0.0", $version) {
+    # Three times the same command, as somebody in a hurry does it.
+    $back = "powershell -ExecutionPolicy Bypass -File `"$app\install.ps1`" -Action Previous"
+    foreach ($to in "1.0.0", $version, "1.0.0") {
         Wait-Quiet
-        # The install.ps1 of 1.0.0 cannot do this, so forth it is the one that was put away.
-        $r = if ($to -eq "1.0.0") { Invoke-Written "powershell -ExecutionPolicy Bypass -File `"$app\install.ps1`" -Action Previous" }
-        else { Invoke-Written "powershell -ExecutionPolicy Bypass -File `"$app\previous\install.ps1`" -Action Previous -InstallDir `"$app`"" }
+        $r = Invoke-Written $back
         Write-Host $r.Said
         Is "exit code" $r.Code 0
         Is "version" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $to
         Assert-Closed
+        if ($to -eq $version) { Assert-New }
     }
+
+    Case "the install.ps1 of 1.0.0 has taken the service away, and then the new installer"
+    Copy-Item -LiteralPath "$app\install.ps1.before" "$app\install.ps1"
+    Is "it is the one of 1.0.0" (Get-FileHash -LiteralPath "$app\install.ps1").Hash (Get-FileHash -LiteralPath "$Baseline\install.ps1").Hash
+    Wait-Quiet
+    Write-Host (Invoke-Written $back).Said
+    Is "a service is left" ([bool](Get-Svc)) $false
+    Is "exit code" (Install-Setup) 0
     Assert-New
+    Assert-Closed
 
     Case "a portable copy that an ordinary user opens on the same data"
     $r = Start-AsUser "$app\$name.exe" "--data-dir `"$data`" run --config `"$data\config.toml`""
