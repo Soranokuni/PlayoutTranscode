@@ -1457,15 +1457,30 @@ mod pid_tests {
 
     #[test]
     fn service_stop_still_clears_every_pid() {
+        // The kill is a real one, so only of what this test has started: a number
+        // that is made up can be the process of somebody else.
+        let mut children = ["job-a", "job-b"].map(|job| (job, a_minute().spawn().unwrap()));
         let handle = ServiceHandle::new();
-        {
-            let mut m = handle.active_pids.lock().unwrap();
-            m.insert("job-a".into(), 1111);
-            m.insert("job-b".into(), 2222);
+        for (job, child) in &children {
+            handle.active_pids.lock().unwrap().insert(job.to_string(), child.id());
         }
         assert_eq!(handle.active_pids_count(), 2);
+        let began = std::time::Instant::now();
         handle.kill_active_ffmpeg();
         assert_eq!(handle.active_pids_count(), 0);
+        for (job, child) in &mut children {
+            assert!(!child.wait().unwrap().success(), "{job} ended by itself");
+        }
+        assert!(began.elapsed().as_secs() < 30, "they were not killed");
+    }
+
+    /// Something that runs for a minute and does nothing.
+    fn a_minute() -> std::process::Command {
+        let (program, args): (_, &[&str]) =
+            if cfg!(windows) { ("ping", &["-n", "60", "127.0.0.1"]) } else { ("sleep", &["60"]) };
+        let mut command = std::process::Command::new(program);
+        command.args(args).stdout(std::process::Stdio::null());
+        command
     }
 }
 
