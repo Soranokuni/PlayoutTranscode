@@ -50,11 +50,12 @@ $fake = $null       # the service: Path, Process, Stuck, Silent, Crashed, Slow (
 $source = $false    # of the Event Log
 $reason = ""        # what the service has written there
 $others = @()       # programs that are said to run
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name    # the account of the service
 function Get-Svc {
     if (-not $fake) { return }
     if ($fake.StopAt -and (Get-Date) -gt $fake.StopAt) { $fake.StopAt = $null; $fake.Process.Kill(); $fake.Process.WaitForExit() }
     $alive = $fake.Process -and -not $fake.Process.HasExited
-    @{ State = $(if ($fake.StopAt) { "Stop Pending" } elseif ($alive -or $fake.Silent) { "Running" } else { "Stopped" }); ProcessId = $(if ($alive) { $fake.Process.Id } else { 0 }); Path = $fake.Path; Crashed = $fake.Crashed -and -not $alive }
+    @{ State = $(if ($fake.StopAt) { "Stop Pending" } elseif ($alive -or $fake.Silent) { "Running" } else { "Stopped" }); ProcessId = $(if ($alive) { $fake.Process.Id } else { 0 }); Path = $fake.Path; Account = $me; Crashed = $fake.Crashed -and -not $alive }
 }
 function Send-SvcStop { if (-not $fake.Stuck -and $fake.Process -and -not $fake.Process.HasExited) { $fake.Process.Kill(); $fake.Process.WaitForExit() } }
 function Send-SvcStart {
@@ -301,6 +302,78 @@ try {
     Is "the new one, by a clock that went back" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-$(Get-Date -Format yyyyMMdd)-*").Count 1
     Is "copies" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*").Count 5
     Remove-Item -Path "$data\backups\upgrade-2091*" -Recurse
+
+    Case "who can read the settings"
+    $keepData = $script:DataDir; $keepConfig = $script:ConfigPath
+    # Whether the rights of a file or folder let every user read it.
+    function Test-Open($path) { [bool]((Get-Rights $path).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -match $Everybody -and ($_.FileSystemRights -band 1) }) }
+    function Get-Open($dir) { (Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { Test-Open $_.FullName } | ForEach-Object { $_.Name } | Sort-Object) -join " " }
+    function Test-Mine($path) { [bool]((Get-Rights $path).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference -eq (Get-Sid $me) -and ($_.FileSystemRights -band 0x301BF) -eq 0x301BF }) }
+    function New-Settings($dir) {
+        New-Item -ItemType Directory "$dir\logs", "$dir\films" -Force | Out-Null
+        foreach ($f in "config.toml", "config.toml.tmp", "config.20261225-201500.bak.toml", "media_assets.db", "logs\a.log", "films\a.mxf") { [IO.File]::WriteAllText("$dir\$f", $f) }
+        $script:DataDir = $dir; $script:ConfigPath = "$dir\config.toml"
+        $script:LogFile = "$root\rights.log"; Remove-Item -LiteralPath $LogFile -ErrorAction SilentlyContinue
+    }
+    # As Windows has made C:\ProgramData.
+    New-Item -ItemType Directory $env:ProgramData -Force | Out-Null
+    & icacls.exe $env:ProgramData /grant "*S-1-5-32-545:(OI)(CI)RX" "*S-1-5-32-545:(CI)(WD,AD)" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    $own = Join-Path $env:ProgramData "PlayoutTranscode"
+    New-Settings $own
+    Is "open before" (Get-Open $own) "a.log a.mxf config.20261225-201500.bak.toml config.toml config.toml.tmp media_assets.db"
+    $before = (Get-Rights "$own\films").GetAccessRules($true, $true, $Sid).Count
+    # Cut short between the two: the service has its right already.
+    $realClose = ${function:Close-One}
+    function Close-One { throw "the power has gone" }
+    Close-Settings
+    Is "cut short: the service has its right" (Test-Mine "$own\config.toml") $true
+    Is "cut short: it says so" ([IO.File]::ReadAllText($LogFile) -match "could not be closed.*the power has gone") $true
+    ${function:Close-One} = $realClose
+    foreach ($time in "first", "second") {
+        Close-Settings
+        Is "$time time, open" (Get-Open $own) "a.log a.mxf"
+        Is "$time time, the names" (Test-Open $own) $true
+        Is "$time time, the service" ((Test-Mine "$own\config.toml") -and (Test-Mine "$own\media_assets.db") -and (Test-Mine "$own\logs\a.log")) $true
+        $now = (Get-Rights $own).GetSecurityDescriptorSddlForm("Access")
+        if ($time -eq "second") { Is "nothing new the second time" $now $first }
+        $first = $now
+    }
+    Is "people still put films there" ([bool]((Get-Rights "$own\films").GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and ($_.FileSystemRights -band 2) })) $true
+    Is "and not settings" ([bool]((Get-Rights $own).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and ($_.FileSystemRights -band 6) })) $false
+    [IO.File]::WriteAllText("$own\config.toml.new", "x"); Remove-Item "$own\config.toml"; Move-Item "$own\config.toml.new" "$own\config.toml"
+    New-Item -ItemType Directory "$own\previews" | Out-Null; [IO.File]::WriteAllText("$own\previews\a.webp", "x")
+    Is "what is made later" (Get-Open $own) "a.log a.mxf"
+    # One that was moved there keeps the rights that it had. So does one that a run which was cut short has not reached.
+    $there = Join-Path $env:ProgramData "of before.toml"; [IO.File]::WriteAllText($there, "x"); Move-Item $there $own
+    Is "moved there" (Test-Open "$own\of before.toml") $true
+    Close-Settings
+    Is "moved there, after the next run" (Get-Open $own) "a.log a.mxf"
+    & icacls.exe "$own\media_assets.db" /grant "*S-1-5-32-546:R" | Out-Null
+    & icacls.exe "$own\config.toml" /grant "*S-1-5-32-545:R" | Out-Null
+    Close-Settings
+    Is "what somebody has given stays" (Get-Open $own) "a.log a.mxf config.toml media_assets.db"
+    Is "and the log says so" ([IO.File]::ReadAllText($LogFile) -match "can still read .*config\.toml") $true
+    & icacls.exe "$own\config.toml" /remove:g "*S-1-5-32-545" | Out-Null
+    # The settings somewhere else than the data.
+    $else = Join-Path $root "ρυθμίσεις [1]"; New-Item -ItemType Directory $else | Out-Null
+    & icacls.exe $else /grant "*S-1-5-11:(OI)(CI)M" | Out-Null
+    $rights = (Get-Rights $else).GetSecurityDescriptorSddlForm("Access")
+    New-Settings $else
+    Close-Settings
+    Is "of another folder only the settings" (Get-Open $else) "a.log a.mxf media_assets.db"
+    Is "the folder itself" (Get-Rights $else).GetSecurityDescriptorSddlForm("Access") $rights
+    Is "the service there" (Test-Mine "$else\config.toml") $true
+    Is "the log warns" ([IO.File]::ReadAllText($LogFile) -match "is open again") $true
+    # An account that Windows does not know, and no folder at all.
+    $keepMe = $me; $me = "nobody-of-this-pc\at all"
+    New-Settings (Join-Path $env:ProgramData "PlayoutTranscode"); Close-Settings
+    Is "an unknown account" ([IO.File]::ReadAllText($LogFile) -match "could not be closed") $true
+    $me = $keepMe
+    $script:DataDir = "$root\not there"; Close-Settings
+    Is "no folder" ([regex]::Matches([IO.File]::ReadAllText($LogFile), "could not be closed").Count) 2
+    Is "accounts" ("LocalSystem", "", "NT AUTHORITY\LocalService", "NT AUTHORITY\NetworkService", ".\$env:USERNAME" | ForEach-Object { try { "$(Get-Sid $_)" } catch { "?" } } | Select-Object -First 4) "S-1-5-18 S-1-5-18 S-1-5-19 S-1-5-20"
+    Remove-Item -LiteralPath $own, $else -Recurse -Force
+    $script:DataDir = $keepData; $script:ConfigPath = $keepConfig; $script:LogFile = Join-Path $data "logs\installer.log"
 
     Case "secrets in the copy of the settings"
     $many = @('[server]', 'web_port = 4353', 'api_token = "S1"', '# api_token = "S2"', 'x = { a = 1, api_token = "S3" }', 'secret = """', 'S4', '"""', '"my-password" = "S5"', 'last = 1')

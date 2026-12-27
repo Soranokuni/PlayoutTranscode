@@ -21,6 +21,9 @@
     it needs the media folders and nothing else. It cannot write under Program Files, so everything that
     changes is in %ProgramData%\PlayoutTranscode.
 
+    The token is in config.toml, and Windows lets every user of the PC read what is in %ProgramData%. Every
+    install and upgrade takes that away: see Close-Settings.
+
     Exit codes: 0 done. 10 something is running that has to be interrupted: again with -Yes. 20 not done, and
     nothing was changed. 21 not done, the version before is back. 22 not done, and a person has to look.
 #>
@@ -55,7 +58,7 @@ $MoveTries = 30       # half a second each
 
 function Get-Svc {
     $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
-    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName
+    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName; Account = $s.StartName
         # Down by an accident: Windows starts it again in a moment, or has given up. 1077 is "not started yet".
         Crashed = $s.State -eq "Stopped" -and $s.StartMode -eq "Auto" -and $s.ExitCode -notin 0, 1077 } }
 }
@@ -88,6 +91,15 @@ function Get-Programs {
 function Grant-DataDir {
     & icacls.exe $script:DataDir /grant "${Account}:(OI)(CI)M" /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Log "icacls returned $LASTEXITCODE. The service may not be able to write to $script:DataDir." }
+}
+# PowerShell 7 has these somewhere else.
+function Get-Rights($path) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [IO.FileSystemAclExtensions]::GetAccessControl($item, "Access") } else { $item.GetAccessControl("Access") }
+}
+function Set-Rights($path, $rights) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [IO.FileSystemAclExtensions]::SetAccessControl($item, $rights) } else { $item.SetAccessControl($rights) }
 }
 # Only the process that listens there can answer for the service.
 function Get-PortOwners { Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq (Get-Url).Split(":")[-1] } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
@@ -197,6 +209,77 @@ function Get-Health {
         try { $h = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd() | ConvertFrom-Json } finally { $answer.Dispose() }
         if ($h.service -eq $ServiceName) { $h }
     } catch { }
+}
+
+# ---- Who can read the settings -------------------------------------------------------------------
+
+$Everybody = '^S-1-(1-0|2-0|5-4|5-11|5-32-545|5-32-546)$|-513$'    # Everyone, Users, whoever has logged on, guests
+$Sid = [Security.Principal.SecurityIdentifier]
+function Get-Sid($account) {
+    if (-not $account -or $account -eq "LocalSystem") { return $Sid::new("S-1-5-18") }
+    [Security.Principal.NTAccount]::new(($account -replace '^\.\\', "$env:COMPUTERNAME\")).Translate($Sid)
+}
+function Get-Rules($rights, [bool]$given) { $rights.GetAccessRules($given, -not $given, $Sid) }
+function New-Rule($who, $what, $under) { [Security.AccessControl.FileSystemAccessRule]::new($who, $what, $under, "None", "Allow") }
+# Before anything is closed: a run that is cut short must not leave the service outside.
+function Add-Owners($path, $service, $under) {
+    $rights = Get-Rights $path
+    $rights.AddAccessRule((New-Rule $service "Modify" $under))
+    foreach ($id in "S-1-5-18", "S-1-5-32-544") { $rights.AddAccessRule((New-Rule ($Sid::new($id)) "FullControl" $under)) }
+    Set-Rights $path $rights
+}
+# What everybody has from the folder above goes. All the rest that comes from there stays, and so does
+# whatever somebody has given here, to whomever.
+function Close-One($path) {
+    $rights = Get-Rights $path
+    $from = @(Get-Rules $rights $false)
+    $open = @($from | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" })
+    if ($open) {
+        $rights.SetAccessRuleProtection($true, $false)
+        foreach ($rule in $from) { if ($open -notcontains $rule) { $rights.AddAccessRule($rule) } }
+        # The names in a folder stay visible, and those of the folders in it.
+        if (Test-Path -LiteralPath $path -PathType Container) { $rights.AddAccessRule((New-Rule ($Sid::new("S-1-5-32-545")) "ReadAndExecute" "ContainerInherit")) }
+    }
+    # Also when nothing changes: it reaches the files that a run which was cut short has not.
+    Set-Rights $path $rights
+}
+# The folder, and not the file: what is saved, copied or put back there later is closed like the rest.
+# Only our own one. In a folder of somebody else, or beside the program, only the settings are closed.
+# Nothing in here stops an upgrade.
+function Close-Settings {
+    try {
+        $now = Get-Svc
+        $service = Get-Sid $(if ($now) { $now.Account } else { $Account })
+        $data = Get-Item -LiteralPath $script:DataDir -Force
+        $link = [IO.FileAttributes]::ReparsePoint
+        $own = $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band $link)
+        if ($own) {
+            Add-Owners $data.FullName $service "ContainerInherit, ObjectInherit"
+            # The folders in it stay as they were, with the logs and whatever a person keeps there.
+            $open = @(Get-Rules (Get-Rights $data.FullName) $false | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.InheritanceFlags })
+            if ($open) {
+                foreach ($dir in Get-ChildItem -LiteralPath $data.FullName -Directory -Force | Where-Object { -not ($_.Attributes -band $link) }) {
+                    $rights = Get-Rights $dir.FullName
+                    if ($rights.AreAccessRulesProtected) { continue }
+                    foreach ($rule in $open) { $rights.AddAccessRule($rule) }
+                    Set-Rights $dir.FullName $rights
+                }
+            }
+            Close-One $data.FullName
+        }
+        $folder = [IO.Path]::GetDirectoryName($script:ConfigPath)
+        if (-not $own -or $folder.TrimEnd("\") -ne $data.FullName.TrimEnd("\")) {
+            $files = @($script:ConfigPath, [IO.Path]::ChangeExtension($script:ConfigPath, "toml.tmp") | Where-Object { Test-Any $_ })
+            $files += @(Get-ChildItem -LiteralPath $folder -File -Force -Filter "config.*.bak.toml" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            foreach ($file in $files) { Add-Owners $file $service "None"; Close-One $file }
+            if ($files) { Log "$folder is not a folder of the service alone, so only the settings in it were closed. A config.toml that somebody puts there from a copy is open again, until this runs again." }
+        }
+        if (Test-Any $script:ConfigPath) {
+            $still = @((Get-Rights $script:ConfigPath).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" -and ($_.FileSystemRights -band 1) })
+            if ($still) { Log "Every user of this PC can still read $($script:ConfigPath): somebody has given that right here, and it was not taken away." }
+            else { Log "$($script:ConfigPath) can be read by the administrators and the service, and not by every user of this PC." }
+        }
+    } catch { Log "The settings could not be closed. Every user of this PC may be able to read them, with the token: $($_.Exception.Message)" }
 }
 
 # ---- What is running -----------------------------------------------------------------------------
@@ -524,12 +607,15 @@ function Install-It($from) {
         $path = Get-ServicePath
         if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
         elseif ($before.Path -ne $path) { Log "The service starts from $InstallDir now"; Set-SvcPath $path }
+        $later = -not (Test-Any $script:ConfigPath)
+        Close-Settings
         if ($ran -or $crashed -or -not $before) {
             # Windows itself starts one that has crashed, and that could have been in the middle.
             if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
             Log "Starting the service"
             $why = Start-AndWait
             if ($why) { throw "The new version did not start: $why" }
+            if ($later) { Close-Settings }      # the service has just made them
         } else { Log "The service was stopped before, and stays stopped" }
         if ($moved) { Complete-Switch }
     } catch {

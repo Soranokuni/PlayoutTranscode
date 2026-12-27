@@ -1508,15 +1508,28 @@ impl AppConfig {
     pub fn load(path: Option<&str>) -> Result<(Self, PathBuf), String> {
         let config_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
 
-        if !config_path.exists() {
-            let defaults = Self::default();
-            defaults.save_to(&config_path)?;
-            tracing::info!("Created default config at {}", config_path.display());
-            return Ok((defaults, config_path));
-        }
-
-        let content = fs::read_to_string(&config_path)
-            .map_err(|e| format!("Failed to read config '{}': {}", config_path.display(), e))?;
+        // Settings that this account may not read are not settings that are not
+        // there: new ones would look like a new installation.
+        let content = match fs::read_to_string(&config_path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let defaults = Self::default();
+                defaults.save_to(&config_path)?;
+                tracing::info!("Created default config at {}", config_path.display());
+                return Ok((defaults, config_path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(format!(
+                    "This account may not read '{}'. The API token is in it, so only the \
+                     administrators and the Windows service can. Run this as administrator, or \
+                     use the service that is installed. ({e})",
+                    config_path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("Failed to read config '{}': {}", config_path.display(), e));
+            }
+        };
 
         let config = Self::read(&content).map_err(|e| {
             format!(
@@ -1544,20 +1557,8 @@ impl AppConfig {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create config dir: {}", e))?;
         }
-        // Write-then-rename so a crash or a full disk mid-write cannot leave a
-        // truncated config.toml behind (same pattern as `write_sidecar_payload`).
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, serialized)
-            .map_err(|e| format!("Failed to write config '{}': {}", tmp.display(), e))?;
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed to replace config '{}': {}",
-                path.display(),
-                e
-            ));
-        }
-        Ok(())
+        crate::config_file::replace(path, &serialized)
+            .map_err(|e| format!("Failed to write config '{}': {}", path.display(), e))
     }
 
     pub fn run_wizard() -> Result<Self, String> {
