@@ -140,9 +140,26 @@ try {
     Is "failure flag" ((& sc.exe qfailureflag $name | Out-String) -match ":\s*TRUE") $false
     Is "listening only here" ((Get-NetTCPConnection -LocalPort 4353 -State Listen).LocalAddress | Select-Object -Unique) "127.0.0.1"
 
+    Case "a start that is refused is in the Event Log, in words"
+    Stop-Service $name
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    [IO.File]::WriteAllText("$data\config.toml", $text.Replace("[server]", "[server]`r`nbind_address = `"0.0.0.0`""))
+    $since = Get-Date
+    & sc.exe start $name | Out-Null
+    $e = Wait-For "the entry" { Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = $name; StartTime = $since.AddSeconds(-1) } | Select-Object -First 1 } 30
+    Is "the text, with nothing around it" ($e.Message -match "^PlayoutTranscode stopped: .*Refusing to start") $true
+    $quoted = powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ". '$PSScriptRoot\..\installer\install.ps1' -Action None; Get-Reason ([datetime]'$($since.AddSeconds(-1).ToString("s"))')"
+    Is "the installer finds it too" ("$quoted" -match "Refusing to start") $true
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    [void](Wait-For "the end" { (Get-Svc).State -eq "Stopped" })
+    Start-Service $name
+    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    Is "config.toml" (Get-FileHash -LiteralPath "$data\config.toml").Hash $config
+
     Case "removed"
     Is "exit code" (Remove-Setup $app) 0
     Is "service" ([bool](Get-Svc)) $false
+    Is "source in the Event Log" (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$name") $false
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join " ") "uninstall.exe"
     Is "in the list of programs" (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$name") $false
     Is "shortcuts" (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\$name") $false

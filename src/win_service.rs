@@ -91,9 +91,9 @@ pub(crate) enum EventLevel {
 
 /// Write one entry to the Windows Application log.
 ///
-/// Best effort. The event source is not registered (that needs HKLM, so it is
-/// the installer's job), and Event Viewer then prints a line about a missing
-/// description above our text; the text itself is always shown.
+/// Best effort. The installer registers the event source (that needs HKLM).
+/// Without it, as in a portable folder, Event Viewer prints a line about a
+/// missing description above our text; the text itself is always shown.
 pub(crate) fn report_to_event_log(message: &str, level: EventLevel) {
     use windows_sys::Win32::System::EventLog::{
         DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,

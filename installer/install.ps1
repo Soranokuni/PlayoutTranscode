@@ -91,10 +91,30 @@ function Grant-DataDir {
 }
 # Only the process that listens there can answer for the service.
 function Get-PortOwners { Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq (Get-Url).Split(":")[-1] } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
+# So that the Event Viewer shows what the service writes there, and not that a description is missing.
+# The DLL is of the .NET Framework, a part of Windows: its text for every number is just what was written.
+$EventKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$ServiceName"
+function Add-EventSource {
+    $dll = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll"
+    if (-not (Test-Any $dll)) { Log "$dll is not here: the Event Viewer will show a line more"; return }
+    New-Item -Path $EventKey -Force | Out-Null
+    New-ItemProperty -Path $EventKey -Name EventMessageFile -PropertyType ExpandString -Value $dll -Force | Out-Null
+    # Errors, warnings, information.
+    New-ItemProperty -Path $EventKey -Name TypesSupported -PropertyType DWord -Value 7 -Force | Out-Null
+}
+function Remove-EventSource { if (Test-Path -Path $EventKey) { Remove-Item -Path $EventKey -Recurse } }
+# What the service itself said about a start that failed.
+function Get-Reason($since) {
+    $e = Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -eq $ServiceName -and $_.Level -le 2 } | Select-Object -First 1
+    if ($e) { Limit-Text "$($e.Properties[0].Value)" 700 }
+}
 function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
 # ---- Small things --------------------------------------------------------------------------------
 
+# The window of the installer shows 1000 characters. The log has everything.
+function Limit-Text($text, $most) { if ($text.Length -gt $most) { $text.Substring(0, $most) + "..." } else { $text } }
 function Say($en, $el) { if ($Language -eq "el") { $el } else { $en } }
 function Log($text) {
     Write-Host $text
@@ -251,12 +271,17 @@ function Get-PortNote {
 }
 # Returns why not, or nothing.
 function Start-AndWait {
+    $began = (Get-Date).AddSeconds(-1)
     Send-SvcStart
     $until = (Get-Date).AddSeconds($StartLimit); $down = 0
     while ((Get-Date) -lt $until) {
         Start-Sleep -Milliseconds 500
         $state = (Get-Svc).State
-        if ($state -eq "Stopped") { if (++$down -ge 4) { return "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs') or in the Event Viewer, Application$(Get-PortNote)" } ; continue }
+        if ($state -eq "Stopped") { 
+            if (++$down -lt 4) { continue }
+            $reason = Get-Reason $began
+            return $(if ($reason) { $reason } else { "it stopped by itself. The reason is in $(Join-Path $script:DataDir 'logs')" }) + (Get-PortNote)
+        }
         $down = 0
         # One that is stopping can still answer.
         if ($state -ne "Running") { continue }
@@ -520,13 +545,16 @@ function Install-It($from) {
             if ($why) { throw $why }
         } catch {
             Log "And the version before is not back: $_"
-            Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $_`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $_`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
+            # Both can have the same reason, such as a wrong line in the settings.
+            $second = if ($what.Contains("$_")) { Say "for the same reason" "για τον ίδιο λόγο" } else { Limit-Text "$_" 150 }
+            Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $second`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $second`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
         }
         Log "The version before is back"
         Stop-With 21 (Say "$what`r`n`r`nEverything is as it was before." "$what`r`n`r`nΌλα είναι όπως ήταν πριν.")
     }
     # From here on the new version is in place and works, whatever happens to a shortcut.
     try { Set-Links (-not $before) } catch { Log "No shortcut: $_" }
+    try { Add-EventSource } catch { Log "No source in the Event Log: $_" }
     $done = if (-not $ran -and -not $crashed -and $before) { Say "Done. The service was stopped, and stays stopped." "Έγινε. Η υπηρεσία ήταν σταματημένη, και μένει σταματημένη." } else { Say "Done. PlayoutTranscode is at $(Get-Url)" "Έγινε. Το PlayoutTranscode είναι στο $(Get-Url)" }
     if (-not $before) {
         $done += "`r`n`r`n" + (Say "The account of the service, $Account, needs the right to change the media folders:" "Ο λογαριασμός της υπηρεσίας, $Account, θέλει δικαίωμα αλλαγής στους φακέλους των media:") +
@@ -550,6 +578,7 @@ function Uninstall-It {
         if (-not (Stop-AndWait)) { Stop-With 20 (Say "The service did not stop in $StopLimit seconds, so nothing was removed." "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν αφαιρέθηκε τίποτα.") }
         $script:Changed = $true
         Remove-Svc
+        try { Remove-EventSource } catch { Log "The source in the Event Log stays: $_" }
         foreach ($dir in Get-LinkFolders) { $f = Join-Path $dir "PlayoutTranscode.url"; if (Test-Any $f) { Remove-Item -LiteralPath $f } }
     }
     # Only what this program has put there. The folder can hold other things, and its own data too.
