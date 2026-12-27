@@ -383,6 +383,10 @@ try {
     Is "exit code" (Run "Uninstall" -Purge) 0
     ${function:Read-Places} = $realPlaces
     Is "what is left" ((Get-ChildItem -LiteralPath $data -Recurse -File | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object) -join " ") "bin.txt config.mine.bak.toml film.mp4 logs\notes.txt media\film.mp4 media\sidecars\film.uuid.json"
+    New-Item -ItemType Directory "$root\elsewhere" | Out-Null
+    foreach ($f in "station.toml", "station.toml.tmp", "of a person.toml.tmp") { Set-Content -LiteralPath "$root\elsewhere\$f" "x" }
+    $script:DataDir = $data; $script:ConfigPath = "$root\elsewhere\station.toml"; Remove-Data
+    Is "what is left of settings in another folder" ((Get-ChildItem -LiteralPath "$root\elsewhere").Name -join " ") "of a person.toml.tmp"
     New-Item -ItemType Directory -Force "$data\logs" | Out-Null
     [IO.File]::WriteAllText("$data\logs\installer.log", $log)
 

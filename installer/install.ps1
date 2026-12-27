@@ -461,6 +461,8 @@ function Remove-Data {
     # Throws while anything has it open, and then nothing of it is deleted.
     if (Test-Any $db) { Wait-Try { [IO.File]::Open($db, "Open", "ReadWrite", "None").Dispose() } }
     Remove-One $script:ConfigPath
+    # Half of a save that was cut off, with the token. The settings can be in another folder.
+    Remove-One ([IO.Path]::ChangeExtension($script:ConfigPath, "toml.tmp"))
     # What the page of the settings has kept of it, with the token.
     $dir = Split-Path $script:ConfigPath
     if (Test-Any $dir) { Get-ChildItem -LiteralPath $dir -File -Force | Where-Object { $_.Name -match '^config\.\d{8}-\d{6}\.bak\.toml(\.tmp)?$' } | ForEach-Object { Remove-One $_.FullName } }
