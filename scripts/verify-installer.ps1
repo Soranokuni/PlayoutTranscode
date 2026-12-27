@@ -60,7 +60,7 @@ function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Send-Json($method, $path, $body) { Invoke-RestMethod "$api$path" -Method $method -ContentType "application/json" -Body ($body | ConvertTo-Json) -UseBasicParsing }
 # The two secrets of the notifications. Nothing is on, so nothing is sent.
 function Set-Secrets {
-    $body = @{ email = @{ host = "mail.invalid"; port = 587; security = "starttls"; user = "u"; from = "a@mail.invalid"; to = @("b@mail.invalid"); password = "not a real one" }; webhook = @{ url = "https://hook.invalid/x"; secret = "not a real one" } }
+    $body = @{ email = @{ host = "mail.invalid"; port = 587; security = "starttls"; user = "u"; from = "a@mail.invalid"; to = @("b@mail.invalid"); password = "not-a-real-one" }; webhook = @{ url = "https://hook.invalid/x"; secret = "not-a-real-one" } }
     $n = Invoke-RestMethod "$api/api/v2/notifications" -Method Put -ContentType "application/json" -Headers @{ "X-Confirm-Destructive" = "yes" } -Body ($body | ConvertTo-Json -Depth 5) -UseBasicParsing
     Is "they are set" "$($n.email.password_set) $($n.webhook.url_set) $($n.webhook.secret_set)" "True True True"
 }
