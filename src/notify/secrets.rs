@@ -93,6 +93,12 @@ impl Secrets {
         self.put("webhook", hook)
     }
 
+    /// Both of them, also if one cannot be deleted.
+    pub fn forget(&self) -> Result<(), StoreError> {
+        let login = self.put_login(None);
+        self.put_hook(None).and(login)
+    }
+
     pub fn fits(value: &impl Serialize) -> bool {
         serde_json::to_vec(value).is_ok_and(|v| {
             let fits = v.len() <= MAX_BYTES;
@@ -235,6 +241,24 @@ impl SecretStore for CredentialManager {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_are_forgotten_also_if_one_is_not_there_or_stays() {
+        struct Names(std::sync::Mutex<Vec<String>>, &'static str);
+        impl SecretStore for Names {
+            fn read(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> { unreachable!() }
+            fn write(&self, _: &str, _: &[u8]) -> Result<(), StoreError> { unreachable!() }
+            fn delete(&self, name: &str) -> Result<(), StoreError> {
+                self.0.lock().unwrap().push(name.into());
+                if name == self.1 { Err(StoreError) } else { Ok(()) }
+            }
+        }
+        for (stays, all) in [("", true), ("email", false), ("webhook", false)] {
+            let store = Arc::new(Names(Default::default(), stays));
+            assert_eq!(Secrets(store.clone()).forget().is_ok(), all, "{stays}");
+            assert_eq!(*store.0.lock().unwrap(), ["email", "webhook"], "{stays}");
+        }
+    }
 
     /// Writes to the real Credential Manager of this account, under a random
     /// name, and removes it again.

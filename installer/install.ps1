@@ -9,8 +9,8 @@
     Previous    Back to the version before the last upgrade, which is kept in <InstallDir>\previous.
                 Once more is forth again. This file stays in its place for that: see Add-WayBack.
     Uninstall   Remove the service and the program. Settings, database, sidecars and media stay.
-                With -Purge the settings, the database, their backups and the logs go too. Never the
-                media and their sidecars.
+                With -Purge the settings, the database, their backups, the logs and the two secrets of the
+                notifications go too. Never the media and their sidecars.
 
     An upgrade stops the service, moves the old files aside, moves the new ones in, and starts it.
     In between, with everything closed, the database and the settings are copied to backups\upgrade-<time>
@@ -58,6 +58,7 @@ $ExeName = "PlayoutTranscode.exe"
 $OnlyOne = "Global\PlayoutTranscodeInstaller"
 $KeepBackups = 5
 $MoveTries = 30       # half a second each
+$ForgetLimit = 10
 
 # ---- Windows. The tests put their own in place of these. -----------------------------------------
 
@@ -69,6 +70,8 @@ function Get-Svc {
 }
 function Send-SvcStop { & sc.exe stop $ServiceName | Out-Null }
 function Send-SvcStart { & sc.exe start $ServiceName | Out-Null }
+# Not waited for: Windows itself gives a program that says nothing 30 s.
+function Send-SvcForget { $p = Start-Process sc.exe "start $ServiceName forget-secrets" -WindowStyle Hidden -PassThru; [void]$p.Handle; $p }
 # Not sc.exe: Windows PowerShell loses the quotes that a path inside an argument needs.
 function New-Svc($path) {
     $r = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
@@ -125,6 +128,11 @@ function Get-Reason($since) {
     $e = Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } -ErrorAction SilentlyContinue |
         Where-Object { $_.ProviderName -eq $ServiceName -and $_.Level -le 2 } | Select-Object -First 1
     if ($e) { Limit-Text "$($e.Properties[0].Value)" 700 }
+}
+# What it said when it was told to forget its secrets.
+function Get-ForgetAnswer($since) {
+    Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProviderName -eq $ServiceName } | ForEach-Object { "$($_.Properties[0].Value)" } | Where-Object { $_ -like "forget-secrets: *" } | Select-Object -First 1
 }
 function Get-LinkFolders { [Environment]::GetFolderPath("CommonDesktopDirectory"), (Join-Path ([Environment]::GetFolderPath("CommonPrograms")) $ServiceName) }
 
@@ -808,6 +816,35 @@ function Install-It($from) {
     $done
 }
 
+# The password of the mail server and the webhook are in the Credential Manager of the account of the service,
+# and only that account can delete them. So the service, which has stopped, is started once with a word for
+# that, and then it is deleted. A version without that word would start as usual: the answer that is waited for
+# is in the exe of one that knows it. Returns whether they are gone. Nothing in here stops the removal.
+function Clear-Secrets {
+    try {
+        $done = "forget-secrets: done"
+        if (-not $script:Svc) { return $false }
+        if ($script:Svc.Path -notmatch '\sservice-run(\s|$)' -or -not [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Get-Program $script:Svc.Path))).Contains($done)) {
+            Log "This version cannot delete its secrets"; return $false
+        }
+        $began = (Get-Date).AddSeconds(-1); $until = (Get-Date).AddSeconds($ForgetLimit)
+        $sc = Send-SvcForget; $answer = ""; $down = 0
+        while (-not $answer -and (Get-Date) -lt $until) {
+            Start-Sleep -Milliseconds 300
+            $refused = $sc.HasExited -and $sc.ExitCode -ne 0
+            # Gone without a word: not waited for until Windows starts it again, as after a crash, in 5 s.
+            if ($sc.HasExited -and (Get-Svc).State -eq "Stopped") { $down++ }
+            $answer = Get-ForgetAnswer $began
+            if ($answer) { break }
+            if ($refused) { $answer = "Windows did not start the service ($($sc.ExitCode))" } elseif ($down -ge 4) { $answer = "The service ended without an answer" }
+        }
+        Log $(if ($answer) { $answer } else { "The service did not answer in $ForgetLimit seconds" })
+        # It ends by itself. If not, it is in the way, and the service is deleted next.
+        while (($id = (Get-Svc).ProcessId) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+        if ($id) { Stop-Process -Id $id -Force }
+        $answer -eq $done
+    } catch { Log "The secrets: $_"; $false }
+}
 function Uninstall-It {
     # Of another folder, if there are two: that one stays, and the data that it works with.
     $other = ""
@@ -822,6 +859,7 @@ function Uninstall-It {
         Log "Removing the service"
         if (-not (Stop-AndWait)) { Stop-With 20 (Say "The service did not stop in $StopLimit seconds, so nothing was removed." "Η υπηρεσία δεν σταμάτησε σε $StopLimit δευτερόλεπτα, οπότε δεν αφαιρέθηκε τίποτα.") }
         $script:Changed = $true
+        if ($Purge) { $forgotten = Clear-Secrets }
         Remove-Svc
         try { Remove-EventSource } catch { Log "The source in the Event Log stays: $_" }
         foreach ($dir in Get-LinkFolders) { $f = Join-Path $dir "PlayoutTranscode.url"; if (Test-Any $f) { Remove-Item -LiteralPath $f } }
@@ -844,10 +882,11 @@ function Uninstall-It {
     Log "Removed"
     if ($other) { return (Say "The program in $InstallDir was removed. The service runs from another folder and stays, with its settings and its database: $other" "Το πρόγραμμα στο $InstallDir αφαιρέθηκε. Η υπηρεσία τρέχει από άλλο φάκελο και μένει, με τις ρυθμίσεις και τη βάση της: $other") }
     if ($Purge) {
+        $left = if (-not $forgotten) { Say "`r`n`r`nIf notifications were set up, the password of the mail server and the address and secret of the webhook may still be in the Windows Credential Manager, in the account of the service." "`r`n`r`nΑν είχαν οριστεί ειδοποιήσεις, ο κωδικός του email και η διεύθυνση και το μυστικό του webhook μπορεί να έμειναν στο Credential Manager των Windows, στον λογαριασμό της υπηρεσίας." }
         try { Remove-Data } catch {
-            Stop-With 22 (Say "PlayoutTranscode was removed, but not all of its data. Delete the rest by hand: $script:DataDir and $script:ConfigPath ($_)" "Το PlayoutTranscode αφαιρέθηκε, αλλά όχι όλα τα δεδομένα του. Σβήσε τα υπόλοιπα με το χέρι: $script:DataDir και $script:ConfigPath ($_)")
+            Stop-With 22 (Say "PlayoutTranscode was removed, but not all of its data. Delete the rest by hand: $script:DataDir and $script:ConfigPath ($_)$left" "Το PlayoutTranscode αφαιρέθηκε, αλλά όχι όλα τα δεδομένα του. Σβήσε τα υπόλοιπα με το χέρι: $script:DataDir και $script:ConfigPath ($_)$left")
         }
-        return (Say "PlayoutTranscode was removed, with its settings and its database. The media and their sidecars are where they were." "Το PlayoutTranscode αφαιρέθηκε, μαζί με τις ρυθμίσεις και τη βάση του. Τα media και τα sidecars τους είναι εκεί που ήταν.")
+        return (Say "PlayoutTranscode was removed, with its settings and its database. The media and their sidecars are where they were.$left" "Το PlayoutTranscode αφαιρέθηκε, μαζί με τις ρυθμίσεις και τη βάση του. Τα media και τα sidecars τους είναι εκεί που ήταν.$left")
     }
     Say "PlayoutTranscode was removed. The settings and the database are still in $script:DataDir, and the media where they were." "Το PlayoutTranscode αφαιρέθηκε. Οι ρυθμίσεις και η βάση είναι ακόμη στο $script:DataDir, και τα media εκεί που ήταν."
 }

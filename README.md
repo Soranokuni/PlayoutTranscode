@@ -611,9 +611,10 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   stay where they are. It asks if the settings and the database should go too (the
   answer that is ready is No). Silent, with all of that, in a PowerShell of an
   administrator: `& "C:\Program Files\PlayoutTranscode\uninstall.exe" /S /PURGE`; without `/PURGE` they stay. Even then the
-  media and their sidecars stay, and any file that the service did not make. A
-  password of the email server stays in the Credential Manager of the service. So
-  does `.playouttranscode-registry.json` in the target folder: a new installation
+  media and their sidecars stay, and any file that the service did not make. The
+  password of the mail server and the webhook are deleted by the service itself,
+  which starts once more for only that; if it could not, the last message says so.
+  `.playouttranscode-registry.json` in the target folder stays: a new installation
   refuses that folder, and says why, until this file is deleted.
 - **Silent:** `/S`, and `/D=<folder>` last, without quotes. Exit codes: `0` done;
   `10` something would be interrupted, nothing changed (`/YES` goes on); `20` not

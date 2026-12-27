@@ -16,7 +16,7 @@ mod settings;
 mod text;
 mod watch;
 
-pub use secrets::{CredentialManager, SecretStore, StoreError};
+pub use secrets::{CredentialManager, SecretStore, Secrets, StoreError};
 pub use settings::{Notifications, Settings};
 pub use watch::{real_room, Room};
 
@@ -25,7 +25,6 @@ use crate::db;
 use crate::jobs::{JobPhase, JobQueue, JobRecord};
 use crate::service_handle::ServiceHandle;
 use parking_lot::Mutex;
-use secrets::Secrets;
 use send::{Outcome, NOT_SET_UP};
 use sqlx::SqlitePool;
 use std::sync::atomic::{AtomicBool, Ordering};
