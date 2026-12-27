@@ -316,7 +316,7 @@ function Find-MediaInside($data) {
 function Test-Own($data) { $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band [IO.FileAttributes]::ReparsePoint) }
 # Before the service stops: a folder in a network that does not answer takes 20 s and more, each. With the
 # settings it is the answer for, and nothing if there is nothing to ask yet.
-function Get-SettingsHash { if (Test-Any $script:ConfigPath) { (Get-FileHash -LiteralPath $script:ConfigPath).Hash } }
+function Get-SettingsHash { if (Test-Any $script:ConfigPath) { try { (Get-FileHash -LiteralPath $script:ConfigPath).Hash } catch { "it cannot be read" } } }
 function Get-MediaAnswer {
     $data = Get-Item -LiteralPath $script:DataDir -Force -ErrorAction SilentlyContinue
     if (-not $data -or -not (Test-Own $data) -or -not (Test-Any $script:ConfigPath)) { return }
@@ -336,8 +336,11 @@ function Close-Settings($answer) {
         $link = [IO.FileAttributes]::ReparsePoint
         $own = Test-Own $data
         if (-not $answer) { $answer = Get-MediaAnswer }
-        # Somebody has saved others while this was going on. Not asked again, with the service down.
-        elseif ($own -and $answer.Settings -ne (Get-SettingsHash)) { $answer = @{ Media = @{ Why = "the settings were changed during the upgrade" } } }
+        elseif ($own) {
+            # Somebody has saved others while this was going on. Not asked again, with the service down.
+            $hash = Get-SettingsHash
+            if (-not $hash) { $answer = @{} } elseif ($hash -ne $answer.Settings) { $answer = @{ Media = @{ Why = "the settings were changed during the upgrade" } } }
+        }
         $media = if ($own -and $answer) { $answer.Media }
         $whole = $own -and -not $media
         if ($whole) {
@@ -711,6 +714,7 @@ function Install-It($from) {
     Assert-NoOther
     # First this, because it can take long, and then what is on air now.
     $answer = Get-MediaAnswer
+    $script:Svc = Get-Svc       # it can have started or crashed meanwhile
     Assert-Quiet
     $before = $script:Svc
     $ran = $before -and $before.State -ne "Stopped"

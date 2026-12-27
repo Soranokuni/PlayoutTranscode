@@ -557,6 +557,13 @@ try {
     [IO.File]::WriteAllText("$own\config.toml", "[paths]`ntarget_folder = '$root\x'"); Close-Settings
     Is "and closed again, with the clips open" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json Reconfig media_assets.mxf"
     foreach ($l in "$root\link", "$root\link of all") { [IO.Directory]::Delete($l) }
+    # With an answer from before: somebody has the settings open now, or they are gone.
+    Reset-Own ""; $early = Get-MediaAnswer
+    $held = [IO.File]::Open("$own\config.toml", "Open", "Read", "None"); Close-Settings $early; $held.Dispose()
+    Is "held open: the settings" (Test-Open "$own\config.toml") $false
+    Is "held open: the database" (Test-Open "$own\media_assets.db") $true
+    Reset-Own ""; $early = Get-MediaAnswer; Remove-Item -LiteralPath "$own\config.toml"; Close-Settings $early
+    Is "gone: the rest" (Get-Open $own) $shut
     # The settings somewhere else than the data.
     $else = Join-Path $root "ρυθμίσεις [1]"; New-Item -ItemType Directory $else | Out-Null
     & icacls.exe $else /grant "*S-1-5-11:(OI)(CI)M" | Out-Null
@@ -585,19 +592,22 @@ try {
     $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"$own`" --config `"$own\config.toml`""
     Is "it starts there" (Start-AndWait) ""
     $realFind = ${function:Find-MediaInside}; $now = Get-Parts $app
-    foreach ($how in "nothing", "away", "changed", "broken") {
+    foreach ($how in "nothing", "away", "changed", "broken", "it starts meanwhile") {
         & icacls.exe $own /reset | Out-Null
-        $script:asked = @(); $script:how = $how
+        $script:states = @(); $script:how = $how      # not $asked: that is a parameter of install.ps1
+        if ($how -eq "it starts meanwhile") { Send-SvcStop }
         function Find-MediaInside($data) {
-            $script:asked += (Get-Svc).State
+            $script:states += (Get-Svc).State
+            if ($how -eq "it starts meanwhile") { [void](Start-AndWait) }
             if ($how -eq "away") { @{ Why = "it cannot be seen where the NAS is" } }
             if ($how -eq "broken") { throw "odd" }
             if ($how -eq "changed") { [IO.File]::AppendAllText("$own\config.toml", "# saved meanwhile`r`n") }
         }
         Is "$how, exit code" (Run "Install" (New-Version $now)) 0
-        Is "$how, asked" "$asked" "Running"
+        Is "$how, asked" "$states" $(if ($how -eq "it starts meanwhile") { "Stopped" } else { "Running" })
+        Is "$how, the service" (Get-Svc).State "Running"
         Is "$how, the settings are open" (Test-Open "$own\config.toml") $false
-        Is "$how, the database is open" (Test-Open "$own\media_assets.db") ($how -ne "nothing")
+        Is "$how, the database is open" (Test-Open "$own\media_assets.db") ($how -in "away", "changed", "broken")
     }
     ${function:Find-MediaInside} = $realFind
     Is "the log says that they were changed" ([IO.File]::ReadAllText("$own\logs\installer.log") -match "were changed during the upgrade") $true
