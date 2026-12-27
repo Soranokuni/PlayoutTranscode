@@ -303,6 +303,12 @@ try {
     Is "copies" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*").Count 5
     Remove-Item -Path "$data\backups\upgrade-2091*" -Recurse
 
+    Case "as a person runs it, with the action alone"
+    # Check changes nothing. 10: something is running on this PC that it would ask about.
+    Copy-Item -LiteralPath (Join-Path $repo "installer\install.ps1") "$root\install.ps1"
+    $said = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\install.ps1" -Action Check 2>&1 | Out-String
+    Is "exit code ($said)" ($LASTEXITCODE -in 0, 10) $true
+
     Case "who can read the settings"
     $keepData = $script:DataDir; $keepConfig = $script:ConfigPath
     # Whether the rights of a file or folder let every user read it.
@@ -322,6 +328,14 @@ try {
     New-Settings $own
     Is "open before" (Get-Open $own) "a.log a.mxf config.20261225-201500.bak.toml config.toml config.toml.tmp media_assets.db"
     $before = (Get-Rights "$own\films").GetAccessRules($true, $true, $Sid).Count
+    # From the setup the current folder is one of NSIS, with a System.dll that is not the one of .NET.
+    $where = [Environment]::CurrentDirectory
+    New-Item -ItemType Directory "$root\of the setup" | Out-Null; [IO.File]::WriteAllText("$root\of the setup\System.dll", "x")
+    [Environment]::CurrentDirectory = "$root\of the setup"
+    Is "nothing is compiled yet" ([bool]("PlayoutTranscode.Paths" -as [type])) $false
+    Is "Windows says where a folder is, also from the setup" $(try { [bool](Get-RealPath $own) } catch { "$_" }) $true
+    Is "the current folder" ([Environment]::CurrentDirectory) "$root\of the setup"
+    [Environment]::CurrentDirectory = $where
     # Cut short between the two: the service has its right already.
     $realClose = ${function:Close-One}
     function Close-One { throw "the power has gone" }

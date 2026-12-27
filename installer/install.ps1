@@ -30,7 +30,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet("Register", "Check", "Install", "Previous", "Uninstall", "None")][string]$Action = "Register",
-    [string]$InstallDir = $PSScriptRoot,
+    # The folder that this file is in, if nothing is said.
+    [string]$InstallDir = "",
     [string]$From = "",
     # Interrupt encodes, and go on while the channel may be on air.
     [switch]$Yes,
@@ -47,6 +48,8 @@ param(
     [int]$StartLimit = 120
 )
 $ErrorActionPreference = "Stop"
+# Not as a default up there: with -File, Windows PowerShell does not know it yet.
+if (-not $InstallDir) { $InstallDir = $PSScriptRoot }
 $ServiceName = "PlayoutTranscode"
 $Account = "NT AUTHORITY\LocalService"
 $ExeName = "PlayoutTranscode.exe"
@@ -250,9 +253,13 @@ function Close-One($path, [switch]$ByItself) {
 # not there yet is where the folder above it is. Nothing, if Windows does not say.
 function Get-RealPath($path) {
     if (-not ("PlayoutTranscode.Paths" -as [type])) {
-        Add-Type -Namespace PlayoutTranscode -Name Paths -MemberDefinition '
+        # The compiler looks for System.dll in the current folder first, and the setup has one there that is its own.
+        $where = [Environment]::CurrentDirectory
+        [Environment]::CurrentDirectory = $env:SystemRoot
+        try { Add-Type -Namespace PlayoutTranscode -Name Paths -MemberDefinition '
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint room, uint flags);'
+        } finally { [Environment]::CurrentDirectory = $where }
     }
     $path = $path.Replace("/", "\") -replace '^\\\\[?.]\\UNC\\', '\\' -replace '^\\\\[?.]\\', ''
     if ($path -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return }

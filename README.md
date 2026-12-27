@@ -587,6 +587,9 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
   administrator:
   `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
+  To undo that after going back to 1.0.0, whose `install.ps1` does not know this:
+  the same with `...\PlayoutTranscode\previous\install.ps1` and
+  `-InstallDir "C:\Program Files\PlayoutTranscode"` at the end.
 - **Remove:** from the Windows settings. Settings, database, sidecars and media
   stay where they are. It asks if the settings and the database should go too (the
   answer that is ready is No; silent: `uninstall.exe /S /PURGE`). Even then the

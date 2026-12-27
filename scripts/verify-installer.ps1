@@ -163,7 +163,9 @@ try {
 
     Case "back to 1.0.0 with the folder closed, and forth"
     foreach ($to in "1.0.0", $version) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" -Action Previous | Out-Host
+        # As the README says it. The install.ps1 of 1.0.0 cannot do this, so forth it is the one that was put away.
+        if ($to -eq "1.0.0") { & powershell.exe -ExecutionPolicy Bypass -File "$app\install.ps1" -Action Previous | Out-Host }
+        else { & powershell.exe -ExecutionPolicy Bypass -File "$app\previous\install.ps1" -Action Previous -InstallDir $app | Out-Host }
         Is "exit code" $LASTEXITCODE 0
         Is "version" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $to
         Assert-Closed
