@@ -775,6 +775,11 @@ async fn low_space_is_told_once_until_there_is_clearly_more() {
     let smtp = Smtp::new(Mail::Takes);
     _s.set(json!({ "email": email(smtp.port) })).await;
     until("the mail", || smtp.count() == 1).await;
+    // To the other one too, and written down: a stop before that means that it is sent again.
+    goes(499, 3).await;
+    while sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM notice_messages WHERE state = 'waiting'").fetch_one(&*_s.base.pool).await.unwrap() > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let _s = {
         _s.stop().await;
         open(_s.base, _s.store, patient(), room).await
