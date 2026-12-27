@@ -705,7 +705,7 @@ function Install-It($from) {
             Undo-Switch
             Add-WayBack $InstallDir
             # That was the way back already, if there is none before it.
-            if ($Action -eq "Previous" -and -not (Test-Any (Join-Path $from $ExeName))) { $from = "" }
+            if ($Action -eq "Previous" -and -not (Test-Any (Join-Path $from $ExeName)) -and (Test-Any (Join-Path $InstallDir $ExeName))) { $from = "" }
             Assert-From $from
             Add-WayBack $from
         }

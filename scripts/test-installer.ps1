@@ -269,6 +269,15 @@ try {
         Assert-Up "b"
     }
     Move-Item -LiteralPath $away "$app\previous"
+    # Cut short in a folder that had nothing: undone, there is no program in it, and the service is not of there.
+    $here = $app; $line = $fake.Path; $app = Join-Path $root "Program Files\another"; $InstallDir = $app
+    Switch-Files (New-Version "f")
+    Is "in another folder, exit code" (Run "Previous") 21
+    Is "it says why" ($Text -match "There is no version in") $true
+    Is "a program there" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+    Is "the service line" $fake.Path $line
+    $app = $here
+    Assert-Up "b"
     # Read-only, both of them.
     [IO.File]::WriteAllText("$app\previous\install.ps1", "# of 1.0.0"); [IO.File]::WriteAllText("$app\previous\install.ps1.new", "half")
     "", ".new" | ForEach-Object { (Get-Item -LiteralPath "$app\previous\install.ps1$_").IsReadOnly = $true }
