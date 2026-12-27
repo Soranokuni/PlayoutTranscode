@@ -596,6 +596,13 @@ try {
         Is "version" (Get-Health).version "1.0.0"
         $new = Join-Path $root "whole"
         Copy-Item -LiteralPath $Payload $new -Recurse
+        # The lock of the data: 1.0.0 only writes its number there, the new one holds the file.
+        function Get-Second($exe) {
+            $p = Start-Process -FilePath $exe -ArgumentList "--data-dir `"$data`" run --config `"$data\config.toml`"" -NoNewWindow -PassThru -RedirectStandardError "$root\second.txt" -RedirectStandardOutput "$root\second.out"
+            if (-not $p.WaitForExit(20000)) { $p.Kill(); $p.WaitForExit(); return "it runs" }
+            if ([IO.File]::ReadAllText("$root\second.txt") -match "another PlayoutTranscode instance \(pid $($fake.Process.Id)\) is already using this data directory") { "refused" } else { [IO.File]::ReadAllText("$root\second.txt") }
+        }
+        Is "the new one beside a 1.0.0 that runs" (Get-Second "$new\PlayoutTranscode.exe") "refused"
         Is "exit code" (Run "Install" $new) 0
         Is "version" ((Get-Health).version -ne "1.0.0") $true
         Is "FFmpeg is found" (Get-Health).toolchain_ready $true
@@ -604,6 +611,16 @@ try {
         Is "version" (Get-Health).version "1.0.0"
         Is "forth, exit code" (Run "Previous") 0
         Is "version" ((Get-Health).version -ne "1.0.0") $true
+        Is "1.0.0 beside the new one" (Get-Second "$Baseline\PlayoutTranscode.exe") "refused"
+        Is "the new one beside the new one" (Get-Second "$new\PlayoutTranscode.exe") "refused"
+        # The power goes, and Windows gives the number to something else: here to this PowerShell.
+        foreach ($left in "$PID", "$PID`n") {
+            $fake.Process.Kill(); $fake.Process.WaitForExit()
+            [IO.File]::WriteAllText("$data\playout-transcode.lock", $left)
+            Is "starts over the number of another program" (Start-AndWait) ""
+        }
+        $fake.Process.Kill()
+        Is "starts at once after a kill" (Start-AndWait) ""
         Is "settings and database" (Get-Data) $was
     }
     }

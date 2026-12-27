@@ -804,8 +804,8 @@ panel, showing it saves a support round-trip.
 
 ### 9.3 One instance per data directory
 
-The service takes an advisory lock, `playout-transcode.lock`, in its data
-directory and refuses to start if a live process holds it:
+The service holds a lock file, `playout-transcode.lock`, in its data
+directory for as long as it runs, and a second one refuses to start:
 
 ```
 another PlayoutTranscode instance (pid 1234) is already using this data
@@ -820,8 +820,11 @@ portable build while the Windows service was already running — which, now that
 the service actually works, is *easier* to do by accident.
 
 Two installs with **separate** data directories are unaffected. A lock left by a
-crash is taken over by the next start, with a warning; nobody has to delete a
-file by hand.
+crash or a power cut is taken over by the next start, with a warning; nobody
+has to delete a file by hand. Windows holds the lock and lets go of it with the
+process. The process id in the file is only there to be read. (In 1.0.0 it
+decided: when Windows had given that number to another program, the service did
+not start until the file was deleted.)
 
 ### 9.4 There are real logs now
 

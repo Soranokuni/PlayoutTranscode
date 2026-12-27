@@ -299,6 +299,27 @@ level = "info"
         Fail "media_assets.db is missing -- LocalService could not write to $dataDir"
     }
 
+    # A power cut leaves the lock file, and Windows gives its number to something
+    # else: here to a process of the same account. Version 1.0.0 did not start then.
+    Step "Starting over a lock file with the number of another LocalService process"
+    $stranger = @(Get-CimInstance Win32_Service -Filter "State='Running' AND StartName='NT AUTHORITY\\LocalService'")[0]
+    foreach ($end in "", "`n") {
+        [IO.File]::WriteAllText($lockPath, "$($stranger.ProcessId)$end")
+        & sc.exe start $ServiceName | Out-Null
+        $answers = $false
+        for ($i = 0; $i -lt 60 -and -not $answers; $i++) {
+            Start-Sleep -Milliseconds 500
+            try { $answers = (Invoke-WebRequest "http://127.0.0.1:$Port/api/health" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 } catch { }
+        }
+        if ($answers -and $stranger.ProcessId) {
+            Pass "it starts over the number of $($stranger.Name)"
+        } else {
+            Fail "it does not start over the number of $($stranger.Name) ($($stranger.ProcessId))"
+        }
+        & sc.exe stop $ServiceName | Out-Null
+        [void](Wait-ServiceState $ServiceName "STOPPED" 30)
+    }
+
     # A bind address open to the network with no token is refused at startup.
     # What only the real SCM can show: the refusal must end as STOPPED with an
     # error code, reach the Event Log, and not set off the restart actions
