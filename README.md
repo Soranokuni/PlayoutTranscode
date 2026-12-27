@@ -600,7 +600,8 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous
   ```
 
-  Once more is forth again. Not after going back to 1.0.0, whose `install.ps1` does
+  If it says that FFmpeg is working or that the channel may be on air, nothing was
+  changed: wait, or add `-Yes`. Once more is forth again. Not after going back to 1.0.0, whose `install.ps1` does
   not know this; then it is
 
   ```powershell
