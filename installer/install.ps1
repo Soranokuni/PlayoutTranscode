@@ -450,8 +450,9 @@ function Copy-Any($from, $to) { [IO.File]::Copy($from, $to) }
 # Only what the service itself makes, by name. Somebody may have put the media in here too.
 function Remove-Data {
     $gone = @{
-        "." = "config.toml", "config.toml.tmp", "media_assets.db", "media_assets.db-wal", "media_assets.db-shm", "toolchain-hashes.json", "toolchain-hashes.json.tmp", "hardware-test.json", "hardware-test.tmp", "playout-transcode.lock"
-        "backups" = "media_assets-*.db", ".media_assets-*.tmp", "pre-migration-*.db", ".pre-migration-*.tmp"
+        "." = "config.toml", "config.toml.tmp", "media_assets.db", "media_assets.db-wal", "media_assets.db-shm", "media_assets.db-journal", "toolchain-hashes.json", "toolchain-hashes.json.tmp", "hardware-test.json", "hardware-test.tmp", "playout-transcode.lock"
+        # The last of each: what SQLite had open beside it when the service was cut off.
+        "backups" = "media_assets-*.db", ".media_assets-*.tmp", ".media_assets-*.tmp-*", "pre-migration-*.db", ".pre-migration-*.tmp", ".pre-migration-*.tmp-*"
         "logs" = "*.log", "*.????-??-??"
         "previews" = "*.thumb.jpg", "*.film.jpg", "*.wave.json", "*.tmp"
         "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "*.exe.old", "ffmpeg-temp.zip"

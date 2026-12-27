@@ -342,7 +342,7 @@ try {
     ${function:Read-Places} = $realPlaces
     Is "settings and database" (Get-Data) $was
     # Names that the service gives, and one of a person that is almost the same.
-    foreach ($f in "config.20261225-201500.bak.toml", "config.mine.bak.toml", "hardware-test.tmp", "backups\.media_assets-2026-12-25.db.1.tmp") { Set-Content -LiteralPath "$data\$f" "x" }
+    foreach ($f in "config.20261225-201500.bak.toml", "config.mine.bak.toml", "hardware-test.tmp", "media_assets.db-journal", "backups\.media_assets-2026-12-25.db.1.tmp", "backups\.media_assets-2026-12-25.db.1.tmp-journal", "backups\.pre-migration-1.tmp-journal") { Set-Content -LiteralPath "$data\$f" "x" }
 
     # An older folder of the program, whose uninstaller is still there.
     $keep = $app; $id = $fake.Process.Id; $all = @(Get-ChildItem -LiteralPath $data -Recurse -File).Count
