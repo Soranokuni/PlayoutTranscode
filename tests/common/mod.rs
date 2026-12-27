@@ -77,6 +77,8 @@ pub struct TestServerOptions {
     pub config: Box<dyn FnOnce(&mut AppConfig)>,
     /// Write an `index.html` and a sample asset into the SPA directory.
     pub with_web_ui: bool,
+    /// SQL that fills the database file first, as an older version left it.
+    pub registry: Option<&'static str>,
 }
 
 impl Default for TestServerOptions {
@@ -84,6 +86,7 @@ impl Default for TestServerOptions {
         Self {
             config: Box::new(|_| {}),
             with_web_ui: true,
+            registry: None,
         }
     }
 }
@@ -146,9 +149,23 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
     // Away from `<data_dir>/config.toml`, as with `run --config <file>`.
     let config_path = root.join("station.toml");
 
-    let pool = db::init_pool(&data_dir.join("media_assets.db"))
+    let db_path = data_dir.join("media_assets.db");
+    if let Some(sql) = opts.registry {
+        let old = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(&db_path).create_if_missing(true),
+        )
+        .await
+        .expect("make the old registry");
+        sqlx::raw_sql(sql).execute(&old).await.expect("fill the old registry");
+        old.close().await;
+    }
+    let pool = db::init_pool(&db_path)
         .await
         .expect("init test pool");
+    if opts.registry.is_some() {
+        // The second half of a start, as in `app::start`: it changes rows.
+        db::run_data_migrations(&pool, &db_path).await.expect("data migrations");
+    }
     let pool = Arc::new(pool);
 
     // Matches production (T2-10).

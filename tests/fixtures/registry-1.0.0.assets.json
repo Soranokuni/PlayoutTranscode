@@ -1,0 +1,215 @@
+[
+ {
+  "uuid": "0c5f688b-77db-4b49-b28b-a48971de3b66",
+  "playoutvue_id": "0c5f688b-77db-4b49-b28b-a48971de3b66",
+  "current_path": "D:/Media/ingest\\Broken.mp4",
+  "duration_ms": 0,
+  "trim_in_ms": 0,
+  "trim_out_ms": 0,
+  "rating": "NONE",
+  "tp": "None",
+  "status": "error",
+  "display_name": "Broken",
+  "virtual_folder": "/",
+  "mezzanine_ok": false,
+  "fps": 0.0,
+  "fps_num": 0,
+  "fps_den": 0,
+  "total_frames": 0,
+  "gop_frames": 0,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [
+   "source_probe_failed"
+  ],
+  "keyframe_offsets": [],
+  "retry_suppressed": true
+ },
+ {
+  "uuid": "46fb1d8d-ee82-4a35-b2f5-073b677b9d87",
+  "playoutvue_id": "46fb1d8d-ee82-4a35-b2f5-073b677b9d87",
+  "current_path": "D:/Media/library\\videos\\tainia_dokimis_46fb1d8d-ee82-4a35-b2f5-073b677b9d87.mp4",
+  "duration_ms": 30000,
+  "trim_in_ms": 2000,
+  "trim_out_ms": 20000,
+  "rating": "12",
+  "tp": "TP",
+  "status": "ready",
+  "display_name": "Ταινία δοκιμής",
+  "virtual_folder": "/",
+  "mezzanine_ok": true,
+  "fps": 25.0,
+  "fps_num": 25,
+  "fps_den": 1,
+  "total_frames": 750,
+  "gop_frames": 50,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [],
+  "keyframe_offsets": [],
+  "retry_suppressed": false,
+  "qc_report": {
+   "passed": true,
+   "blocking_errors": 0,
+   "warnings_count": 0,
+   "findings": []
+  },
+  "loudness": {
+   "integrated_lufs": -18.76,
+   "true_peak_dbtp": -16.08,
+   "lra_lu": 0.0,
+   "mode": "ebu_r128"
+  }
+ },
+ {
+  "uuid": "48cda157-f9c5-4d94-8e23-053ec6ea12b4",
+  "playoutvue_id": "48cda157-f9c5-4d94-8e23-053ec6ea12b4",
+  "current_path": "D:/Media/library\\videos\\tainia_dokimis_46fb1d8d-ee82-4a35-b2f5-073b677b9d87.mp4",
+  "duration_ms": 30000,
+  "trim_in_ms": 5000,
+  "trim_out_ms": 9000,
+  "rating": "NONE",
+  "tp": "None",
+  "status": "ready",
+  "display_name": "Μέρος Α",
+  "virtual_folder": "/",
+  "mezzanine_ok": true,
+  "fps": 25.0,
+  "fps_num": 25,
+  "fps_den": 1,
+  "total_frames": 750,
+  "gop_frames": 50,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [
+   "trim_in_not_keyframe_aligned"
+  ],
+  "keyframe_offsets": [],
+  "retry_suppressed": false,
+  "parent_uuid": "46fb1d8d-ee82-4a35-b2f5-073b677b9d87",
+  "qc_report": {
+   "passed": true,
+   "blocking_errors": 0,
+   "warnings_count": 0,
+   "findings": []
+  },
+  "loudness": {
+   "integrated_lufs": -18.76,
+   "true_peak_dbtp": -16.08,
+   "lra_lu": 0.0,
+   "mode": "ebu_r128"
+  }
+ },
+ {
+  "uuid": "a7694e89-ed3d-4e2e-b9ab-2bf976265c59",
+  "playoutvue_id": "a7694e89-ed3d-4e2e-b9ab-2bf976265c59",
+  "current_path": "D:/Media/library\\videos\\sd_clip_a7694e89-ed3d-4e2e-b9ab-2bf976265c59.mp4",
+  "duration_ms": 8000,
+  "trim_in_ms": 0,
+  "trim_out_ms": 8000,
+  "rating": "NONE",
+  "tp": "None",
+  "status": "ready",
+  "display_name": "SD μετονομασμένο",
+  "virtual_folder": "/Εκπομπές",
+  "mezzanine_ok": true,
+  "fps": 25.0,
+  "fps_num": 25,
+  "fps_den": 1,
+  "total_frames": 200,
+  "gop_frames": 50,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [],
+  "keyframe_offsets": [],
+  "retry_suppressed": false,
+  "qc_report": {
+   "passed": true,
+   "blocking_errors": 0,
+   "warnings_count": 0,
+   "findings": []
+  },
+  "loudness": {
+   "integrated_lufs": -18.75,
+   "true_peak_dbtp": -12.89,
+   "lra_lu": 0.0,
+   "mode": "ebu_r128"
+  }
+ },
+ {
+  "uuid": "cdc3bdf5-e481-4293-a41a-6510d35b8626",
+  "playoutvue_id": "cdc3bdf5-e481-4293-a41a-6510d35b8626",
+  "current_path": "D:/Media/library\\videos\\film_23976_cdc3bdf5-e481-4293-a41a-6510d35b8626.mp4",
+  "duration_ms": 10000,
+  "trim_in_ms": 0,
+  "trim_out_ms": 10000,
+  "rating": "NONE",
+  "tp": "None",
+  "status": "ready",
+  "display_name": "Film 23976",
+  "virtual_folder": "/",
+  "mezzanine_ok": true,
+  "fps": 25.0,
+  "fps_num": 25,
+  "fps_den": 1,
+  "total_frames": 250,
+  "gop_frames": 50,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [
+   "fps_converted"
+  ],
+  "keyframe_offsets": [],
+  "retry_suppressed": false,
+  "qc_report": {
+   "passed": true,
+   "blocking_errors": 0,
+   "warnings_count": 1,
+   "findings": [
+    {
+     "severity": "warning",
+     "code": "fps_converted",
+     "message": "Input frame rate was converted to match output profile standard",
+     "measured": "23.976 fps",
+     "expected": "25.000 fps"
+    }
+   ]
+  },
+  "loudness": {
+   "integrated_lufs": -18.55,
+   "true_peak_dbtp": -12.84,
+   "lra_lu": 0.0,
+   "mode": "ebu_r128"
+  }
+ },
+ {
+  "uuid": "e7513c8f-8f6b-4add-93ba-a59a4639a40a",
+  "playoutvue_id": "e7513c8f-8f6b-4add-93ba-a59a4639a40a",
+  "current_path": "D:/Media/library\\videos\\interlaced_1080i50_e7513c8f-8f6b-4add-93ba-a59a4639a40a.mp4",
+  "duration_ms": 12000,
+  "trim_in_ms": 1000,
+  "trim_out_ms": 7960,
+  "rating": "NONE",
+  "tp": "None",
+  "status": "ready",
+  "display_name": "Interlaced 1080i50",
+  "virtual_folder": "/",
+  "mezzanine_ok": true,
+  "fps": 25.0,
+  "fps_num": 25,
+  "fps_den": 1,
+  "total_frames": 300,
+  "gop_frames": 50,
+  "keyframe_safe_start_ms": 0,
+  "warnings": [],
+  "keyframe_offsets": [],
+  "retry_suppressed": false,
+  "qc_report": {
+   "passed": true,
+   "blocking_errors": 0,
+   "warnings_count": 0,
+   "findings": []
+  },
+  "loudness": {
+   "integrated_lufs": -18.75,
+   "true_peak_dbtp": -15.32,
+   "lra_lu": 0.0,
+   "mode": "ebu_r128"
+  }
+ }
+]

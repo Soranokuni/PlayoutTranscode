@@ -180,6 +180,50 @@ async fn the_baseline_aether_works_unchanged() {
     }
 }
 
+/// The registry the station has today, opened by this version: made by the 1.0.0
+/// of `baseline-2026-12` itself (`fixtures/registry-1.0.0.sql`), with what that
+/// 1.0.0 answered for it. The Aether of the station must read the very same.
+#[tokio::test]
+async fn a_registry_of_1_0_0_reads_the_same_and_can_go_back() {
+    const OLD: &str = include_str!("fixtures/registry-1.0.0.sql");
+    let s = spawn_test_server_with(TestServerOptions { registry: Some(OLD), ..Default::default() }).await;
+    let was: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/registry-1.0.0.assets.json")).expect("fixture");
+    assert_eq!(was.len(), 6);
+
+    let page = |body: serde_json::Value| body.as_array().expect("a list").clone();
+    let same = |now: &[serde_json::Value], what: &str| {
+        assert_eq!(now.len(), was.len(), "{what}");
+        for old in &was {
+            let new = now.iter().find(|a| a["uuid"] == old["uuid"]).expect("every uuid stays");
+            // A new field is allowed. A changed or lost one is not.
+            for (key, value) in old.as_object().expect("an object") {
+                assert_eq!(new.get(key), Some(value), "{what}: {key} of {}", old["display_name"]);
+            }
+        }
+    };
+    same(&page(s.get_json("/api/v2/assets?limit=500&offset=0").await), "after the upgrade");
+
+    // The way back: 1.0.0 opens this file again and writes rows that know
+    // nothing of the new columns, so each of those needs a value of its own.
+    let columns = "SELECT m.name, p.name, p.type, p.\"notnull\", p.dflt_value
+        FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table'";
+    type Column = (String, String, String, bool, Option<String>);
+    let first = sqlx::SqlitePool::connect("sqlite::memory:").await.expect("memory");
+    // One connection: every connection to `:memory:` is a database of its own.
+    let mut first = first.acquire().await.expect("connection");
+    sqlx::raw_sql(OLD).execute(&mut *first).await.expect("old registry");
+    let before: Vec<Column> = sqlx::query_as(columns).fetch_all(&mut *first).await.expect("old columns");
+    let after: Vec<Column> = sqlx::query_as(columns).fetch_all(&*s.pool).await.expect("new columns");
+    for column in &before {
+        assert!(after.contains(column), "1.0.0 needs {column:?} as it was");
+    }
+    for column @ (table, name, _, required, default) in &after {
+        let new = before.iter().any(|b| &b.0 == table) && !before.iter().any(|b| &b.0 == table && &b.1 == name);
+        assert!(!new || !required || default.is_some(), "1.0.0 cannot write a row without {column:?}");
+    }
+}
+
 // --------------------------------------------------------------- Host guard
 
 async fn host_status(s: &TestServer, host: &str) -> String {
