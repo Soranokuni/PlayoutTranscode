@@ -269,6 +269,10 @@ Section "Uninstall"
     Call un.Fail
   ${EndIf}
   DetailPrint "$Said"
+  ; It can say that something stayed.
+  ${If} $Purge != ""
+    MessageBox MB_OK|MB_ICONINFORMATION "$Said" /SD IDOK
+  ${EndIf}
 
   RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
   Delete "$INSTDIR\uninstall.exe"

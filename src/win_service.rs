@@ -26,10 +26,11 @@
 //! ```
 
 use crate::app::{run_service, ShutdownToken};
+use crate::notify::{CredentialManager, Secrets};
 use crate::paths;
 
 use std::ffi::OsString;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use windows_service::service::{
@@ -75,7 +76,53 @@ pub fn run(config_path: Option<String>) -> Result<(), String> {
     })
 }
 
-fn service_main(_args: Vec<OsString>) {
+/// The word for `sc start`, with which the service does nothing but delete its
+/// two secrets. Only the account of the service can reach them, so the
+/// uninstaller asks it to, with `/PURGE`, before the service goes.
+const FORGET: &str = "forget-secrets";
+/// `installer/install.ps1` waits for this in the Event Log, and first looks for
+/// it in the exe: a version that does not know the word would start as usual.
+const FORGOTTEN: &str = "forget-secrets: done";
+const NOT_FORGOTTEN: &str = "forget-secrets: failed. The password of the mail server or the webhook is still in the Credential Manager.";
+
+/// Windows puts the name of the service first.
+fn only_forgets(args: &[OsString]) -> bool {
+    args.len() == 2 && args[1] == FORGET
+}
+
+/// No settings, no database, no port, no folder of media. It ends with 0 in any
+/// case, or the recovery actions could start the whole service.
+fn forget_secrets() -> windows_service::Result<()> {
+    let status = service_control_handler::register(SERVICE_NAME, |control| match control {
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    })?;
+    let report = |current_state, wait_hint| {
+        status.set_service_status(ServiceStatus {
+            service_type: SERVICE_TYPE,
+            current_state,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 0,
+            wait_hint,
+            process_id: None,
+        })
+    };
+    let _ = report(ServiceState::StartPending, PENDING_HINT);
+    let store = CredentialManager::new(&paths::data_dir());
+    match Secrets(Arc::new(store)).forget() {
+        Ok(()) => report_to_event_log(FORGOTTEN, EventLevel::Information),
+        Err(_) => report_to_event_log(NOT_FORGOTTEN, EventLevel::Warning),
+    }
+    report(ServiceState::Stopped, Duration::default())
+}
+
+fn service_main(args: Vec<OsString>) {
+    // Before anything else.
+    if only_forgets(&args) {
+        let _ = forget_secrets();
+        return;
+    }
     if let Err(e) = service_body() {
         // The subscriber may not be installed yet, so also take the OS path:
         // a failure before `run_service` gets going is otherwise invisible.
@@ -87,6 +134,7 @@ fn service_main(_args: Vec<OsString>) {
 pub(crate) enum EventLevel {
     Error,
     Warning,
+    Information,
 }
 
 /// Write one entry to the Windows Application log.
@@ -97,11 +145,12 @@ pub(crate) enum EventLevel {
 pub(crate) fn report_to_event_log(message: &str, level: EventLevel) {
     use windows_sys::Win32::System::EventLog::{
         DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
-        EVENTLOG_WARNING_TYPE,
+        EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
     };
     let level = match level {
         EventLevel::Error => EVENTLOG_ERROR_TYPE,
         EventLevel::Warning => EVENTLOG_WARNING_TYPE,
+        EventLevel::Information => EVENTLOG_INFORMATION_TYPE,
     };
     let wide = |s: &str| {
         s.encode_utf16()
@@ -244,4 +293,19 @@ fn service_body() -> Result<(), String> {
     .map_err(|e| format!("Failed to report Stopped: {e}"))?;
 
     result.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_one_word_forgets() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(only_forgets(&args(&[SERVICE_NAME, "forget-secrets"])));
+        for other in [&[][..], &[SERVICE_NAME], &["forget-secrets"], &[SERVICE_NAME, ""], &[SERVICE_NAME, "forget"], &[SERVICE_NAME, "forget-secrets", "x"], &[SERVICE_NAME, "x", "forget-secrets"]] {
+            assert!(!only_forgets(&args(other)), "{other:?}");
+        }
+        assert!(!NOT_FORGOTTEN.contains(FORGOTTEN));
+    }
 }

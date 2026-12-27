@@ -75,6 +75,14 @@ function Get-LinkFolders { (Join-Path $root "desktop"), (Join-Path $root "menu")
 function Add-EventSource { $script:source = $true }
 function Remove-EventSource { $script:source = $false }
 function Get-Reason($since) { if ($reason) { $reason } }
+# The word that makes the service forget its secrets. $fake.Forget: how that goes.
+$words = 0
+function Send-SvcForget {
+    $script:words++
+    if ($fake.Forget -eq "silent") { $script:fake.Process = Start-Process ping.exe "-n 60 127.0.0.1" -WindowStyle Hidden -PassThru }
+    @{ HasExited = $true; ExitCode = $(if ($fake.Forget -eq "disabled") { 1058 } else { 0 }) }
+}
+function Get-ForgetAnswer($since) { if ($fake.Forget -eq "failed") { "forget-secrets: failed. x" } elseif ($fake.Forget -notin "silent", "disabled") { "forget-secrets: done" } }
 function Write-Host { }
 
 # ---- Tools of the tests --------------------------------------------------------------------------
@@ -129,7 +137,7 @@ function Install-New($version) {
     Is "exit code" (Run "Install" $version) 0
     ${function:script:Read-Places} = $realPlaces
 }
-$StopLimit = 20; $StartLimit = 60
+$StopLimit = 20; $StartLimit = 60; $ForgetLimit = 3
 $app = Join-Path $root "Program Files\Πρόγραμμα"
 $data = Join-Path $root "Δεδομένα σταθμού"
 $env:ProgramData = Join-Path $root "ProgramData"
@@ -646,6 +654,33 @@ try {
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
     Is "settings and database" (Get-Data) $was
     Is "shortcuts" @(Get-ChildItem -LiteralPath "$root\desktop", "$root\menu").Count 0
+
+    Case "the secrets of the notifications go with -Purge, and only then"
+    $keep = $app; $latin = [Text.Encoding]::GetEncoding(28591); $new = New-Version "s"
+    foreach ($how in "done", "failed", "silent", "disabled", "an old version", "not the entry of a service", "no program", "kept", "of another folder") {
+        $app = Join-Path $root "with secrets"; $own = Join-Path $root "data with secrets"
+        Remove-Tree $app; Remove-Tree $own
+        Copy-Item -LiteralPath $new $app -Recurse; New-Item -ItemType Directory $own | Out-Null; Set-Content -LiteralPath "$own\config.toml" "x"
+        $exe = "$app\PlayoutTranscode.exe"
+        # The payload can be of before this or after it.
+        $bytes = $latin.GetString([IO.File]::ReadAllBytes($exe)).Replace("forget-secrets: done", "forget-secrets: gone")
+        [IO.File]::WriteAllBytes($exe, $latin.GetBytes($bytes + $(if ($how -ne "an old version") { "forget-secrets: done" })))
+        $entry = if ($how -eq "not the entry of a service") { "run" } else { "service-run" }
+        $words = 0; $fake = @{ Path = "`"$exe`" $entry --data-dir `"$own`" --config `"$own\config.toml`""; Forget = $how }
+        if ($how -eq "no program") { Remove-Item -LiteralPath $exe }
+        if ($how -eq "of another folder") { $fake.Path = $fake.Path.Replace($app, "$root\elsewhere") }
+        $Language = if ($how -eq "failed") { "el" } else { "en" }
+        $wipe = $how -ne "kept"; $began = Get-Date
+        Is "$how, exit code" (Run "Uninstall" -Purge:$wipe) 0
+        Is "$how, in time" (((Get-Date) - $began).TotalSeconds -lt 15) $true
+        Is "$how, asked" $words $(if ($how -in "done", "failed", "silent", "disabled") { 1 } else { 0 })
+        Is "$how, it says that they may be there" ($Text -match $(if ($how -eq "failed") { "ο κωδικός του email .* μπορεί να έμειναν στο Credential Manager" } else { "may still be in the Windows Credential Manager" })) ($how -notin "done", "kept", "of another folder")
+        Is "$how, the service" ($null -eq $fake) ($how -ne "of another folder")
+        Is "$how, the program" (Test-Path -LiteralPath $exe) $false
+        Is "$how, the settings" (Test-Path -LiteralPath "$own\config.toml") ($how -in "kept", "of another folder")
+        if ($how -eq "silent") { Is "$how, its process" @(Get-Process ping -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $began }).Count 0 }
+    }
+    $Language = "en"; $fake = $null; $app = $keep
 
     Case "again over the same data, and removed with it"
     $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews" | Out-Null

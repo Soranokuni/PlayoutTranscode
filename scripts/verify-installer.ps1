@@ -58,6 +58,24 @@ function Remove-Setup($dir, [string[]]$with) {
 }
 function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Send-Json($method, $path, $body) { Invoke-RestMethod "$api$path" -Method $method -ContentType "application/json" -Body ($body | ConvertTo-Json) -UseBasicParsing }
+# The two secrets of the notifications. Nothing is on, so nothing is sent.
+function Set-Secrets {
+    $body = @{ email = @{ host = "mail.invalid"; port = 587; security = "starttls"; user = "u"; from = "a@mail.invalid"; to = @("b@mail.invalid"); password = "not a real one" }; webhook = @{ url = "https://hook.invalid/x"; secret = "not a real one" } }
+    $n = Invoke-RestMethod "$api/api/v2/notifications" -Method Put -ContentType "application/json" -Headers @{ "X-Confirm-Destructive" = "yes" } -Body ($body | ConvertTo-Json -Depth 5) -UseBasicParsing
+    Is "they are set" "$($n.email.password_set) $($n.webhook.url_set) $($n.webhook.secret_set)" "True True True"
+}
+# Only the account of the service sees them, so it is asked as that one. Names, not what is in them.
+function Get-SecretNames {
+    $dir = "$env:SystemDrive\pt-names"; New-Item -ItemType Directory -Force $dir | Out-Null
+    & icacls.exe $dir /grant "NT AUTHORITY\LocalService:(OI)(CI)M" /Q | Out-Null
+    try {
+        $act = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c cmdkey.exe /list > $dir\now.txt 2>&1 & ren $dir\now.txt names.txt"
+        Register-ScheduledTask "pt-names" -Action $act -Principal (New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\LOCAL SERVICE" -LogonType ServiceAccount) -Force | Out-Null
+        Start-ScheduledTask "pt-names"
+        [void](Wait-For "the names" { Test-Path -LiteralPath "$dir\names.txt" } 60)
+        ([regex]::Matches([IO.File]::ReadAllText("$dir\names.txt"), "PlayoutTranscode/[0-9a-f]{16}/(\w+)") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join " "
+    } finally { Unregister-ScheduledTask "pt-names" -Confirm:$false -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $dir -Recurse -ErrorAction SilentlyContinue }
+}
 function Get-Assets { $a = Invoke-RestMethod "$api/api/v2/assets" -UseBasicParsing; $a }
 function Get-Kept { (Get-Assets | Where-Object { $_.display_name -in "film", "part of it" } | Sort-Object uuid | ForEach-Object { "$($_.uuid) $($_.parent_uuid) $($_.trim_in_ms) $($_.trim_out_ms) $($_.duration_ms) $($_.status) $($_.current_path)" }) -join "`n" }
 function New-Film($called, $seconds, $size) {
@@ -361,7 +379,11 @@ try {
     Is "config.toml" (Get-FileHash -LiteralPath "$data\config.toml").Hash $config
 
     Case "removed"
+    Is "secrets before there are any" (Get-SecretNames) ""
+    Set-Secrets
+    $config = (Get-FileHash -LiteralPath "$data\config.toml").Hash
     Is "exit code" (Remove-Setup $app) 0
+    Is "the secrets stay" (Get-SecretNames) "email webhook"
     Is "service" ([bool](Get-Svc)) $false
     Is "source in the Event Log" (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$name") $false
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join " ") "uninstall.exe"
@@ -422,9 +444,15 @@ try {
     Is "after a crash" ([regex]::Matches((& sc.exe qfailure $name | Out-String), "RESTART -- Delay").Count) 3
     Start-Service $name
     [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    Set-Secrets
+    Is "the secrets" (Get-SecretNames) "email webhook"
+    $since = (Get-Date).AddSeconds(-1)
     [void](Invoke-Written "& `"$app\uninstall.exe`" /S /PURGE")
     [void](Wait-For "the end of its data" { -not (Test-Path -LiteralPath $data) })
     Is "service" ([bool](Get-Svc)) $false
+    Is "the secrets are gone" (Get-SecretNames) ""
+    $said = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = $since } | Where-Object { $_.ProviderName -eq $name } | ForEach-Object { "$($_.Properties[0].Value)" })
+    Is "and that is all it did" ($said -join ", ") "forget-secrets: done"
     [void](Wait-For "the end of the program" { -not (Test-Path -LiteralPath $app) } 30)
 } catch {
     $failed++
