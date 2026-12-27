@@ -278,6 +278,56 @@ try {
     Is "the service line" $fake.Path $line
     $app = $here
     Assert-Up "b"
+
+    Case "a move into another folder is cut short when the service starts from there already"
+    $line = $fake.Path; $there = Join-Path $root "Program Files\another"
+    function Move-There($version) {
+        # As far as the last step but one: the new version has not answered yet. Then the PC comes up again.
+        Send-SvcStop
+        $script:app = $there; $script:InstallDir = $there
+        Read-Places
+        Switch-Files (New-Version $version)
+        Set-SvcPath (Get-ServicePath)
+        Send-SvcStart
+    }
+    Move-There "f"
+    Is "it runs from there" ($fake.Path.StartsWith("`"$there\")) $true
+    Is "back, exit code" (Run "Previous") 21
+    Is "it says from where it runs" $Text.Contains("starts from $here again") $true
+    Is "the service line" $fake.Path $line
+    Is "a program there" (Test-Path -LiteralPath "$there\PlayoutTranscode.exe") $false
+    $app = $here; Assert-Up "b"
+    # Down once more while the files there go: at every moment the service has a program to start.
+    Move-There "f"; Send-SvcStop; Read-Places
+    function Undo-Switch { throw "cut" }
+    try { Undo-Place; Undo-Switch } catch { }
+    ${function:Undo-Switch} = $realUndo
+    Is "cut again, the service line" $fake.Path $line
+    Send-SvcStart
+    Is "and once more, exit code" (Run "Previous") 21
+    $app = $here; Assert-Up "b"
+    # The installation again instead: one that does not start, and one that does.
+    Move-There "f"
+    Is "again with one that does not start, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 21
+    Is "the service line" $fake.Path $line
+    $app = $here; Assert-Up "b"
+    Move-There "f"
+    Is "again, exit code" (Run "Install" (New-Version "f")) 0
+    Assert-Up "f"
+    Is "it runs from there" ($fake.Path.StartsWith("`"$there\")) $true
+    # The old folder is gone, or an older installer has made the note and does not say it.
+    foreach ($how in "gone", "not said") {
+        Send-SvcStop; Remove-Tree $there; $fake.Path = $line
+        Move-There "f"
+        if ($how -eq "gone") { Rename-Item -LiteralPath $here "away" } else { $n = "$there\.old\.moving"; [IO.File]::WriteAllText($n, ([IO.File]::ReadAllText($n) -replace "S\|[^`n]*`n", "")) }
+        Is "the old one is $how, exit code" (Run "Previous") 21
+        Assert-Up "f"
+        if ($how -eq "gone") { Rename-Item -LiteralPath (Join-Path (Split-Path $here) "away") (Split-Path $here -Leaf) }
+    }
+    Send-SvcStop; Remove-Tree $there
+    $app = $here; $InstallDir = $here; $fake.Path = $line; Send-SvcStart; [void](Resume-AfterStop)
+    Assert-Up "b"
+
     # Read-only, both of them.
     [IO.File]::WriteAllText("$app\previous\install.ps1", "# of 1.0.0"); [IO.File]::WriteAllText("$app\previous\install.ps1.new", "half")
     "", ".new" | ForEach-Object { (Get-Item -LiteralPath "$app\previous\install.ps1$_").IsReadOnly = $true }
@@ -527,6 +577,34 @@ try {
     Is "accounts" ("LocalSystem", "", "NT AUTHORITY\LocalService", "NT AUTHORITY\NetworkService", ".\$env:USERNAME" | ForEach-Object { try { "$(Get-Sid $_)" } catch { "?" } } | Select-Object -First 4) "S-1-5-18 S-1-5-18 S-1-5-19 S-1-5-20"
     Remove-Item -LiteralPath $own, $else -Recurse -Force
     $script:DataDir = $keepData; $script:ConfigPath = $keepConfig; $script:LogFile = Join-Path $data "logs\installer.log"
+
+    Case "where the media are is asked while the service still runs, and once"
+    $line = $fake.Path
+    Send-SvcStop
+    Copy-Item -LiteralPath $data $own -Recurse
+    $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"$own`" --config `"$own\config.toml`""
+    Is "it starts there" (Start-AndWait) ""
+    $realFind = ${function:Find-MediaInside}; $now = Get-Parts $app
+    foreach ($how in "nothing", "away", "changed", "broken") {
+        & icacls.exe $own /reset | Out-Null
+        $script:asked = @(); $script:how = $how
+        function Find-MediaInside($data) {
+            $script:asked += (Get-Svc).State
+            if ($how -eq "away") { @{ Why = "it cannot be seen where the NAS is" } }
+            if ($how -eq "broken") { throw "odd" }
+            if ($how -eq "changed") { [IO.File]::AppendAllText("$own\config.toml", "# saved meanwhile`r`n") }
+        }
+        Is "$how, exit code" (Run "Install" (New-Version $now)) 0
+        Is "$how, asked" "$asked" "Running"
+        Is "$how, the settings are open" (Test-Open "$own\config.toml") $false
+        Is "$how, the database is open" (Test-Open "$own\media_assets.db") ($how -ne "nothing")
+    }
+    ${function:Find-MediaInside} = $realFind
+    Is "the log says that they were changed" ([IO.File]::ReadAllText("$own\logs\installer.log") -match "were changed during the upgrade") $true
+    Send-SvcStop; Remove-Tree $own; $fake.Path = $line; Read-Places
+    Is "and back to its data" (Start-AndWait) ""
+    Assert-Up $now
+    Send-SvcStop      # as it was before this
 
     Case "secrets in the copy of the settings"
     $many = @('[server]', 'web_port = 4353', 'api_token = "S1"', '# api_token = "S2"', 'x = { a = 1, api_token = "S3" }', 'secret = """', 'S4', '"""', '"my-password" = "S5"', 'last = 1')

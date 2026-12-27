@@ -164,13 +164,14 @@ function Move-Any($from, $to, $aside) {
 
 # ---- Where everything is -------------------------------------------------------------------------
 
+function Get-Program($line) { if ($line -match '^\s*"([^"]+)"' -or $line -match '^\s*(.+?\.exe)') { $Matches[1] } }
 # From the service that is there, whoever made it. The rules without --data-dir are those of src/paths.rs.
 function Read-Places {
     $script:Svc = Get-Svc
     $exe = Join-Path $InstallDir $ExeName; $data = ""; $config = ""
     if ($script:Svc) {
         $line = $script:Svc.Path
-        if ($line -match '^\s*"([^"]+)"' -or $line -match '^\s*(.+?\.exe)') { $exe = $Matches[1] }
+        $program = Get-Program $line; if ($program) { $exe = $program }
         if ($line -match '--data-dir[ =]+(?:"([^"]+)"|(\S+))') { $data = "$($Matches[1])$($Matches[2])" }
         if ($line -match '--config[ =]+(?:"([^"]+)"|(\S+))') { $config = "$($Matches[1])$($Matches[2])" }
     }
@@ -312,17 +313,32 @@ function Find-MediaInside($data) {
     }
     $perhaps
 }
+function Test-Own($data) { $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band [IO.FileAttributes]::ReparsePoint) }
+# Before the service stops: a folder in a network that does not answer takes 20 s and more, each. With the
+# settings it is the answer for, and nothing if there is nothing to ask yet.
+function Get-SettingsHash { if (Test-Any $script:ConfigPath) { (Get-FileHash -LiteralPath $script:ConfigPath).Hash } }
+function Get-MediaAnswer {
+    $data = Get-Item -LiteralPath $script:DataDir -Force -ErrorAction SilentlyContinue
+    if (-not $data -or -not (Test-Own $data) -or -not (Test-Any $script:ConfigPath)) { return }
+    try {
+        $settings = Get-SettingsHash
+        @{ Settings = $settings; Media = Find-MediaInside $data.FullName }
+    } catch { @{ Settings = $settings; Media = @{ Why = "the settings are not understood ($($_.Exception.Message))" } } }
+}
 # The folder, and not the file: what is saved, copied or put back there later is closed like the rest.
 # Only our own one, and only if no media are in it. In a folder of somebody else, or beside the program, only
-# the settings are closed. Nothing in here stops an upgrade.
-function Close-Settings {
+# the settings are closed. Nothing in here stops an upgrade. With an answer from before it asks nobody.
+function Close-Settings($answer) {
     try {
         $now = Get-Svc
         $service = Get-Sid $(if ($now) { $now.Account } else { $Account })
         $data = Get-Item -LiteralPath $script:DataDir -Force
         $link = [IO.FileAttributes]::ReparsePoint
-        $own = $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band $link)
-        $media = if ($own) { try { Find-MediaInside $data.FullName } catch { @{ Why = "the settings are not understood ($($_.Exception.Message))" } } }
+        $own = Test-Own $data
+        if (-not $answer) { $answer = Get-MediaAnswer }
+        # Somebody has saved others while this was going on. Not asked again, with the service down.
+        elseif ($own -and $answer.Settings -ne (Get-SettingsHash)) { $answer = @{ Media = @{ Why = "the settings were changed during the upgrade" } } }
+        $media = if ($own -and $answer) { $answer.Media }
         $whole = $own -and -not $media
         if ($whole) {
             Add-Owners $data.FullName $service "ContainerInherit, ObjectInherit"
@@ -497,7 +513,8 @@ function Assert-Whole($dir) {
 
 # .old holds what was moved out of the way, and .moving in it says how to undo that. The note is there
 # from before the first move until the new version has answered: where the files came from, a line for
-# each (was there one before? 1/0), and an end, so that half a note is not taken for a whole one.
+# each (was there one before? 1/0), how the service started before (S), and an end, so that half a note is
+# not taken for a whole one.
 $OldDir = { Join-Path $InstallDir ".old" }
 $Note = { Join-Path (& $OldDir) ".moving" }
 
@@ -519,12 +536,32 @@ function Switch-Files($from) {
     New-Item -ItemType Directory -Force $InstallDir, $old | Out-Null
     # The program last: whatever starts before that is still the old one, whole.
     $names = @(Get-ChildItem -LiteralPath $from -Force | Sort-Object { $_.Name -eq $ExeName }, Name | ForEach-Object { $_.Name })
-    Write-Note @($from; $names | ForEach-Object { "$([int](Test-Any (Join-Path $InstallDir $_)))|$_" })
+    Write-Note @($from; $names | ForEach-Object { "$([int](Test-Any (Join-Path $InstallDir $_)))|$_" }; "S|$($script:Svc.Path)")
     foreach ($name in $names) {
         $new = Join-Path $from $name; $here = Join-Path $InstallDir $name; $aside = Join-Path $old $name
         if (-not (Test-Any $here)) { Move-Any $new $here }
         elseif ($name -eq $ExeName) { Move-Any $new $here $aside }
         else { Move-Any $here $aside; Move-Any $new $here }
+    }
+}
+# An upgrade into a folder without a program, cut short when the service started from here already. Before the
+# files here go, the service starts from its old folder again, where all is as it was. If that one is gone, the
+# new version stays: the service starts from here only after the last file has come.
+function Undo-Place {
+    $lines = [IO.File]::ReadAllText((& $Note)) -split "`n"
+    if ($lines[-1] -ne "end" -or $lines -notcontains "0|$ExeName") { return }
+    $here = Join-Path $InstallDir $ExeName
+    $was = "$($lines | Where-Object { $_ -like "S|*" } | Select-Object -First 1)" -replace '^S\|', ''
+    if (-not $script:Svc -or (Get-Program $script:Svc.Path) -ne $here -or $was -eq $script:Svc.Path) { return }
+    $program = Get-Program $was
+    if ($program -and (Test-Any $program)) {
+        Log "The service starts from $(Split-Path $program) again"
+        Set-SvcPath $was
+        $script:Svc.Path = $was; $script:Back = Split-Path $program
+    } elseif (Test-Any $here) {
+        Log "There is no other version than the new one here, and it stays"
+        Complete-Switch
+        $script:Kept = $true
     }
 }
 # Can be stopped at any point and run again. What goes back is what is there to go back, and not what a
@@ -672,6 +709,8 @@ function Install-It($from) {
     if ($Action -eq "Install") { Assert-Whole $from }
     if (-not $from -and -not (Test-Any (Join-Path $InstallDir $ExeName))) { Stop-With 20 "$ExeName is not in $InstallDir" }
     Assert-NoOther
+    # First this, because it can take long, and then what is on air now.
+    $answer = Get-MediaAnswer
     Assert-Quiet
     $before = $script:Svc
     $ran = $before -and $before.State -ne "Stopped"
@@ -702,10 +741,11 @@ function Install-It($from) {
     try {
         if (Test-Any (& $Note)) {
             Log "An earlier upgrade was cut short: its files go back first"
+            Undo-Place
             Undo-Switch
             Add-WayBack $InstallDir
             # That was the way back already, if there is none before it.
-            if ($Action -eq "Previous" -and -not (Test-Any (Join-Path $from $ExeName)) -and (Test-Any (Join-Path $InstallDir $ExeName))) { $from = "" }
+            if ($Action -eq "Previous" -and -not $script:Kept -and -not (Test-Any (Join-Path $from $ExeName)) -and (Test-Any (Join-Path $InstallDir $ExeName))) { $from = "" }
             Assert-From $from
             Add-WayBack $from
         }
@@ -719,7 +759,7 @@ function Install-It($from) {
         if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
         elseif ($before.Path -ne $path) { Log "The service starts from $InstallDir now"; Set-SvcPath $path }
         $later = -not (Test-Any $script:ConfigPath)
-        Close-Settings
+        Close-Settings $answer
         if ($ran -or $crashed -or -not $before) {
             # Windows itself starts one that has crashed, and that could have been in the middle.
             if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
@@ -750,7 +790,8 @@ function Install-It($from) {
             Stop-With 22 (Say "$what`r`n`r`nThe version before did not come back either: $second`r`nRun this again, or see $script:LogFile" "$what`r`n`r`nΔεν γύρισε ούτε η προηγούμενη έκδοση: $second`r`nΤρέξε το ξανά, ή δες το $script:LogFile")
         }
         Log "The version before is back"
-        Stop-With 21 (Say "$what`r`n`r`nEverything is as it was before." "$what`r`n`r`nΌλα είναι όπως ήταν πριν.")
+        $now = if ($script:Back) { Say "The service starts from $script:Back again, as before the upgrade that was cut short." "Η υπηρεσία ξεκινά πάλι από το $script:Back, όπως πριν από την αναβάθμιση που κόπηκε." } else { Say "Everything is as it was before." "Όλα είναι όπως ήταν πριν." }
+        Stop-With 21 "$what`r`n`r`n$now"
     }
     # From here on the new version is in place and works, whatever happens to a shortcut.
     try { Set-Links (-not $before) } catch { Log "No shortcut: $_" }
@@ -809,7 +850,7 @@ function Uninstall-It {
 
 # Returns the exit code. The last message is in $script:Text.
 function Invoke-Action {
-    $code = 0; $script:LogFile = ""; $script:Changed = $false
+    $code = 0; $script:LogFile = ""; $script:Changed = $false; $script:Back = ""; $script:Kept = $false
     $one = New-Object Threading.Mutex $false, $OnlyOne
     try {
         $script:InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
