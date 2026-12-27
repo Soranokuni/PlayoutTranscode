@@ -8,6 +8,7 @@
     -ThrowAwayPC. What can be tried without installing is in test-installer.ps1.
 
     The film that 1.0.0 has taken in keeps its uuid, trims and sub-clip through every upgrade.
+    What an ordinary user may read is asked as one, who is made for this and deleted at the end.
 
 .PARAMETER Setup
     The installer that build-installer.ps1 has made.
@@ -36,7 +37,16 @@ function Wait-For($what, [scriptblock]$is, $seconds = 90) {
     for ($end = (Get-Date).AddSeconds($seconds); (Get-Date) -lt $end; Start-Sleep -Milliseconds 300) { try { $r = & $is; if ($r) { return $r } } catch { } }
     throw "Waited $seconds s for $what"
 }
-function Install-Setup([string[]]$with) {
+# Previews and checks start by themselves after a start and after a trim, and then it would ask first.
+function Wait-Quiet {
+    for ($still = 0; $still -lt 6; $still++) {
+        [void](Wait-For "FFmpeg to end" { -not (Get-Process ffmpeg, ffprobe -ErrorAction SilentlyContinue) } 180)
+        Start-Sleep -Milliseconds 500
+        if (Get-Process ffmpeg, ffprobe -ErrorAction SilentlyContinue) { $still = -1 }
+    }
+}
+function Install-Setup([string[]]$with, [switch]$Now) {
+    if (-not $Now) { Wait-Quiet }
     $p = Start-Process -FilePath $Setup -ArgumentList (@("/S") + @($with | Where-Object { $_ })) -PassThru -Wait
     $p.ExitCode
 }
@@ -53,6 +63,59 @@ function New-Film($called, $seconds, $size) {
     & "$Ffmpeg\ffmpeg.exe" -v error -y -f lavfi -i "testsrc2=s=${size}:r=25:d=$seconds" -f lavfi -i "sine=d=$seconds" -c:v libx264 -preset ultrafast -c:a aac "$media\$called.mp4"
     if ($LASTEXITCODE) { throw "ffmpeg failed" }
     Move-Item "$media\$called.mp4" "$media\watch\$called.mp4"
+}
+# As the ordinary user: what of these can be read. Not one word of what is in them.
+# From files: a command line for another user has room for 1024 letters.
+function Get-Readable([string[]]$paths) {
+    [IO.File]::WriteAllLines("$reader\paths.txt", $paths)
+    [IO.File]::WriteAllText("$reader\read.ps1", @'
+foreach ($p in [IO.File]::ReadAllLines("$PSScriptRoot\paths.txt")) {
+    $can = try { [IO.File]::Open($p, "Open", "Read", "ReadWrite, Delete").Dispose(); "yes" } catch { if ("$_" -match "denied") { "no" } else { "lost" } }
+    "$can $(Split-Path $p -Leaf)"
+}
+'@)
+    (Start-AsUser "powershell.exe" "-NoProfile -ExecutionPolicy Bypass -File `"$reader\read.ps1`"").Out -join ", "
+}
+function Start-AsUser($exe, $with) {
+    $p = Start-Process -FilePath $exe -ArgumentList $with -Credential $user -WorkingDirectory "$env:SystemDrive\" -PassThru -RedirectStandardOutput "$env:TEMP\user.out" -RedirectStandardError "$env:TEMP\user.err"
+    [void]$p.Handle
+    if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$exe of the user does not end" }
+    @{ Code = $p.ExitCode; Out = @([IO.File]::ReadAllLines("$env:TEMP\user.out") | Where-Object { $_ }); Err = [IO.File]::ReadAllText("$env:TEMP\user.err") }
+}
+# Clips, sidecars, the note of the registry, whatever there is: Aether and CasparCG open them as an ordinary user.
+function Assert-OnAir($folder) {
+    $files = @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object { $_.FullName })
+    Is "clips, sidecars and the note of the registry are there" (($files -match "\.(mxf|mov|mp4)$").Count -gt 0 -and ($files -match "\.json$").Count -gt 0 -and ($files -match "playouttranscode-registry").Count -gt 0) $true
+    $can = Get-Readable $files
+    Is "an ordinary user reads all $($files.Count) of $folder" $(if ($can -match "(^|, )(no|lost) ") { $can } else { "yes" }) "yes"
+}
+# The settings with all that stands beside them, and that the service still writes everything.
+function Assert-Closed {
+    $log = (Get-ChildItem -LiteralPath "$data\logs" -Filter "*.log*" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+    Copy-Item -LiteralPath "$data\config.toml" "$data\config.toml.tmp"
+    Is "an ordinary user reads" (Get-Readable "$data\config.toml", "$data\config.toml.tmp", "$data\media_assets.db", "$data\logs\installer.log", $log) "no config.toml, no config.toml.tmp, no media_assets.db, yes installer.log, yes $(Split-Path $log -Leaf)"
+    Remove-Item -LiteralPath "$data\config.toml.tmp"
+    Is "and sees the names" ((Start-AsUser "cmd.exe" "/c dir /b `"$data`"").Out -contains "config.toml") $true
+    Assert-OnAir "$media\target"
+    Assert-Writes
+}
+# Settings, their copies, the database. The film and the file end as they were.
+function Assert-Writes {
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    foreach ($seconds in 3, 2) {
+        [void](Invoke-RestMethod "$api/api/config" -Method Put -ContentType "application/json" -Headers @{ "x-confirm-destructive" = "yes" } -Body "{`"ingestion`":{`"poll_secs`":$seconds}}" -UseBasicParsing)
+        Is "saved from the page" ([IO.File]::ReadAllText("$data\config.toml") -match "(?m)^poll_secs = $seconds\b") $true
+        $copies = @(Get-ChildItem -LiteralPath $data -Filter "config.*.bak.toml" | ForEach-Object { $_.FullName })
+        $can = Get-Readable (@("$data\config.toml") + $copies)
+        Is "an ordinary user after that, with $($copies.Count) copies" ($can -match "yes|lost" -or $can -notmatch "no config\.toml") $false
+    }
+    if ((Invoke-RestMethod "$api/api/health" -UseBasicParsing).version -ne "1.0.0") { Is "copies of the settings" ($copies.Count -gt 0) $true }
+    $copies | Remove-Item
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1500; trim_out_ms = 5000 })
+    Is "a trim is written" ((Get-Kept) -ne $kept) $true
+    [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1000; trim_out_ms = 5000 })
+    Is "the films, their trims and sub-clips" (Get-Kept) $kept
 }
 function Assert-New {
     $s = Get-Svc
@@ -71,7 +134,13 @@ $version = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot\..\Cargo.toml"),
 $rules = @(Get-NetFirewallRule).Count
 $media = "$env:SystemDrive\Media of the test"
 $log = "$data\logs\installer.log"
+$reader = "$env:SystemDrive\what the user runs"
+$secret = "Aa1!" + [Guid]::NewGuid().ToString("N").Substring(0, 20)
+$user = New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\ptreader", (ConvertTo-SecureString $secret -AsPlainText -Force)
 try {
+    New-Item -ItemType Directory $reader | Out-Null
+    New-LocalUser "ptreader" -Password $user.Password -AccountNeverExpires | Out-Null
+    Add-LocalGroupMember -SID "S-1-5-32-545" -Member "ptreader"
     Case "1.0.0, as it installs itself, with a film"
     New-Item -ItemType Directory "$media\watch", "$media\target", $app, $data | Out-Null
     & icacls.exe $media /grant "NT AUTHORITY\LocalService:(OI)(CI)M" /T /Q | Out-Null
@@ -90,6 +159,8 @@ try {
     $kept = Get-Kept; Write-Host $kept
     Is "assets" @($kept -split "`n").Count 2
     $config = (Get-FileHash -LiteralPath "$data\config.toml").Hash
+    # So that a "no" further down is known to come from the installer.
+    Is "with 1.0.0 an ordinary user reads" (Get-Readable "$data\config.toml", "$data\media_assets.db") "yes config.toml, yes media_assets.db"
 
     Case "upgrade from 1.0.0"
     Is "exit code" (Install-Setup) 0
@@ -97,6 +168,25 @@ try {
     $copy = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*")
     Is "copies of the data" $copy.Count 1
     Is "what is in it" ((Get-ChildItem -LiteralPath $copy[0].FullName | ForEach-Object { $_.Name }) -join " ") "config.toml media_assets.db"
+    Assert-Closed
+
+    Case "back to 1.0.0 with the folder closed, and forth"
+    foreach ($to in "1.0.0", $version) {
+        Wait-Quiet
+        # As the README says it. The install.ps1 of 1.0.0 cannot do this, so forth it is the one that was put away.
+        if ($to -eq "1.0.0") { & powershell.exe -ExecutionPolicy Bypass -File "$app\install.ps1" -Action Previous | Out-Host }
+        else { & powershell.exe -ExecutionPolicy Bypass -File "$app\previous\install.ps1" -Action Previous -InstallDir $app | Out-Host }
+        Is "exit code" $LASTEXITCODE 0
+        Is "version" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $to
+        Assert-Closed
+    }
+    Assert-New
+
+    Case "a portable copy that an ordinary user opens on the same data"
+    $r = Start-AsUser "$app\$name.exe" "--data-dir `"$data`" run --config `"$data\config.toml`""
+    Is "it ends" $r.Code 1
+    Is "and says why" ($r.Err -match "may not read .*config\.toml") $true
+    Is "config.toml" (Get-FileHash -LiteralPath "$data\config.toml").Hash $config
 
     Case "the database comes back from its copy"
     Stop-Service $name
@@ -112,28 +202,65 @@ try {
     Is "exit code" (Install-Setup) 0
     Is "started again" ((Get-Svc).ProcessId -ne $id) $true
     Assert-New
+    Assert-Closed
+
+    Case "a service that somebody has given another account"
+    # Its right to the folder comes from the installer alone: here everybody reads again, and nobody has given it more.
+    $other = "NT AUTHORITY\NetworkService"
+    & icacls.exe $data /inheritance:e | Out-Null
+    & icacls.exe $media /grant "${other}:(OI)(CI)M" /T /Q | Out-Null
+    function Set-Account($to) { Is "Windows changes the account" (Get-Svc | Invoke-CimMethod -MethodName Change -Arguments @{ StartName = $to; StartPassword = "" }).ReturnValue 0 }
+    Set-Account $other
+    Is "exit code" (Install-Setup) 0
+    Is "account" "$((Get-Svc).StartName) $((Get-Svc).State)" "$other Running"
+    Assert-Closed
+    Set-Account "NT AUTHORITY\LocalService"
+    Is "exit code" (Install-Setup) 0
+    Assert-New
 
     Case "while an encode is running"
+    $began = Get-Date
     New-Film "long" 120 "1920x1080"
     $encoding = { Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" }
     [void](Wait-For "the encode" $encoding)
     $id = (Get-Svc).ProcessId
-    Is "exit code" (Install-Setup) 10
+    Is "exit code" (Install-Setup -Now) 10
     Is "the service was left alone" (Get-Svc).ProcessId $id
     Is "the encode was running all the time" ([bool](& $encoding)) $true
-    Is "exit code with /YES" (Install-Setup "/YES") 0
+    Is "exit code with /YES" (Install-Setup "/YES" -Now) 0
     # The service of now has its own: it encodes again, and makes the previews after that.
     $left = { @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" | Where-Object { $_.ParentProcessId -ne (Get-Svc).ProcessId }).Count }
     Is "FFmpeg left from the version before" (& $left) 0
     Assert-New
     [void](Wait-For "the film that was interrupted" { Get-Assets | Where-Object { $_.display_name -eq "long" -and $_.status -eq "ready" } } 400)
     Is "FFmpeg left alone after the end" (& $left) 0
+    [void](Wait-For "the previews of it" { Get-ChildItem -LiteralPath "$data\previews" -Recurse -File | Where-Object { $_.LastWriteTime -gt $began } } 120)
+    Assert-Closed
 
     Case "a file is held open"
     $held = [IO.File]::Open("$app\web-ui\dist\index.html", "Open", "Read", "Read")
     Is "exit code" (Install-Setup) 21
     $held.Dispose()
     Assert-New
+    Assert-Closed
+
+    Case "media in the data folder, which the page refuses and a text editor does not"
+    $r = try { [void](Invoke-RestMethod "$api/api/config" -Method Put -ContentType "application/json" -Headers @{ "x-confirm-destructive" = "yes" } -Body (@{ paths = @{ target_folder = "$data\films" } } | ConvertTo-Json) -UseBasicParsing); "taken" } catch { [int]$_.Exception.Response.StatusCode }
+    Is "the page refuses it" ($r -in 400, 422) $true
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    Is "the folder is in the settings" $text.Contains("$media\target") $true
+    Copy-Item -LiteralPath "$media\target" "$data\films" -Recurse -Force
+    [IO.File]::WriteAllText("$data\config.toml", $text.Replace("$media\target", "$data\films"))
+    Is "exit code" (Install-Setup) 0
+    Is "the service" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $version
+    [IO.File]::WriteAllText("$data\films\of after the upgrade.mxf", "x")
+    Assert-OnAir "$data\films"
+    Is "an ordinary user reads" (Get-Readable "$data\config.toml") "no config.toml"
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    Remove-Item -LiteralPath "$data\films" -Recurse -Force
+    Is "exit code" (Install-Setup) 0
+    Assert-New
+    Assert-Closed
 
     Case "no port opened, and nothing that starts it again after a clean stop"
     Is "rules of the firewall" @(Get-NetFirewallRule).Count $rules
@@ -202,6 +329,7 @@ try {
     Is "exit code" (Install-Setup) 0
     Is "service" (Get-Svc).State "Running"
     Is "it waits for its setup" ([IO.File]::ReadAllText("$data\config.toml") -match "(?m)^initialized = false") $true
+    Is "an ordinary user reads" (Get-Readable "$data\config.toml", "$data\logs\installer.log") "no config.toml, yes installer.log"
     Is "listening only here" ((Get-NetTCPConnection -LocalPort 4353 -State Listen).LocalAddress | Select-Object -Unique) "127.0.0.1"
     Is "exit code, with its data" (Remove-Setup $app "/PURGE") 0
     Is "its data" (Test-Path -LiteralPath $data) $false
@@ -209,6 +337,9 @@ try {
     $failed++
     Write-Host "FAIL  $_`n$($_.ScriptStackTrace)" -ForegroundColor Red
 } finally {
+    Remove-LocalUser "ptreader" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $reader -Recurse -ErrorAction SilentlyContinue
+    Remove-Item "$env:TEMP\user.out", "$env:TEMP\user.err" -ErrorAction SilentlyContinue
     if ($failed) {
         # Nothing here is of a station: the films are test patterns and there is no token.
         foreach ($f in @($log) + @(Get-ChildItem "$data\logs" -Filter "*.log*" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { $_.FullName })) {

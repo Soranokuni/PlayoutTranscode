@@ -203,7 +203,8 @@ cannot be read by then, the page says so and writes nothing.
 
 Before each change the old file is copied to `config.<date>-<time>.bak.toml` in
 the same folder, and the last five are kept. They hold the API token, as
-`config.toml` does, and have the same access rights.
+`config.toml` does, and have the same access rights: with the installer, only
+administrators and the service can read them.
 
 `[server]` and `[logging]` are read when the service starts: a change there,
 the token included, holds after a restart of the Windows service. `log_file`,
@@ -571,9 +572,26 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   To go back to such a copy: stop the service, delete `media_assets.db`,
   `media_assets.db-wal` and `media_assets.db-shm`, copy the ones of the folder in
   their place, start the service. For `config.toml`, enter the token again.
+- **Who can read the settings:** Windows lets every user of the PC read what is in
+  `C:\ProgramData`, and `config.toml` holds the API token. Every install and upgrade
+  takes that away: what is directly in the data directory is for the administrators
+  and the account of the service, also what is saved or put back there later. So
+  open `config.toml` with a text editor that runs as administrator, and make backups
+  the same way. The folders in it (`logs`, `backups`, anything of yours) stay as they
+  were, and so does every right that somebody has given by hand. If the data
+  directory is any other than `C:\ProgramData\PlayoutTranscode`, or if a media folder
+  is in it (Aether and CasparCG open the clips as an ordinary user), only
+  `config.toml` and its copies are closed. `logs\installer.log` says what was done. After the first
+  upgrade that does this, make a new token (`gen-token`) if other people use the PC:
+  they could have read the old one.
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
   administrator:
   `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
+  If it says that FFmpeg is working or that the channel may be on air, nothing was
+  changed: wait, or add `-Yes`.
+  To undo that after going back to 1.0.0, whose `install.ps1` does not know this:
+  the same with `...\PlayoutTranscode\previous\install.ps1` and
+  `-InstallDir "C:\Program Files\PlayoutTranscode"` at the end.
 - **Remove:** from the Windows settings. Settings, database, sidecars and media
   stay where they are. It asks if the settings and the database should go too (the
   answer that is ready is No; silent: `uninstall.exe /S /PURGE`). Even then the

@@ -21,13 +21,17 @@
     it needs the media folders and nothing else. It cannot write under Program Files, so everything that
     changes is in %ProgramData%\PlayoutTranscode.
 
+    The token is in config.toml, and Windows lets every user of the PC read what is in %ProgramData%. Every
+    install and upgrade takes that away: see Close-Settings.
+
     Exit codes: 0 done. 10 something is running that has to be interrupted: again with -Yes. 20 not done, and
     nothing was changed. 21 not done, the version before is back. 22 not done, and a person has to look.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("Register", "Check", "Install", "Previous", "Uninstall", "None")][string]$Action = "Register",
-    [string]$InstallDir = $PSScriptRoot,
+    # The folder that this file is in, if nothing is said.
+    [string]$InstallDir = "",
     [string]$From = "",
     # Interrupt encodes, and go on while the channel may be on air.
     [switch]$Yes,
@@ -44,6 +48,8 @@ param(
     [int]$StartLimit = 120
 )
 $ErrorActionPreference = "Stop"
+# Not as a default up there: with -File, Windows PowerShell does not know it yet.
+if (-not $InstallDir) { $InstallDir = $PSScriptRoot }
 $ServiceName = "PlayoutTranscode"
 $Account = "NT AUTHORITY\LocalService"
 $ExeName = "PlayoutTranscode.exe"
@@ -55,7 +61,7 @@ $MoveTries = 30       # half a second each
 
 function Get-Svc {
     $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
-    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName
+    if ($s) { @{ State = $s.State; ProcessId = [int]$s.ProcessId; Path = $s.PathName; Account = $s.StartName
         # Down by an accident: Windows starts it again in a moment, or has given up. 1077 is "not started yet".
         Crashed = $s.State -eq "Stopped" -and $s.StartMode -eq "Auto" -and $s.ExitCode -notin 0, 1077 } }
 }
@@ -88,6 +94,15 @@ function Get-Programs {
 function Grant-DataDir {
     & icacls.exe $script:DataDir /grant "${Account}:(OI)(CI)M" /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Log "icacls returned $LASTEXITCODE. The service may not be able to write to $script:DataDir." }
+}
+# PowerShell 7 has these somewhere else.
+function Get-Rights($path) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [IO.FileSystemAclExtensions]::GetAccessControl($item, "Access") } else { $item.GetAccessControl("Access") }
+}
+function Set-Rights($path, $rights) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [IO.FileSystemAclExtensions]::SetAccessControl($item, $rights) } else { $item.SetAccessControl($rights) }
 }
 # Only the process that listens there can answer for the service.
 function Get-PortOwners { Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq (Get-Url).Split(":")[-1] } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique }
@@ -197,6 +212,161 @@ function Get-Health {
         try { $h = (New-Object IO.StreamReader $answer.GetResponseStream()).ReadToEnd() | ConvertFrom-Json } finally { $answer.Dispose() }
         if ($h.service -eq $ServiceName) { $h }
     } catch { }
+}
+
+# ---- Who can read the settings -------------------------------------------------------------------
+
+$Everybody = '^S-1-(1-0|2-0|5-4|5-11|5-32-545|5-32-546)$|-513$'    # Everyone, Users, whoever has logged on, guests
+# Not a word more than these: a clip can have any name.
+$Ours = '\.toml|^config(\.(bak|old|txt))?$|^media_assets\.db|^toolchain-hashes\.json|^hardware-test\.(json|tmp)$|^playout-transcode\.lock$'
+$Sid = [Security.Principal.SecurityIdentifier]
+function Get-Sid($account) {
+    if (-not $account -or $account -eq "LocalSystem") { return $Sid::new("S-1-5-18") }
+    [Security.Principal.NTAccount]::new(($account -replace '^\.\\', "$env:COMPUTERNAME\")).Translate($Sid)
+}
+function Get-Rules($rights, [bool]$given) { $rights.GetAccessRules($given, -not $given, $Sid) }
+function New-Rule($who, $what, $under) { [Security.AccessControl.FileSystemAccessRule]::new($who, $what, $under, "None", "Allow") }
+# Before anything is closed: a run that is cut short must not leave the service outside.
+function Add-Owners($path, $service, $under) {
+    $rights = Get-Rights $path
+    $rights.AddAccessRule((New-Rule $service "Modify" $under))
+    foreach ($id in "S-1-5-18", "S-1-5-32-544") { $rights.AddAccessRule((New-Rule ($Sid::new($id)) "FullControl" $under)) }
+    Set-Rights $path $rights
+}
+# What everybody has from the folder above goes. All the rest that comes from there stays, and so does
+# whatever somebody has given here, to whomever.
+function Close-One($path, [switch]$ByItself) {
+    $rights = Get-Rights $path
+    $from = @(Get-Rules $rights $false)
+    $open = @($from | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" })
+    # By itself: also when the folder is closed now. It can be opened again.
+    if ($open -or $ByItself) {
+        $rights.SetAccessRuleProtection($true, $false)
+        foreach ($rule in $from) { if ($open -notcontains $rule) { $rights.AddAccessRule($rule) } }
+        # The names in a folder stay visible, and those of the folders in it.
+        if (Test-Path -LiteralPath $path -PathType Container) { $rights.AddAccessRule((New-Rule ($Sid::new("S-1-5-32-545")) "ReadAndExecute" "ContainerInherit")) }
+    }
+    # Also when nothing changes: it reaches the files that a run which was cut short has not.
+    Set-Rights $path $rights
+}
+# Where a folder really is, through links, short names and drives that stand for something else. One that is
+# not there yet is where the folder above it is. Nothing, if Windows does not say.
+function Get-RealPath($path) {
+    if (-not ("PlayoutTranscode.Paths" -as [type])) {
+        # The compiler looks for System.dll in the current folder first, and the setup has one there that is its own.
+        $where = [Environment]::CurrentDirectory
+        [Environment]::CurrentDirectory = $env:SystemRoot
+        try { Add-Type -Namespace PlayoutTranscode -Name Paths -MemberDefinition '
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint room, uint flags);'
+        } finally { [Environment]::CurrentDirectory = $where }
+    }
+    $path = $path.Replace("/", "\") -replace '^\\\\[?.]\\UNC\\', '\\' -replace '^\\\\[?.]\\', ''
+    if ($path -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return }
+    $path = [IO.Path]::GetFullPath($path); $rest = ""
+    # Once, and not for every folder of it: a NAS that is off takes seconds to not answer.
+    if (-not (Test-Any ([IO.Path]::GetPathRoot($path)))) { return }
+    while ($path) {
+        $folder = [PlayoutTranscode.Paths]::CreateFileW($path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+        try {
+            if (-not $folder.IsInvalid) {
+                # The volume by its number, because it can have more than one letter. Another PC has none.
+                foreach ($how in 1, 0) {
+                    $real = New-Object Text.StringBuilder 32768
+                    $long = [PlayoutTranscode.Paths]::GetFinalPathNameByHandleW($folder, $real, 32768, $how)
+                    if ($long -gt 0 -and $long -lt 32768) { return $real.ToString().TrimEnd("\") + $rest }
+                }
+                return
+            }
+        } finally { $folder.Dispose() }
+        if (Test-Any $path) { return }
+        $rest = "\" + [IO.Path]::GetFileName($path.TrimEnd("\")) + $rest
+        $path = [IO.Path]::GetDirectoryName($path.TrimEnd("\"))
+    }
+}
+# Aether and CasparCG open the clips as an ordinary user, and no clip may stop opening because of an upgrade.
+# So: is one of the media folders in the data folder, or around it? The page refuses that, a person with a text
+# editor does not. What is not understood here counts as "perhaps".
+function Find-MediaInside($data) {
+    if (-not (Test-Any $script:ConfigPath)) { return }
+    $base = Get-RealPath $data
+    if (-not $base) { return @{ Why = "Windows does not say where $data really is" } }
+    $text = ([IO.File]::ReadAllLines($script:ConfigPath) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $perhaps = if ($text -match '"[^"\n]*\\u[^"\n]*"[ \t]*[.=]') { @{ Why = "a name in the settings is written in a way that is not understood" } }
+    foreach ($key in [regex]::Matches($text, '(?<![\w-])(watch_folder|target_folder|path)["'']?[ \t]*=[ \t]*')) {
+        $what = $key.Groups[1].Value
+        $value = [regex]::Match($text.Substring($key.Index + $key.Length), '^(?!"""|'''''')(?:"((?:[^"\\\n]|\\.)*)"|''([^''\n]*)'')')
+        if (-not $value.Success) { $perhaps = @{ Why = "$what in the settings is not understood" }; continue }
+        $path = if ($value.Groups[1].Success) { [regex]::Unescape($value.Groups[1].Value) } else { $value.Groups[2].Value }
+        if (-not $path.Trim()) { continue }
+        $real = Get-RealPath $path.Trim()
+        if (-not $real) { $perhaps = @{ Why = "it cannot be seen where $path is" }; continue }
+        if ("$real\".StartsWith("$base\", "OrdinalIgnoreCase") -or "$base\".StartsWith("$real\", "OrdinalIgnoreCase")) { return @{ Inside = $true; Why = "$path is a folder of the media" } }
+        # A share of this PC under its name in the network can be any folder of it.
+        if ($real -match '^\\\\\?\\UNC\\([^\\]+)') {
+            $there = @([Net.Dns]::GetHostAddresses($Matches[1])); $here = @([Net.Dns]::GetHostAddresses($env:COMPUTERNAME))
+            if ($there | Where-Object { [Net.IPAddress]::IsLoopback($_) -or $here -contains $_ }) { $perhaps = @{ Why = "$path is a share of this PC" } }
+        }
+    }
+    $perhaps
+}
+# The folder, and not the file: what is saved, copied or put back there later is closed like the rest.
+# Only our own one, and only if no media are in it. In a folder of somebody else, or beside the program, only
+# the settings are closed. Nothing in here stops an upgrade.
+function Close-Settings {
+    try {
+        $now = Get-Svc
+        $service = Get-Sid $(if ($now) { $now.Account } else { $Account })
+        $data = Get-Item -LiteralPath $script:DataDir -Force
+        $link = [IO.FileAttributes]::ReparsePoint
+        $own = $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band $link)
+        $media = if ($own) { try { Find-MediaInside $data.FullName } catch { @{ Why = "the settings are not understood ($($_.Exception.Message))" } } }
+        $whole = $own -and -not $media
+        if ($whole) {
+            Add-Owners $data.FullName $service "ContainerInherit, ObjectInherit"
+            # The folders in it stay as they were, with the logs and whatever a person keeps there. So does a file
+            # that is not ours: it can be a clip of the time when the media were here.
+            $open = @(Get-Rules (Get-Rights $data.FullName) $false | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.InheritanceFlags })
+            if ($open) {
+                foreach ($item in Get-ChildItem -LiteralPath $data.FullName -Force | Where-Object { -not ($_.Attributes -band $link) -and ($_.PSIsContainer -or $_.Name -notmatch $Ours) }) {
+                    # One that lets nobody change its rights keeps them also when the folder closes.
+                    try {
+                        $rights = Get-Rights $item.FullName
+                        foreach ($rule in @(Get-Rules $rights $false | Where-Object { $_.IdentityReference.Value -match $Everybody })) { $rights.AddAccessRule($rule) }
+                        Set-Rights $item.FullName $rights
+                    } catch { Log "The rights of $($item.FullName) were left alone: $($_.Exception.Message)" }
+                }
+            }
+            Close-One $data.FullName
+        }
+        $folder = [IO.Path]::GetDirectoryName($script:ConfigPath)
+        if (-not $whole -or $folder.TrimEnd("\") -ne $data.FullName.TrimEnd("\")) {
+            $files = @($script:ConfigPath, [IO.Path]::ChangeExtension($script:ConfigPath, "toml.tmp") | Where-Object { Test-Any $_ })
+            $files += @(Get-ChildItem -LiteralPath $folder -File -Force -Filter "config.*.bak.toml" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            foreach ($file in $files) { Add-Owners $file $service "None"; Close-One $file -ByItself }
+            $why = if ($media) { $media.Why } else { "$folder is not a folder of the service alone" }
+            if ($files) { Log "Only the settings were closed now, and not $folder with everything in it: $why. A config.toml that somebody puts there from a copy is open again, until this runs again." }
+        }
+        # Media that came after an earlier upgrade had closed it, by hand. Not for a "perhaps": a NAS that is off
+        # would open the database to everybody.
+        if ($media) {
+            $rights = Get-Rights $data.FullName
+            $names = @(Get-Rules $rights $true | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and $_.InheritanceFlags -eq "ContainerInherit" })
+            if ($rights.AreAccessRulesProtected -and $names -and -not $media.Inside) {
+                Log "$($data.FullName) was closed by an earlier upgrade and stays closed. If the media are in it, Aether and CasparCG cannot open them: move them out of it."
+            } elseif ($rights.AreAccessRulesProtected -and $names) {
+                foreach ($rule in $names) { $rights.RemoveAccessRuleSpecific($rule) }
+                $rights.SetAccessRuleProtection($false, $false)
+                Set-Rights $data.FullName $rights
+                Log "$($data.FullName) is open again for everybody, because the media are in it."
+            }
+        }
+        if (Test-Any $script:ConfigPath) {
+            $still = @((Get-Rights $script:ConfigPath).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" -and ($_.FileSystemRights -band 1) })
+            if ($still) { Log "Every user of this PC can still read $($script:ConfigPath): somebody has given that right here, and it was not taken away." }
+            else { Log "$($script:ConfigPath) can be read by the administrators and the service, and not by every user of this PC." }
+        }
+    } catch { Log "The settings could not be closed. Every user of this PC may be able to read them, with the token: $($_.Exception.Message)" }
 }
 
 # ---- What is running -----------------------------------------------------------------------------
@@ -524,12 +694,15 @@ function Install-It($from) {
         $path = Get-ServicePath
         if (-not $before) { Grant-DataDir; New-Svc $path; $made = $true }
         elseif ($before.Path -ne $path) { Log "The service starts from $InstallDir now"; Set-SvcPath $path }
+        $later = -not (Test-Any $script:ConfigPath)
+        Close-Settings
         if ($ran -or $crashed -or -not $before) {
             # Windows itself starts one that has crashed, and that could have been in the middle.
             if ($crashed -and -not (Stop-AndWait)) { throw "the service does not stop" }
             Log "Starting the service"
             $why = Start-AndWait
             if ($why) { throw "The new version did not start: $why" }
+            if ($later) { Close-Settings }      # the service has just made them
         } else { Log "The service was stopped before, and stays stopped" }
         if ($moved) { Complete-Switch }
     } catch {

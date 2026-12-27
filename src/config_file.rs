@@ -599,7 +599,9 @@ fn prune_backups(config: &Path) {
     }
 }
 
-fn replace(config: &Path, text: &str) -> io::Result<()> {
+/// Written beside it and renamed, so that a crash or a full disk half way leaves
+/// the old one. There may be no old one.
+pub fn replace(config: &Path, text: &str) -> io::Result<()> {
     let tmp = config.with_extension("toml.tmp");
     // One that a crash left behind.
     if let Err(e) = fs::remove_file(&tmp) {
@@ -617,7 +619,12 @@ fn replace(config: &Path, text: &str) -> io::Result<()> {
 /// gets the access rights of the config file, and before the text.
 fn write_like(config: &Path, path: &Path, text: &str) -> io::Result<()> {
     let mut file = create_closed(path)?;
-    let written = copy_rights(config, path)
+    let rights = match copy_rights(config, path) {
+        // The first one has those of the folder.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    let written = rights
         .and_then(|()| file.write_all(text.as_bytes()))
         .and_then(|()| file.sync_all());
     drop(file);
@@ -933,6 +940,63 @@ audio_policy = { mode = 'ebu_r128', x.y = 1, true_peak_dbtp = -2.0 } # loud
         assert_eq!(closed(), Some(ERROR_SHARING_VIOLATION));
         drop(file);
         assert_eq!(fs::read_to_string(&new).unwrap(), "text");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn icacls(path: &Path, with: &[&str]) {
+        let out = std::process::Command::new("icacls").arg(path).args(with).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// The installer closes only the file where the folder is not ours, and
+    /// `gen-token` and the first setup write all of it anew.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_was_closed_stays_closed_when_it_is_written_anew() {
+        let dir = std::env::temp_dir().join(format!("pt-config-rights-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+        let path = dir.join("config.toml");
+        AppConfig::default().save_to(&path).unwrap();
+        let open = access_list(&path).unwrap();
+        icacls(&path, &["/inheritance:d"]);
+        icacls(&path, &["/remove:g", "*S-1-5-32-545"]);
+        // Without the note of Windows about who has worked the list out.
+        const SE_DACL_AUTO_INHERITED: u64 = 0x0400 << 16;
+        let list = || {
+            let mut list = access_list(&path).unwrap();
+            list[0] &= !SE_DACL_AUTO_INHERITED;
+            list
+        };
+        let closed = list();
+        assert_ne!(open.len(), closed.len());
+        AppConfig::default().save_to(&path).unwrap();
+        assert_eq!(list(), closed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_that_may_not_be_read_are_not_taken_for_a_new_installation() {
+        let dir = std::env::temp_dir().join(format!("pt-config-denied-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, FILE).unwrap();
+        #[cfg(windows)]
+        icacls(&path, &["/inheritance:r"]);
+        #[cfg(unix)]
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        // Root reads everything.
+        if fs::read(&path).is_err() {
+            let why = AppConfig::load(path.to_str()).unwrap_err();
+            assert!(why.contains("may not read") && why.contains("administrator"), "{why}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        #[cfg(windows)]
+        icacls(&path, &["/reset"]);
+        #[cfg(unix)]
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), FILE);
         let _ = fs::remove_dir_all(&dir);
     }
 
