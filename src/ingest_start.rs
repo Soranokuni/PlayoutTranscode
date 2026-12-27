@@ -100,6 +100,9 @@ pub async fn look_at_folders(config: &AppConfig, registry_id: &str) -> StartupFo
         std::thread::spawn(move || {
             let _ = target_tx.send(media_root::claim(&target, &id));
         });
+    } else {
+        // On a new PC there is none yet, and nobody to wait for.
+        drop(target_tx);
     }
     let deadline = tokio::time::Instant::now() + PROBE_LIMIT;
     let mut away = Vec::new();
@@ -438,6 +441,17 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
         };
         Fixture { starter, root }
+    }
+
+    #[tokio::test]
+    async fn a_new_pc_without_folders_waits_for_nobody() {
+        let mut config = AppConfig::default();
+        (config.paths.watch_folder, config.paths.target_folder) = (String::new(), String::new());
+        let start = std::time::Instant::now();
+        let folders = look_at_folders(&config, "registry").await;
+        assert!(start.elapsed() < PROBE_LIMIT / 2, "{:?}", start.elapsed());
+        assert!(folders.target.is_none());
+        assert_eq!(folders.away, [PathBuf::new()], "as before");
     }
 
     async fn start_now(f: &Fixture) -> Result<(), Refusal> {
