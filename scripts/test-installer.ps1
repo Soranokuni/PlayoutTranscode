@@ -79,8 +79,8 @@ function Is($what, $got, $want) {
     if ("$got" -ceq "$want") { $script:passed++ } else { $script:failed += "${case}: $what is '$got' and not '$want'. The last thing it said: $Text"; Out-Host -InputObject "   FAIL  $($failed[-1])" }
 }
 function Case($name) { $script:case = $name; Out-Host -InputObject "== $name" }
-function Run($what, $from = "", [switch]$Yes) {
-    $script:Action = $what; $script:From = $from; $script:Yes = $Yes
+function Run($what, $from = "", [switch]$Yes, [switch]$Purge) {
+    $script:Action = $what; $script:From = $from; $script:Yes = $Yes; $script:Purge = $Purge
     $script:InstallDir = $app
     Invoke-Action
 }
@@ -152,6 +152,49 @@ try {
     Is "a file of somebody else" (Test-Path -LiteralPath "$app\notes of a person.txt") $true
     Is "a deleted shortcut" (Test-Path -LiteralPath "$root\desktop\PlayoutTranscode.url") $false
 
+    $copy = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name -Descending)
+    # The first is of the settings that were there before the first installation.
+    Is "copies of the data" $copy.Count 2
+    Is "the database in the copy" ((Get-Item -LiteralPath "$($copy[0].FullName)\media_assets.db").Length -gt 10000) $true
+    $settings = [IO.File]::ReadAllText("$($copy[0].FullName)\config.toml")
+    Is "the settings in the copy" ($settings.Contains("web_port = $Port") -and $settings.Contains('api_token = ""')) $true
+    Is "the token in the copy" $settings.Contains("not-to-be-seen") $false
+
+    Case "the last change is still in the -wal, and the copy alone has it"
+    Add-Type 'using System; using System.Runtime.InteropServices; public static class Db {
+        const string D = "winsqlite3.dll"; // of Windows
+        [DllImport(D, CharSet = CharSet.Unicode)] static extern int sqlite3_open16(string file, out IntPtr db);
+        [DllImport(D, CharSet = CharSet.Unicode)] static extern int sqlite3_prepare16_v2(IntPtr db, string sql, int bytes, out IntPtr st, IntPtr tail);
+        [DllImport(D)] static extern int sqlite3_step(IntPtr st);
+        [DllImport(D)] static extern IntPtr sqlite3_column_text16(IntPtr st, int column);
+        [DllImport(D)] static extern int sqlite3_finalize(IntPtr st);
+        [DllImport(D)] static extern int sqlite3_close(IntPtr db);
+        public static string One(string file, string sql) {
+            IntPtr db, st; string r = null;
+            if (sqlite3_open16(file, out db) != 0) throw new Exception("open " + file);
+            if (sqlite3_prepare16_v2(db, sql, -1, out st, IntPtr.Zero) != 0) { sqlite3_close(db); throw new Exception("prepare " + sql); }
+            if (sqlite3_step(st) == 100) r = Marshal.PtrToStringUni(sqlite3_column_text16(st, 0));
+            sqlite3_finalize(st); sqlite3_close(db); return r;
+        }
+    }'
+    [void](Invoke-RestMethod "$(Get-Url)/api/folders/colors" -Method Put -UseBasicParsing -ContentType "application/json" -Headers @{ Authorization = "Bearer not-to-be-seen-0123456789abcdef"; "X-Aether-Client" = "test" } -Body '{"virtual_folder":"/last","color":"#123456"}')
+    # The program is cut off, as always here, and does not put its -wal away.
+    $realBackup = ${function:Backup-Data}
+    function Backup-Data { $script:wal = (Get-Item -LiteralPath "$data\media_assets.db-wal").Length; & $realBackup }
+    Is "exit code" (Run "Install" (New-Version "a")) 0
+    ${function:Backup-Data} = $realBackup
+    Is "something was in the -wal" ($wal -gt 0) $true
+    $last = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name -Descending)[0].FullName
+    $colour = "SELECT color FROM virtual_folder_colors WHERE virtual_folder = '/last'"
+    New-Item -ItemType Directory "$root\half", "$root\alone" | Out-Null
+    Copy-Item -LiteralPath "$last\media_assets.db" "$root\half"
+    Is "the change without the -wal" ([Db]::One("$root\half\media_assets.db", $colour)) ""
+    Copy-Item -Path "$last\media_assets.db*" "$root\alone"
+    Is "the change in the copy" ([Db]::One("$root\alone\media_assets.db", $colour)) "#123456"
+    Is "the copy is a whole database" ([Db]::One("$root\alone\media_assets.db", "PRAGMA integrity_check")) "ok"
+    Is "exit code" (Run "Install" (New-Version "b")) 0
+    Assert-Up "b"
+
     Case "back to the version before, and forth"
     Is "exit code" (Run "Previous") 0
     Assert-Up "a"
@@ -200,16 +243,65 @@ try {
     $others = @()
     Assert-Up "c"
 
+    $realOwners = ${function:Get-PortOwners}
+    function Get-PortOwners { throw "the query failed" }
+    Is "Windows does not say who listens" (Get-Health).service "PlayoutTranscode"
+    function Get-PortOwners { }
+    Is "nobody listens" ($null -eq (Get-Health)) $true
+    ${function:Get-PortOwners} = $realOwners
+
     Case "the service had just crashed"
     $fake.Process.Kill(); $fake.Process.WaitForExit(); $fake.Crashed = $true
+    # Windows starts it again in the middle of the copy.
+    $realCopy = ${function:Copy-Any}; $before = @(Get-ChildItem -LiteralPath "$data\backups").Count
+    function Copy-Any($from, $to) { Send-SvcStart; for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 }; & $realCopy $from $to }
+    Is "started during the copy, exit code" (Run "Install" (New-Version "e")) 21
+    ${function:Copy-Any} = $realCopy
+    Is "copies" @(Get-ChildItem -LiteralPath "$data\backups").Count $before
+    for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 }
+    Assert-Up "c"
+    $fake.Process.Kill(); $fake.Process.WaitForExit()
     Is "exit code" (Run "Install" (New-Version "e")) 0
     Assert-Up "e"
+    $fake.Process.Kill(); $fake.Process.WaitForExit()
+    $realRoom = ${function:Assert-RoomForCopy}
+    function Assert-RoomForCopy { & $realRoom; Send-SvcStart; for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 } }
+    Is "started just before the copy, exit code" (Run "Install" (New-Version "j")) 0
+    ${function:Assert-RoomForCopy} = $realRoom
+    Assert-Up "j"
+    # It wrote, put its -wal away, wrote again and fell, all between two files of the copy.
+    Send-SvcStop
+    foreach ($f in "media_assets.db", "media_assets.db-wal") { [IO.File]::Copy("$data\$f", "$root\$f") }
+    function Copy-Any($from, $to) { & $realCopy $from $to; if ($from -like "*-wal") { [IO.File]::AppendAllText("$data\media_assets.db", "x") } }
+    Is "a database that changed after its copy" $(try { Backup-Data; "taken" } catch { "refused" }) "refused"
+    ${function:Copy-Any} = $realCopy
+    foreach ($f in "media_assets.db", "media_assets.db-wal") { [IO.File]::Copy("$root\$f", "$data\$f", $true) }
+    Send-SvcStart; for ($i = 0; $i -lt 60 -and -not (Get-Health); $i++) { Start-Sleep -Milliseconds 250 }
     $fake.Crashed = $false
 
     Case "the service was stopped"
     Send-SvcStop
+    foreach ($day in 1..7) { New-Item -ItemType Directory "$data\backups\upgrade-2020010$day-120000" | Out-Null }
+    New-Item -ItemType Directory "$data\backups\upgrade-20200109-120000.part", "$data\backups\of a person" | Out-Null
+    Set-Content -LiteralPath "$data\backups\media_assets-2020-01-01.db" "x"
     Is "exit code" (Run "Install" (New-Version "f")) 0
     Is "still stopped" (Get-Svc).State "Stopped"
+    $copies = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*" | Sort-Object Name | ForEach-Object { $_.Name })
+    Is "copies that are kept" $copies.Count 5
+    Is "the new one is one of them" ($copies[-1] -gt "upgrade-2026") $true
+    # The clock was ahead, and is right again.
+    foreach ($day in 1..6) { New-Item -ItemType Directory "$data\backups\upgrade-2091010$day-120000" | Out-Null }
+    Backup-Data
+    Is "the new one, by a clock that went back" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-$(Get-Date -Format yyyyMMdd)-*").Count 1
+    Is "copies" @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*").Count 5
+    Remove-Item -Path "$data\backups\upgrade-2091*" -Recurse
+
+    Case "secrets in the copy of the settings"
+    $many = @('[server]', 'web_port = 4353', 'api_token = "S1"', '# api_token = "S2"', 'x = { a = 1, api_token = "S3" }', 'secret = """', 'S4', '"""', '"my-password" = "S5"', 'last = 1')
+    $safe = @(Hide-Secrets $many)
+    Is "a secret" ($safe -match "S\d") ""
+    Is "the rest" (($safe -match '^(\[server\]|web_port = 4353|last = 1)$') -join ",") "[server],web_port = 4353,last = 1"
+    Is "what is not of the installer" ((Test-Path -LiteralPath "$data\backups\of a person") -and (Test-Path -LiteralPath "$data\backups\media_assets-2020-01-01.db")) $true
     Is "the version on disk" (Get-Parts $app) "f"
 
     Case "a service that was made in another way"
@@ -222,13 +314,70 @@ try {
     Case "removed"
     Set-Content -LiteralPath "$app\web-ui\notes.txt" "x"
     $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
+    $MoveTries = 4
     Is "with a file held open, exit code" (Run "Uninstall") 22
-    $held.Dispose()
+    $MoveTries = 30
+    # Let go while it waits, as a scanner of viruses does.
+    function Start-Sleep { $held.Dispose() }
     Is "exit code" (Run "Uninstall") 0
+    Remove-Item function:Start-Sleep
     Is "the service" ($null -eq $fake) $true
     Is "what is left of the program" ((Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object { $_.Name } | Sort-Object) -join " ") "notes of a person.txt notes.txt"
     Is "settings and database" (Get-Data) $was
     Is "shortcuts" @(Get-ChildItem -LiteralPath "$root\desktop", "$root\menu").Count 0
+
+    Case "again over the same data, and removed with it"
+    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews" | Out-Null
+    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json") { Set-Content -LiteralPath $f "x" }
+    $log = [IO.File]::ReadAllText("$data\logs\installer.log")
+    function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
+    Is "exit code" (Run "Install" (New-Version "h")) 0
+    ${function:Read-Places} = $realPlaces
+    Is "settings and database" (Get-Data) $was
+    # Names that the service gives, and one of a person that is almost the same.
+    foreach ($f in "config.20261225-201500.bak.toml", "config.mine.bak.toml", "hardware-test.tmp", "backups\.media_assets-2026-12-25.db.1.tmp") { Set-Content -LiteralPath "$data\$f" "x" }
+
+    # An older folder of the program, whose uninstaller is still there.
+    $keep = $app; $id = $fake.Process.Id; $all = @(Get-ChildItem -LiteralPath $data -Recurse -File).Count
+    $app = Join-Path $root "older"; Copy-Item -LiteralPath (New-Version "o") $app -Recurse
+    Is "of an older folder, exit code" (Run "Uninstall" -Purge) 0
+    Is "said" ($Text -match "another folder") $true
+    Is "what is left of it" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+    # Its list of files was cut short, or is full of zeros, and somebody keeps a film in there.
+    foreach ($damage in "$("0" * 64)  LICENSE`r`n0123", "`0`0`0`0`0`0`0`0", "$("0" * 64)  `r`n$("0" * 64)  .`r`n$("0" * 64)  ..\film.mp4`r`n$("0" * 64)  web-ui") {
+        $app = Join-Path $root "older"; Remove-Item -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item -LiteralPath "$root\new o" $app -Recurse
+        foreach ($f in "$app\film.mp4", "$root\film.mp4", "$app\web-ui\film.mp4") { Set-Content -LiteralPath $f "x" }
+        [IO.File]::WriteAllText("$app\SHA256SUMS.txt", $damage)
+        Is "with a damaged list, exit code" (Run "Uninstall") 0
+        Is "the program is gone" (Test-Path -LiteralPath "$app\PlayoutTranscode.exe") $false
+        Is "the films" @("$app\film.mp4", "$root\film.mp4", "$app\web-ui\film.mp4" | Where-Object { Test-Path -LiteralPath $_ }).Count 3
+    }
+    $app = $keep
+    Is "the same program still runs" $fake.Process.Id $id
+    Is "the files of the data" @(Get-ChildItem -LiteralPath $data -Recurse -File).Count $all
+
+    # A disk that is not there: if this were not refused, nothing could be lost.
+    $free = 68..90 | ForEach-Object { [string][char]$_ } | Where-Object { -not (Test-Path "$_`:\") } | Select-Object -Last 1
+    $path = $fake.Path; $fake.Path = "`"$app\PlayoutTranscode.exe`" service-run --data-dir `"$free`:\.`""
+    Is "data in the root of a disk, exit code" (Run "Uninstall" -Purge) 20
+    Is "the same program still runs" $fake.Process.Id $id
+    $fake.Path = $path
+
+    $realRemove = ${function:Remove-Svc}
+    function Remove-Svc { & $realRemove; $script:held = [IO.File]::Open("$data\media_assets.db", "Open", "Read", "ReadWrite") }
+    $MoveTries = 4
+    Is "with the database open, exit code" (Run "Uninstall" -Purge) 22
+    $MoveTries = 30
+    ${function:Remove-Svc} = $realRemove
+    Is "said where" $Text.Contains($data) $true
+    Is "settings and database" (Get-Data) $was
+    $held.Dispose()
+    function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
+    Is "exit code" (Run "Uninstall" -Purge) 0
+    ${function:Read-Places} = $realPlaces
+    Is "what is left" ((Get-ChildItem -LiteralPath $data -Recurse -File | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object) -join " ") "bin.txt config.mine.bak.toml film.mp4 logs\notes.txt media\film.mp4 media\sidecars\film.uuid.json"
+    New-Item -ItemType Directory -Force "$data\logs" | Out-Null
+    [IO.File]::WriteAllText("$data\logs\installer.log", $log)
 
     } elseif ($Part -eq 2) {
     Is "exit code" (Run "Install" (New-Version "b")) 0
@@ -236,7 +385,7 @@ try {
     Assert-Up "c"
 
     Case "a file is locked"
-    $d = New-Version "d"
+    $d = New-Version "d"; $MoveTries = 4
     foreach ($locked in "web-ui\dist\index.html", "PlayoutTranscode.exe", "Requirements\ffmpeg\bin\ffmpeg.txt") {
         if ($locked -eq "PlayoutTranscode.exe") {
             # The program itself cannot be held while it runs, so from the moment that it has stopped.
@@ -252,12 +401,26 @@ try {
         $d = New-Version "d"
     }
     Is "the version before is still kept" (Get-Parts "$app\previous") "b"
+    $MoveTries = 30
 
     Case "the new files are not whole, as with a full disk"
     [IO.File]::WriteAllText("$d\web-ui\dist\index.html", ""); $id = $fake.Process.Id
     Is "exit code" (Run "Install" $d) 20
     Is "the same program still runs" $fake.Process.Id $id
     Assert-Up "c"
+
+    Case "no room for the copy of the data"
+    $realCopy = ${function:Copy-Any}
+    function Copy-Any($from, $to) { [IO.File]::WriteAllText($to, "half"); throw "There is not enough space on the disk." }
+    Is "exit code" (Run "Install" (New-Version "d")) 21
+    ${function:Copy-Any} = $realCopy
+    $realFree = ${function:Get-FreeMB}; $id = $fake.Process.Id
+    function Get-FreeMB { 15 }
+    Is "no room for the copy, exit code" (Run "Install" (New-Version "z")) 20
+    ${function:Get-FreeMB} = $realFree
+    Is "the same program still runs" $fake.Process.Id $id
+    Assert-Up "c"
+    Is "half copies" @(Get-ChildItem -LiteralPath "$data\backups" -Filter "*.part").Count 0
 
     Case "the new version does not start"
     Is "ends at once, exit code" (Run "Install" (New-Version "e" "$env:WINDIR\System32\where.exe")) 21
@@ -308,6 +471,7 @@ try {
     $fake.Slow = 0; $StopLimit = 20
 
     Case "something in the version before is held open"
+    $MoveTries = 4
     $held = [IO.File]::Open("$app\previous\LICENSE", "Open", "Read", "None")
     Is "the first upgrade, exit code" (Run "Install" (New-Version "d")) 0
     Is "the version on disk" (Get-Parts $app) "d"
@@ -316,6 +480,7 @@ try {
     Is "the same program still runs" $fake.Process.Id $id
     Is "the version on disk" (Get-Parts $app) "d"
     $held.Dispose()
+    $MoveTries = 30
     Is "when it is let go, exit code" (Run "Install" (New-Version "f")) 0
     Assert-Up "f"
     Is "the version before" (Get-Parts "$app\previous") "d"

@@ -549,7 +549,8 @@ and it never holds the token:
 
 `PlayoutTranscode-Setup-<version>-x64.exe` does all three, for 64-bit Windows 10
 and 11. It is made with `scripts\build-installer.ps1` (see
-[Build & Run](#build--run)) and is not published anywhere.
+[Build & Run](#build--run)) and is not published anywhere. It is the only
+installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported.
 
 - **Upgrade:** run the new installer. It finds the folder of the service that is
   there. The new files are written and checked beside the old ones while the old
@@ -562,11 +563,24 @@ and 11. It is made with `scripts\build-installer.ps1` (see
   CasparCG runs on the same PC and nothing says that it is *not* on air, the
   installer asks first. Until the answer is yes, nothing has been stopped. An
   encode that is interrupted starts again from its beginning.
+- **The data:** before the files change, with the service stopped, the database and
+  `config.toml` are copied to `backups\upgrade-<date>-<time>` in the data directory.
+  The five newest stay. If there is no room for the copy, nothing is stopped or
+  changed; if it fails later, the old version starts again. Tokens and
+  passwords are left out of the copy. An existing `config.toml` is never replaced.
+  To go back to such a copy: stop the service, delete `media_assets.db`,
+  `media_assets.db-wal` and `media_assets.db-shm`, copy the ones of the folder in
+  their place, start the service. For `config.toml`, enter the token again.
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
   administrator:
   `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
 - **Remove:** from the Windows settings. Settings, database, sidecars and media
-  stay where they are.
+  stay where they are. It asks if the settings and the database should go too (the
+  answer that is ready is No; silent: `uninstall.exe /S /PURGE`). Even then the
+  media and their sidecars stay, and any file that the service did not make. A
+  password of the email server stays in the Credential Manager of the service. So
+  does `.playouttranscode-registry.json` in the target folder: a new installation
+  refuses that folder, and says why, until this file is deleted.
 - **Silent:** `/S`, and `/D=<folder>` last, without quotes. Exit codes: `0` done;
   `10` something would be interrupted, nothing changed (`/YES` goes on); `20` not
   done, nothing changed; `21` not done, the version before is back; `22` not done,

@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Not built and not supported: nothing here or in the CI makes an MSI. The installer is
+     PlayoutTranscode.nsi. This one lacks the files of the web page (only index.html), a number that grows
+     with every alpha, the stop with a limit, the way back and the copy of the database. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="PlayoutTranscode"
            Manufacturer="PlayoutTranscode"

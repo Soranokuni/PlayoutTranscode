@@ -5,6 +5,7 @@
 ;
 ; Silent: /S, and /D=<folder> as the last one. If an encode runs, or the channel may be on air, a silent
 ; one changes nothing and ends with 10, unless /YES is there too. The other exit codes are in install.ps1.
+; uninstall.exe /S keeps the settings and the database; with /PURGE they go too. The media never do.
 
 Unicode true
 !include "MUI2.nsh"
@@ -31,6 +32,7 @@ Var Said
 Var Code
 Var Lang
 Var Yes
+Var Purge
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_TEXT "$Said"
@@ -57,6 +59,8 @@ LangString NO_SCRIPT ${LANG_ENGLISH} "PowerShell did not run the installation sc
 LangString NO_SCRIPT ${LANG_GREEK} "Το PowerShell δεν έτρεξε το script της εγκατάστασης. Μήπως το απαγορεύει μια πολιτική αυτού του PC;"
 LangString NOT_X64 ${LANG_ENGLISH} "This is for 64-bit Windows."
 LangString NOT_X64 ${LANG_GREEK} "Αυτό είναι για Windows 64-bit."
+LangString PURGE ${LANG_ENGLISH} "Delete the settings, the database (names, trims, ratings) and its backups too?$\r$\n$\r$\nIf you may install it again, answer No. The media and their sidecars are not touched in any case."
+LangString PURGE ${LANG_GREEK} "Να σβηστούν και οι ρυθμίσεις, η βάση (ονόματα, trims, αξιολογήσεις) και τα αντίγραφά της;$\r$\n$\r$\nΑν μπορεί να το ξαναβάλεις, απάντησε Όχι. Τα media και τα sidecars τους δεν πειράζονται σε καμία περίπτωση."
 LangString REMOVE ${LANG_ENGLISH} "Remove ${PRODUCT_NAME}"
 LangString REMOVE ${LANG_GREEK} "Αφαίρεση του ${PRODUCT_NAME}"
 
@@ -241,12 +245,25 @@ SectionEnd
 
 Function un.onInit
   Call un.Start
+  StrCpy $Purge ""
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} "$R0" "/PURGE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $Purge "-Purge"
+  ${EndIf}
 FunctionEnd
 
 Section "Uninstall"
   InitPluginsDir
   File "/oname=$PLUGINSDIR\install.ps1" "..\dist\installer\install.ps1"
-  Push "-Action Uninstall"
+  ; With /PURGE it has been said already.
+  ${If} $Purge == ""
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(PURGE)" /SD IDNO IDNO keep
+    StrCpy $Purge "-Purge"
+  keep:
+  ${EndIf}
+  Push "-Action Uninstall $Purge"
   Call un.RunAndAsk
   ${If} $Code <> 0
     Call un.Fail

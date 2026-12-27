@@ -41,8 +41,8 @@ function Install-Setup([string[]]$with) {
     $p.ExitCode
 }
 # The uninstaller goes on in a copy of itself, and its own process ends at once.
-function Remove-Setup($dir) {
-    $p = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList "/S", "_?=$dir" -PassThru -Wait
+function Remove-Setup($dir, [string[]]$with) {
+    $p = Start-Process -FilePath "$dir\uninstall.exe" -ArgumentList (@("/S") + @($with | Where-Object { $_ }) + "_?=$dir") -PassThru -Wait
     $p.ExitCode
 }
 function Get-Svc { Get-CimInstance Win32_Service -Filter "Name='$name'" }
@@ -82,6 +82,7 @@ try {
     # In PowerShell 7: Windows PowerShell loses the quotes of its service line, and sc.exe refuses it (1639).
     & pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" | Out-Host
     [void](Wait-For "1.0.0" { (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version -eq "1.0.0" })
+    Is "its service line" (Get-Svc).PathName "`"$app\$name.exe`" service-run --data-dir `"$data`" --config `"$data\config.toml`""
     New-Film "film" 8 "640x360"
     $film = Wait-For "the film" { Get-Assets | Where-Object { $_.display_name -eq "film" -and $_.status -eq "ready" } } 180
     [void](Send-Json Put "/api/assets/$($film.uuid)/trim" @{ trim_in_ms = 1000; trim_out_ms = 5000 })
@@ -93,6 +94,18 @@ try {
     Case "upgrade from 1.0.0"
     Is "exit code" (Install-Setup) 0
     Assert-New
+    $copy = @(Get-ChildItem -LiteralPath "$data\backups" -Directory -Filter "upgrade-*")
+    Is "copies of the data" $copy.Count 1
+    Is "what is in it" ((Get-ChildItem -LiteralPath $copy[0].FullName | ForEach-Object { $_.Name }) -join " ") "config.toml media_assets.db"
+
+    Case "the database comes back from its copy"
+    Stop-Service $name
+    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
+    Remove-Item "$data\media_assets.db*"
+    Copy-Item "$($copy[0].FullName)\media_assets.db*" $data
+    Start-Service $name
+    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    Is "the films, their trims and sub-clips" (Get-Kept) $kept
 
     Case "upgrade from one 4 to the next"
     $id = (Get-Svc).ProcessId
@@ -173,7 +186,8 @@ try {
     Is "service" (Get-Svc).State "Running"
     Is "it waits for its setup" ([IO.File]::ReadAllText("$data\config.toml") -match "(?m)^initialized = false") $true
     Is "listening only here" ((Get-NetTCPConnection -LocalPort 4353 -State Listen).LocalAddress | Select-Object -Unique) "127.0.0.1"
-    Is "exit code" (Remove-Setup $app) 0
+    Is "exit code, with its data" (Remove-Setup $app "/PURGE") 0
+    Is "its data" (Test-Path -LiteralPath $data) $false
 } catch {
     $failed++
     Write-Host "FAIL  $_`n$($_.ScriptStackTrace)" -ForegroundColor Red
