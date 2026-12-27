@@ -357,9 +357,9 @@ try {
     # A clip that is still there from the time when the media were.
     function Reset-Own([string]$settings) {
         Remove-Item -LiteralPath $own -Recurse -Force; New-Settings $own
-        [IO.File]::WriteAllText("$own\clip.mxf", "x"); [IO.File]::WriteAllText("$own\clip.mxf.json", "x"); [IO.File]::WriteAllText("$own\config.toml", $settings)
+        [IO.File]::WriteAllText("$own\clip.mxf", "x"); [IO.File]::WriteAllText("$own\clip.mxf.json", "x"); [IO.File]::WriteAllText("$own\Reconfig media_assets.mxf", "x"); [IO.File]::WriteAllText("$own\config.toml", $settings)
     }
-    $shut = "a.log a.mxf clip.mxf clip.mxf.json"; $wide = "a.log a.mxf clip.mxf clip.mxf.json media_assets.db"
+    $shut = "a.log a.mxf clip.mxf clip.mxf.json Reconfig media_assets.mxf"; $wide = "a.log a.mxf clip.mxf clip.mxf.json media_assets.db Reconfig media_assets.mxf"
     Reset-Own "[paths]`nwatch_folder = `"$($root.Replace('\', '/'))/watch`"`ntarget_folder = '$root\not\there\yet'"; Close-Settings
     Is "clips beside the settings" (Get-Open $own) $shut
     # A folder that lets nobody see or change its rights does not keep the rest open.
@@ -388,7 +388,7 @@ try {
         Is "media there, $how" (Get-Open $own) $wide
         Is "the log says why, $how" ([IO.File]::ReadAllText($LogFile) -match "is a folder of the media") $true
     }
-    foreach ($odd in "target_folder = 'Q:\not here'", "target_folder = 'media'", "target_folder = '''$own\films'''", "target_folder = `"\q`"", "target_folder = '\\localhost\C$'") {
+    foreach ($odd in "target_folder = 'Q:\not here'", "target_folder = 'media'", "target_folder = '''$own\films'''", "target_folder = `"\q`"", "target_folder = '\\localhost\C$'", "`"target\u005ffolder`" = '$own\films'") {
         Reset-Own "[paths]`n$odd"; Close-Settings
         Is "not known: $odd" (Get-Open $own) $wide
     }
@@ -397,10 +397,14 @@ try {
     Is "closed" (Get-Open $own) $shut
     [IO.File]::WriteAllText("$own\config.toml", "[paths]`ntarget_folder = '$own\new'"); New-Item -ItemType Directory "$own\new" | Out-Null; [IO.File]::WriteAllText("$own\new\b.mxf", "x")
     Is "a clip of after that" (Test-Open "$own\new\b.mxf") $false
+    $sure = [IO.File]::ReadAllText("$own\config.toml"); [IO.File]::WriteAllText("$own\config.toml", "$sure`n[[input_folders]]`npath = 'Q:\away'".Replace("$own\new", "Q:\new")); Close-Settings
+    Is "not known, and closed before" ([IO.File]::ReadAllText($LogFile) -match "stays closed.*move them out") $true
+    Is "and the settings are closed" (Test-Open "$own\config.toml") $false
+    [IO.File]::WriteAllText("$own\config.toml", $sure)
     Close-Settings
-    Is "opened again" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json media_assets.db"
+    Is "opened again" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json media_assets.db Reconfig media_assets.mxf"
     [IO.File]::WriteAllText("$own\config.toml", "[paths]`ntarget_folder = '$root\x'"); Close-Settings
-    Is "and closed again, with the clips open" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json"
+    Is "and closed again, with the clips open" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json Reconfig media_assets.mxf"
     foreach ($l in "$root\link", "$root\link of all") { [IO.Directory]::Delete($l) }
     # The settings somewhere else than the data.
     $else = Join-Path $root "ρυθμίσεις [1]"; New-Item -ItemType Directory $else | Out-Null

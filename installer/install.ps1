@@ -214,7 +214,8 @@ function Get-Health {
 # ---- Who can read the settings -------------------------------------------------------------------
 
 $Everybody = '^S-1-(1-0|2-0|5-4|5-11|5-32-545|5-32-546)$|-513$'    # Everyone, Users, whoever has logged on, guests
-$Ours = 'config|\.toml|^media_assets|^toolchain-hashes|^hardware-test|^playout-transcode\.lock$'
+# Not a word more than these: a clip can have any name.
+$Ours = '\.toml|^config(\.(bak|old|txt))?$|^media_assets\.db|^toolchain-hashes\.json|^hardware-test\.(json|tmp)$|^playout-transcode\.lock$'
 $Sid = [Security.Principal.SecurityIdentifier]
 function Get-Sid($account) {
     if (-not $account -or $account -eq "LocalSystem") { return $Sid::new("S-1-5-18") }
@@ -256,6 +257,8 @@ function Get-RealPath($path) {
     $path = $path.Replace("/", "\") -replace '^\\\\[?.]\\UNC\\', '\\' -replace '^\\\\[?.]\\', ''
     if ($path -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return }
     $path = [IO.Path]::GetFullPath($path); $rest = ""
+    # Once, and not for every folder of it: a NAS that is off takes seconds to not answer.
+    if (-not (Test-Any ([IO.Path]::GetPathRoot($path)))) { return }
     while ($path) {
         $folder = [PlayoutTranscode.Paths]::CreateFileW($path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
         try {
@@ -282,7 +285,7 @@ function Find-MediaInside($data) {
     $base = Get-RealPath $data
     if (-not $base) { return @{ Why = "Windows does not say where $data really is" } }
     $text = ([IO.File]::ReadAllLines($script:ConfigPath) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-    $perhaps = $null
+    $perhaps = if ($text -match '"[^"\n]*\\u[^"\n]*"[ \t]*[.=]') { @{ Why = "a name in the settings is written in a way that is not understood" } }
     foreach ($key in [regex]::Matches($text, '(?<![\w-])(watch_folder|target_folder|path)["'']?[ \t]*=[ \t]*')) {
         $what = $key.Groups[1].Value
         $value = [regex]::Match($text.Substring($key.Index + $key.Length), '^(?!"""|'''''')(?:"((?:[^"\\\n]|\\.)*)"|''([^''\n]*)'')')
@@ -335,13 +338,16 @@ function Close-Settings {
             $files += @(Get-ChildItem -LiteralPath $folder -File -Force -Filter "config.*.bak.toml" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
             foreach ($file in $files) { Add-Owners $file $service "None"; Close-One $file -ByItself }
             $why = if ($media) { $media.Why } else { "$folder is not a folder of the service alone" }
-            if ($files) { Log "Only the settings were closed, and not $folder with everything in it: $why. A config.toml that somebody puts there from a copy is open again, until this runs again." }
+            if ($files) { Log "Only the settings were closed now, and not $folder with everything in it: $why. A config.toml that somebody puts there from a copy is open again, until this runs again." }
         }
-        # Media that came after an earlier upgrade had closed it, by hand.
-        if ($media.Inside) {
+        # Media that came after an earlier upgrade had closed it, by hand. Not for a "perhaps": a NAS that is off
+        # would open the database to everybody.
+        if ($media) {
             $rights = Get-Rights $data.FullName
             $names = @(Get-Rules $rights $true | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and $_.InheritanceFlags -eq "ContainerInherit" })
-            if ($rights.AreAccessRulesProtected -and $names) {
+            if ($rights.AreAccessRulesProtected -and $names -and -not $media.Inside) {
+                Log "$($data.FullName) was closed by an earlier upgrade and stays closed. If the media are in it, Aether and CasparCG cannot open them: move them out of it."
+            } elseif ($rights.AreAccessRulesProtected -and $names) {
                 foreach ($rule in $names) { $rights.RemoveAccessRuleSpecific($rule) }
                 $rights.SetAccessRuleProtection($false, $false)
                 Set-Rights $data.FullName $rights
