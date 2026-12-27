@@ -612,7 +612,7 @@ try {
         Is "forth, exit code" (Run "Previous") 0
         Is "version" ((Get-Health).version -ne "1.0.0") $true
         Is "1.0.0 beside the new one" (Get-Second "$Baseline\PlayoutTranscode.exe") "refused"
-        Is "the new one beside the new one" (Get-Second "$new\PlayoutTranscode.exe") "refused"
+        Is "the new one beside the new one" (Get-Second "$app\PlayoutTranscode.exe") "refused"
         # The power goes, and Windows gives the number to something else: here to this PowerShell.
         foreach ($left in "$PID", "$PID`n") {
             $fake.Process.Kill(); $fake.Process.WaitForExit()
