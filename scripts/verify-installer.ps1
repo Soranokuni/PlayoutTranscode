@@ -56,10 +56,16 @@ function New-Film($called, $seconds, $size) {
     Move-Item "$media\$called.mp4" "$media\watch\$called.mp4"
 }
 # As the ordinary user: what of these can be read. Not one word of what is in them.
+# From files: a command line for another user has room for 1024 letters.
 function Get-Readable([string[]]$paths) {
-    $list = ($paths | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ","
-    $line = "foreach (`$p in $list) { try { `$s = [IO.File]::Open(`$p, 'Open', 'Read', 'ReadWrite, Delete'); `$s.Dispose(); 'yes ' + (Split-Path `$p -Leaf) } catch [UnauthorizedAccessException] { 'no ' + (Split-Path `$p -Leaf) } catch { 'lost ' + (Split-Path `$p -Leaf) } }"
-    (Start-AsUser "powershell.exe" "-NoProfile -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'; $line")))").Out -join ", "
+    [IO.File]::WriteAllLines("$reader\paths.txt", $paths)
+    [IO.File]::WriteAllText("$reader\read.ps1", @'
+foreach ($p in [IO.File]::ReadAllLines("$PSScriptRoot\paths.txt")) {
+    $can = try { [IO.File]::Open($p, "Open", "Read", "ReadWrite, Delete").Dispose(); "yes" } catch { if ("$_" -match "denied") { "no" } else { "lost" } }
+    "$can $(Split-Path $p -Leaf)"
+}
+'@)
+    (Start-AsUser "powershell.exe" "-NoProfile -ExecutionPolicy Bypass -File `"$reader\read.ps1`"").Out -join ", "
 }
 function Start-AsUser($exe, $with) {
     $p = Start-Process -FilePath $exe -ArgumentList $with -Credential $user -WorkingDirectory "$env:SystemDrive\" -PassThru -RedirectStandardOutput "$env:TEMP\user.out" -RedirectStandardError "$env:TEMP\user.err"
@@ -119,9 +125,11 @@ $version = [regex]::Match([IO.File]::ReadAllText("$PSScriptRoot\..\Cargo.toml"),
 $rules = @(Get-NetFirewallRule).Count
 $media = "$env:SystemDrive\Media of the test"
 $log = "$data\logs\installer.log"
+$reader = "$env:SystemDrive\what the user runs"
 $secret = "Aa1!" + [Guid]::NewGuid().ToString("N").Substring(0, 20)
 $user = New-Object Management.Automation.PSCredential "$env:COMPUTERNAME\ptreader", (ConvertTo-SecureString $secret -AsPlainText -Force)
 try {
+    New-Item -ItemType Directory $reader | Out-Null
     New-LocalUser "ptreader" -Password $user.Password -AccountNeverExpires | Out-Null
     Add-LocalGroupMember -SID "S-1-5-32-545" -Member "ptreader"
     Case "1.0.0, as it installs itself, with a film"
@@ -318,6 +326,7 @@ try {
     Write-Host "FAIL  $_`n$($_.ScriptStackTrace)" -ForegroundColor Red
 } finally {
     Remove-LocalUser "ptreader" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $reader -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$env:TEMP\user.out", "$env:TEMP\user.err" -ErrorAction SilentlyContinue
     if ($failed) {
         # Nothing here is of a station: the films are test patterns and there is no token.
