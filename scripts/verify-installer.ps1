@@ -177,15 +177,20 @@ try {
 
     Case "1.0.0 after a power cut, when its number has gone to another program"
     Is "the program of the service" ((Invoke-Written -Elsewhere "sc.exe qc PlayoutTranscode").Said -match 'BINARY_PATH_NAME.*\\PlayoutTranscode\.exe"') $true
-    # 1.0.0 does not see every process of its account.
-    foreach ($stranger in Get-CimInstance Win32_Service -Filter "State='Running' AND StartName='NT AUTHORITY\\LocalService'" | Where-Object { $_.Name -ne $name } | ForEach-Object { $_.ProcessId } | Select-Object -Unique) {
-        Stop-Service $name -ErrorAction SilentlyContinue
-        [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
-        [IO.File]::WriteAllText("$data\playout-transcode.lock", "$stranger")
-        & sc.exe start $name | Out-Null
-        Start-Sleep 4
-        if ((Get-Svc).State -eq "Stopped") { break }
-    }
+    # Its number is now the one of this process, which 1.0.0 is let look at. The services of Windows it is not.
+    Add-Type -Namespace OfTheTest -Name Rights -MemberDefinition '
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetKernelObjectSecurity(IntPtr what, uint part, byte[] rights);
+        public static bool Open(byte[] rights) { return SetKernelObjectSecurity(GetCurrentProcess(), 4, rights); }'
+    $all = New-Object Security.AccessControl.RawSecurityDescriptor "D:(A;;GA;;;WD)"
+    $bytes = New-Object byte[] $all.BinaryLength
+    $all.GetBinaryForm($bytes, 0)
+    Is "1.0.0 may look at this process" ([OfTheTest.Rights]::Open($bytes)) $true
+    Stop-Service $name
+    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
+    [IO.File]::WriteAllText("$data\playout-transcode.lock", "$PID")
+    & sc.exe start $name | Out-Null
+    Start-Sleep 5
     Is "it does not start" (Get-Svc).State "Stopped"
     # As in the notes for the station.
     Is "nothing of it runs" (Invoke-Written -Elsewhere "Get-Process PlayoutTranscode -ErrorAction SilentlyContinue").Said.Trim() ""
@@ -214,6 +219,22 @@ try {
     }
     Assert-New
 
+    Case "a portable copy that an ordinary user opens on the same data"
+    $r = Start-AsUser "$app\$name.exe" "--data-dir `"$data`" run --config `"$data\config.toml`""
+    Is "it ends" $r.Code 1
+    Is "and says why" ($r.Err -match "may not read .*config\.toml") $true
+    Is "config.toml" (Get-FileHash -LiteralPath "$data\config.toml").Hash $config
+
+    Case "the database comes back from its copy"
+    Stop-Service $name
+    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
+    Remove-Item "$data\media_assets.db*"
+    Copy-Item "$($copy[0].FullName)\media_assets.db*" $data
+    Start-Service $name
+    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
+    Is "the films, their trims and sub-clips" (Get-Kept) $kept
+
+    # After the one above: only the five newest copies stay.
     Case "from one 4 to the one before, and forth"
     Is "exit code" (Install-Setup) 0
     foreach ($way in "back", "forth") {
@@ -242,21 +263,6 @@ try {
     Restart-Service $name
     [void](Wait-For "the service" { Get-Assets })
     Assert-New
-
-    Case "a portable copy that an ordinary user opens on the same data"
-    $r = Start-AsUser "$app\$name.exe" "--data-dir `"$data`" run --config `"$data\config.toml`""
-    Is "it ends" $r.Code 1
-    Is "and says why" ($r.Err -match "may not read .*config\.toml") $true
-    Is "config.toml" (Get-FileHash -LiteralPath "$data\config.toml").Hash $config
-
-    Case "the database comes back from its copy"
-    Stop-Service $name
-    [void](Wait-For "the end of the process" { -not (Get-Process $name -ErrorAction SilentlyContinue) })
-    Remove-Item "$data\media_assets.db*"
-    Copy-Item "$($copy[0].FullName)\media_assets.db*" $data
-    Start-Service $name
-    [void](Wait-For "the service" { Invoke-RestMethod "$api/api/health" -UseBasicParsing })
-    Is "the films, their trims and sub-clips" (Get-Kept) $kept
 
     Case "upgrade from one 4 to the next"
     $id = (Get-Svc).ProcessId
