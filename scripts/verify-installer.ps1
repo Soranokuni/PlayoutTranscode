@@ -37,7 +37,16 @@ function Wait-For($what, [scriptblock]$is, $seconds = 90) {
     for ($end = (Get-Date).AddSeconds($seconds); (Get-Date) -lt $end; Start-Sleep -Milliseconds 300) { try { $r = & $is; if ($r) { return $r } } catch { } }
     throw "Waited $seconds s for $what"
 }
-function Install-Setup([string[]]$with) {
+# Previews and checks start by themselves after a start and after a trim, and then it would ask first.
+function Wait-Quiet {
+    for ($still = 0; $still -lt 6; $still++) {
+        [void](Wait-For "FFmpeg to end" { -not (Get-Process ffmpeg, ffprobe -ErrorAction SilentlyContinue) } 180)
+        Start-Sleep -Milliseconds 500
+        if (Get-Process ffmpeg, ffprobe -ErrorAction SilentlyContinue) { $still = -1 }
+    }
+}
+function Install-Setup([string[]]$with, [switch]$Now) {
+    if (-not $Now) { Wait-Quiet }
     $p = Start-Process -FilePath $Setup -ArgumentList (@("/S") + @($with | Where-Object { $_ })) -PassThru -Wait
     $p.ExitCode
 }
@@ -163,6 +172,7 @@ try {
 
     Case "back to 1.0.0 with the folder closed, and forth"
     foreach ($to in "1.0.0", $version) {
+        Wait-Quiet
         # As the README says it. The install.ps1 of 1.0.0 cannot do this, so forth it is the one that was put away.
         if ($to -eq "1.0.0") { & powershell.exe -ExecutionPolicy Bypass -File "$app\install.ps1" -Action Previous | Out-Host }
         else { & powershell.exe -ExecutionPolicy Bypass -File "$app\previous\install.ps1" -Action Previous -InstallDir $app | Out-Host }
@@ -214,10 +224,10 @@ try {
     $encoding = { Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" }
     [void](Wait-For "the encode" $encoding)
     $id = (Get-Svc).ProcessId
-    Is "exit code" (Install-Setup) 10
+    Is "exit code" (Install-Setup -Now) 10
     Is "the service was left alone" (Get-Svc).ProcessId $id
     Is "the encode was running all the time" ([bool](& $encoding)) $true
-    Is "exit code with /YES" (Install-Setup "/YES") 0
+    Is "exit code with /YES" (Install-Setup "/YES" -Now) 0
     # The service of now has its own: it encodes again, and makes the previews after that.
     $left = { @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" | Where-Object { $_.ParentProcessId -ne (Get-Svc).ProcessId }).Count }
     Is "FFmpeg left from the version before" (& $left) 0

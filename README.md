@@ -587,6 +587,8 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an
   administrator:
   `powershell -ExecutionPolicy Bypass -File "C:\Program Files\PlayoutTranscode\install.ps1" -Action Previous`
+  If it says that FFmpeg is working or that the channel may be on air, nothing was
+  changed: wait, or add `-Yes`.
   To undo that after going back to 1.0.0, whose `install.ps1` does not know this:
   the same with `...\PlayoutTranscode\previous\install.ps1` and
   `-InstallDir "C:\Program Files\PlayoutTranscode"` at the end.
