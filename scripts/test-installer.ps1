@@ -354,6 +354,54 @@ try {
     Is "what somebody has given stays" (Get-Open $own) "a.log a.mxf config.toml media_assets.db"
     Is "and the log says so" ([IO.File]::ReadAllText($LogFile) -match "can still read .*config\.toml") $true
     & icacls.exe "$own\config.toml" /remove:g "*S-1-5-32-545" | Out-Null
+    # A clip that is still there from the time when the media were.
+    function Reset-Own([string]$settings) {
+        Remove-Item -LiteralPath $own -Recurse -Force; New-Settings $own
+        [IO.File]::WriteAllText("$own\clip.mxf", "x"); [IO.File]::WriteAllText("$own\clip.mxf.json", "x"); [IO.File]::WriteAllText("$own\config.toml", $settings)
+    }
+    $shut = "a.log a.mxf clip.mxf clip.mxf.json"; $wide = "a.log a.mxf clip.mxf clip.mxf.json media_assets.db"
+    Reset-Own "[paths]`nwatch_folder = `"$($root.Replace('\', '/'))/watch`"`ntarget_folder = '$root\not\there\yet'"; Close-Settings
+    Is "clips beside the settings" (Get-Open $own) $shut
+    # A folder that lets nobody see or change its rights does not keep the rest open.
+    Reset-Own ""; New-Item -ItemType Directory "$own\strange" | Out-Null
+    & icacls.exe "$own\strange" /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)F" | Out-Null
+    $realGet = ${function:Get-Rights}
+    function Get-Rights($path) { if ($path -like "*\strange") { throw [UnauthorizedAccessException] "not allowed" } else { & $realGet $path } }
+    Close-Settings
+    ${function:Get-Rights} = $realGet
+    & icacls.exe "$own\strange" /reset | Out-Null
+    Is "with a strange folder" (Get-Open $own) $shut
+    Is "the log names it" ([IO.File]::ReadAllText($LogFile) -match "strange were left alone") $true
+    # Media in the data folder, written by hand, under every name that it can have.
+    $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($own).ShortPath
+    & cmd.exe /c mklink /J "$root\link" "$own\films" | Out-Null
+    & cmd.exe /c mklink /J "$root\link of all" $own | Out-Null
+    $names = [ordered]@{
+        "a folder in it" = "target_folder = '$own\films'"; "itself" = "target_folder = '$own'"; "around it" = "target_folder = '$env:ProgramData'"
+        "with /" = "target_folder = `"$($own.Replace('\', '/'))/films`""; "with \\" = "target_folder = `"$($own.Replace('\', '\\'))\\films`""
+        "in capitals" = "watch_folder = '$($own.ToUpper())\FILMS'"; "with \\?\" = "watch_folder = '\\?\$own\films'"; "a short name" = "watch_folder = '$short\films'"
+        "a link" = "target_folder = '$root\link'"; "a link of all" = "target_folder = '$root\link of all\new\one'"; "one more folder" = "target_folder = '$root\x'`n[[input_folders]]`npath = '$own\films' # x"
+        "all in one line" = "input_folders = [ { path = '$root\a' }, { `"path`" = '$own\films' } ]"
+    }
+    foreach ($how in $names.Keys) {
+        Reset-Own "[paths]`n# target_folder = 'Q:\of an example'`n$($names[$how])"; Close-Settings
+        Is "media there, $how" (Get-Open $own) $wide
+        Is "the log says why, $how" ([IO.File]::ReadAllText($LogFile) -match "is a folder of the media") $true
+    }
+    foreach ($odd in "target_folder = 'Q:\not here'", "target_folder = 'media'", "target_folder = '''$own\films'''", "target_folder = `"\q`"", "target_folder = '\\localhost\C$'") {
+        Reset-Own "[paths]`n$odd"; Close-Settings
+        Is "not known: $odd" (Get-Open $own) $wide
+    }
+    # Closed by one upgrade, and then somebody puts the media there.
+    Reset-Own ""; Close-Settings
+    Is "closed" (Get-Open $own) $shut
+    [IO.File]::WriteAllText("$own\config.toml", "[paths]`ntarget_folder = '$own\new'"); New-Item -ItemType Directory "$own\new" | Out-Null; [IO.File]::WriteAllText("$own\new\b.mxf", "x")
+    Is "a clip of after that" (Test-Open "$own\new\b.mxf") $false
+    Close-Settings
+    Is "opened again" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json media_assets.db"
+    [IO.File]::WriteAllText("$own\config.toml", "[paths]`ntarget_folder = '$root\x'"); Close-Settings
+    Is "and closed again, with the clips open" (Get-Open $own) "a.log a.mxf b.mxf clip.mxf clip.mxf.json"
+    foreach ($l in "$root\link", "$root\link of all") { [IO.Directory]::Delete($l) }
     # The settings somewhere else than the data.
     $else = Join-Path $root "ρυθμίσεις [1]"; New-Item -ItemType Directory $else | Out-Null
     & icacls.exe $else /grant "*S-1-5-11:(OI)(CI)M" | Out-Null

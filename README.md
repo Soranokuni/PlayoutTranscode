@@ -579,8 +579,9 @@ installer: `installer/PlayoutTranscode.wxs` (MSI) is not built and not supported
   open `config.toml` with a text editor that runs as administrator, and make backups
   the same way. The folders in it (`logs`, `backups`, anything of yours) stay as they
   were, and so does every right that somebody has given by hand. If the data
-  directory is any other than `C:\ProgramData\PlayoutTranscode`, only `config.toml`
-  and its copies are closed. `logs\installer.log` says what was done. After the first
+  directory is any other than `C:\ProgramData\PlayoutTranscode`, or if a media folder
+  is in it (Aether and CasparCG open the clips as an ordinary user), only
+  `config.toml` and its copies are closed. `logs\installer.log` says what was done. After the first
   upgrade that does this, make a new token (`gen-token`) if other people use the PC:
   they could have read the old one.
 - **Back to the version before:** it is kept in `previous\`. In a PowerShell of an

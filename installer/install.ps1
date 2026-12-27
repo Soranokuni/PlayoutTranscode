@@ -214,6 +214,7 @@ function Get-Health {
 # ---- Who can read the settings -------------------------------------------------------------------
 
 $Everybody = '^S-1-(1-0|2-0|5-4|5-11|5-32-545|5-32-546)$|-513$'    # Everyone, Users, whoever has logged on, guests
+$Ours = 'config|\.toml|^media_assets|^toolchain-hashes|^hardware-test|^playout-transcode\.lock$'
 $Sid = [Security.Principal.SecurityIdentifier]
 function Get-Sid($account) {
     if (-not $account -or $account -eq "LocalSystem") { return $Sid::new("S-1-5-18") }
@@ -230,11 +231,12 @@ function Add-Owners($path, $service, $under) {
 }
 # What everybody has from the folder above goes. All the rest that comes from there stays, and so does
 # whatever somebody has given here, to whomever.
-function Close-One($path) {
+function Close-One($path, [switch]$ByItself) {
     $rights = Get-Rights $path
     $from = @(Get-Rules $rights $false)
     $open = @($from | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" })
-    if ($open) {
+    # By itself: also when the folder is closed now. It can be opened again.
+    if ($open -or $ByItself) {
         $rights.SetAccessRuleProtection($true, $false)
         foreach ($rule in $from) { if ($open -notcontains $rule) { $rights.AddAccessRule($rule) } }
         # The names in a folder stay visible, and those of the folders in it.
@@ -243,9 +245,64 @@ function Close-One($path) {
     # Also when nothing changes: it reaches the files that a run which was cut short has not.
     Set-Rights $path $rights
 }
+# Where a folder really is, through links, short names and drives that stand for something else. One that is
+# not there yet is where the folder above it is. Nothing, if Windows does not say.
+function Get-RealPath($path) {
+    if (-not ("PlayoutTranscode.Paths" -as [type])) {
+        Add-Type -Namespace PlayoutTranscode -Name Paths -MemberDefinition '
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, System.Text.StringBuilder path, uint room, uint flags);'
+    }
+    $path = $path.Replace("/", "\") -replace '^\\\\[?.]\\UNC\\', '\\' -replace '^\\\\[?.]\\', ''
+    if ($path -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return }
+    $path = [IO.Path]::GetFullPath($path); $rest = ""
+    while ($path) {
+        $folder = [PlayoutTranscode.Paths]::CreateFileW($path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+        try {
+            if (-not $folder.IsInvalid) {
+                # The volume by its number, because it can have more than one letter. Another PC has none.
+                foreach ($how in 1, 0) {
+                    $real = New-Object Text.StringBuilder 32768
+                    $long = [PlayoutTranscode.Paths]::GetFinalPathNameByHandleW($folder, $real, 32768, $how)
+                    if ($long -gt 0 -and $long -lt 32768) { return $real.ToString().TrimEnd("\") + $rest }
+                }
+                return
+            }
+        } finally { $folder.Dispose() }
+        if (Test-Any $path) { return }
+        $rest = "\" + [IO.Path]::GetFileName($path.TrimEnd("\")) + $rest
+        $path = [IO.Path]::GetDirectoryName($path.TrimEnd("\"))
+    }
+}
+# Aether and CasparCG open the clips as an ordinary user, and no clip may stop opening because of an upgrade.
+# So: is one of the media folders in the data folder, or around it? The page refuses that, a person with a text
+# editor does not. What is not understood here counts as "perhaps".
+function Find-MediaInside($data) {
+    if (-not (Test-Any $script:ConfigPath)) { return }
+    $base = Get-RealPath $data
+    if (-not $base) { return @{ Why = "Windows does not say where $data really is" } }
+    $text = ([IO.File]::ReadAllLines($script:ConfigPath) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $perhaps = $null
+    foreach ($key in [regex]::Matches($text, '(?<![\w-])(watch_folder|target_folder|path)["'']?[ \t]*=[ \t]*')) {
+        $what = $key.Groups[1].Value
+        $value = [regex]::Match($text.Substring($key.Index + $key.Length), '^(?!"""|'''''')(?:"((?:[^"\\\n]|\\.)*)"|''([^''\n]*)'')')
+        if (-not $value.Success) { $perhaps = @{ Why = "$what in the settings is not understood" }; continue }
+        $path = if ($value.Groups[1].Success) { [regex]::Unescape($value.Groups[1].Value) } else { $value.Groups[2].Value }
+        if (-not $path.Trim()) { continue }
+        $real = Get-RealPath $path.Trim()
+        if (-not $real) { $perhaps = @{ Why = "it cannot be seen where $path is" }; continue }
+        if ("$real\".StartsWith("$base\", "OrdinalIgnoreCase") -or "$base\".StartsWith("$real\", "OrdinalIgnoreCase")) { return @{ Inside = $true; Why = "$path is a folder of the media" } }
+        # A share of this PC under its name in the network can be any folder of it.
+        if ($real -match '^\\\\\?\\UNC\\([^\\]+)') {
+            $there = @([Net.Dns]::GetHostAddresses($Matches[1])); $here = @([Net.Dns]::GetHostAddresses($env:COMPUTERNAME))
+            if ($there | Where-Object { [Net.IPAddress]::IsLoopback($_) -or $here -contains $_ }) { $perhaps = @{ Why = "$path is a share of this PC" } }
+        }
+    }
+    $perhaps
+}
 # The folder, and not the file: what is saved, copied or put back there later is closed like the rest.
-# Only our own one. In a folder of somebody else, or beside the program, only the settings are closed.
-# Nothing in here stops an upgrade.
+# Only our own one, and only if no media are in it. In a folder of somebody else, or beside the program, only
+# the settings are closed. Nothing in here stops an upgrade.
 function Close-Settings {
     try {
         $now = Get-Svc
@@ -253,26 +310,43 @@ function Close-Settings {
         $data = Get-Item -LiteralPath $script:DataDir -Force
         $link = [IO.FileAttributes]::ReparsePoint
         $own = $data.FullName.TrimEnd("\") -eq (Join-Path $env:ProgramData $ServiceName) -and -not ($data.Attributes -band $link)
-        if ($own) {
+        $media = if ($own) { try { Find-MediaInside $data.FullName } catch { @{ Why = "the settings are not understood ($($_.Exception.Message))" } } }
+        $whole = $own -and -not $media
+        if ($whole) {
             Add-Owners $data.FullName $service "ContainerInherit, ObjectInherit"
-            # The folders in it stay as they were, with the logs and whatever a person keeps there.
+            # The folders in it stay as they were, with the logs and whatever a person keeps there. So does a file
+            # that is not ours: it can be a clip of the time when the media were here.
             $open = @(Get-Rules (Get-Rights $data.FullName) $false | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.InheritanceFlags })
             if ($open) {
-                foreach ($dir in Get-ChildItem -LiteralPath $data.FullName -Directory -Force | Where-Object { -not ($_.Attributes -band $link) }) {
-                    $rights = Get-Rights $dir.FullName
-                    if ($rights.AreAccessRulesProtected) { continue }
-                    foreach ($rule in $open) { $rights.AddAccessRule($rule) }
-                    Set-Rights $dir.FullName $rights
+                foreach ($item in Get-ChildItem -LiteralPath $data.FullName -Force | Where-Object { -not ($_.Attributes -band $link) -and ($_.PSIsContainer -or $_.Name -notmatch $Ours) }) {
+                    # One that lets nobody change its rights keeps them also when the folder closes.
+                    try {
+                        $rights = Get-Rights $item.FullName
+                        foreach ($rule in @(Get-Rules $rights $false | Where-Object { $_.IdentityReference.Value -match $Everybody })) { $rights.AddAccessRule($rule) }
+                        Set-Rights $item.FullName $rights
+                    } catch { Log "The rights of $($item.FullName) were left alone: $($_.Exception.Message)" }
                 }
             }
             Close-One $data.FullName
         }
         $folder = [IO.Path]::GetDirectoryName($script:ConfigPath)
-        if (-not $own -or $folder.TrimEnd("\") -ne $data.FullName.TrimEnd("\")) {
+        if (-not $whole -or $folder.TrimEnd("\") -ne $data.FullName.TrimEnd("\")) {
             $files = @($script:ConfigPath, [IO.Path]::ChangeExtension($script:ConfigPath, "toml.tmp") | Where-Object { Test-Any $_ })
             $files += @(Get-ChildItem -LiteralPath $folder -File -Force -Filter "config.*.bak.toml" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-            foreach ($file in $files) { Add-Owners $file $service "None"; Close-One $file }
-            if ($files) { Log "$folder is not a folder of the service alone, so only the settings in it were closed. A config.toml that somebody puts there from a copy is open again, until this runs again." }
+            foreach ($file in $files) { Add-Owners $file $service "None"; Close-One $file -ByItself }
+            $why = if ($media) { $media.Why } else { "$folder is not a folder of the service alone" }
+            if ($files) { Log "Only the settings were closed, and not $folder with everything in it: $why. A config.toml that somebody puts there from a copy is open again, until this runs again." }
+        }
+        # Media that came after an earlier upgrade had closed it, by hand.
+        if ($media.Inside) {
+            $rights = Get-Rights $data.FullName
+            $names = @(Get-Rules $rights $true | Where-Object { $_.IdentityReference.Value -eq "S-1-5-32-545" -and $_.InheritanceFlags -eq "ContainerInherit" })
+            if ($rights.AreAccessRulesProtected -and $names) {
+                foreach ($rule in $names) { $rights.RemoveAccessRuleSpecific($rule) }
+                $rights.SetAccessRuleProtection($false, $false)
+                Set-Rights $data.FullName $rights
+                Log "$($data.FullName) is open again for everybody, because the media are in it."
+            }
         }
         if (Test-Any $script:ConfigPath) {
             $still = @((Get-Rights $script:ConfigPath).GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -match $Everybody -and $_.AccessControlType -eq "Allow" -and ($_.FileSystemRights -band 1) })

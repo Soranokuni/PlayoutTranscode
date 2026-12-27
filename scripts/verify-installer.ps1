@@ -67,6 +67,13 @@ function Start-AsUser($exe, $with) {
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$exe of the user does not end" }
     @{ Code = $p.ExitCode; Out = @([IO.File]::ReadAllLines("$env:TEMP\user.out") | Where-Object { $_ }); Err = [IO.File]::ReadAllText("$env:TEMP\user.err") }
 }
+# Clips, sidecars, the note of the registry, whatever there is: Aether and CasparCG open them as an ordinary user.
+function Assert-OnAir($folder) {
+    $files = @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object { $_.FullName })
+    Is "clips, sidecars and the note of the registry are there" (($files -match "\.(mxf|mov|mp4)$").Count -gt 0 -and ($files -match "\.json$").Count -gt 0 -and ($files -match "playouttranscode-registry").Count -gt 0) $true
+    $can = Get-Readable $files
+    Is "an ordinary user reads all $($files.Count) of $folder" $(if ($can -match "(^|, )(no|lost) ") { $can } else { "yes" }) "yes"
+}
 # The settings with all that stands beside them, and that the service still writes everything.
 function Assert-Closed {
     $log = (Get-ChildItem -LiteralPath "$data\logs" -Filter "*.log*" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
@@ -74,6 +81,7 @@ function Assert-Closed {
     Is "an ordinary user reads" (Get-Readable "$data\config.toml", "$data\config.toml.tmp", "$data\media_assets.db", "$data\logs\installer.log", $log) "no config.toml, no config.toml.tmp, no media_assets.db, yes installer.log, yes $(Split-Path $log -Leaf)"
     Remove-Item -LiteralPath "$data\config.toml.tmp"
     Is "and sees the names" ((Start-AsUser "cmd.exe" "/c dir /b `"$data`"").Out -contains "config.toml") $true
+    Assert-OnAir "$media\target"
     Assert-Writes
 }
 # Settings, their copies, the database. The film and the file end as they were.
@@ -213,6 +221,24 @@ try {
     $held = [IO.File]::Open("$app\web-ui\dist\index.html", "Open", "Read", "Read")
     Is "exit code" (Install-Setup) 21
     $held.Dispose()
+    Assert-New
+    Assert-Closed
+
+    Case "media in the data folder, which the page refuses and a text editor does not"
+    $r = try { [void](Invoke-RestMethod "$api/api/config" -Method Put -ContentType "application/json" -Headers @{ "x-confirm-destructive" = "yes" } -Body (@{ paths = @{ target_folder = "$data\films" } } | ConvertTo-Json) -UseBasicParsing); "taken" } catch { [int]$_.Exception.Response.StatusCode }
+    Is "the page refuses it" ($r -in 400, 422) $true
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    Is "the folder is in the settings" $text.Contains("$media\target") $true
+    Copy-Item -LiteralPath "$media\target" "$data\films" -Recurse -Force
+    [IO.File]::WriteAllText("$data\config.toml", $text.Replace("$media\target", "$data\films"))
+    Is "exit code" (Install-Setup) 0
+    Is "the service" (Invoke-RestMethod "$api/api/health" -UseBasicParsing).version $version
+    [IO.File]::WriteAllText("$data\films\of after the upgrade.mxf", "x")
+    Assert-OnAir "$data\films"
+    Is "an ordinary user reads" (Get-Readable "$data\config.toml") "no config.toml"
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    Remove-Item -LiteralPath "$data\films" -Recurse -Force
+    Is "exit code" (Install-Setup) 0
     Assert-New
     Assert-Closed
 

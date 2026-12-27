@@ -985,7 +985,7 @@ audio_policy = { mode = 'ebu_r128', x.y = 1, true_peak_dbtp = -2.0 } # loud
         #[cfg(windows)]
         icacls(&path, &["/inheritance:r"]);
         #[cfg(unix)]
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
         // Root reads everything.
         if fs::read(&path).is_err() {
             let why = AppConfig::load(path.to_str()).unwrap_err();
