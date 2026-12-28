@@ -138,6 +138,9 @@ written from this list.
   Windows Firewall of this PC, as an inbound rule for TCP 4354, or the number it was given: a service has no screen to
   ask on, and the installer makes no rule. A browser warns about the certificate the first time, because no company has signed it: compare the
   fingerprint with the one on the page.
+- **Pairing.** A code of twelve letters gives an Aether its key. It holds for five minutes and for one Aether; for the
+  next one, make another. If Aether says that this is not the service that showed the code, stop: something between the
+  two computers answers in its place, or the code is of another service.
 - **After the service gets another account**, for example for a NAS, run the installer once more. It gives the new
   account the settings and the key of the encrypted port. No new certificate and no new pairing is needed.
 - **After restoring an old copy of the database**, open the list of keys. A key that was taken back after that copy was

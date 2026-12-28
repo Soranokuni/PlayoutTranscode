@@ -1,13 +1,14 @@
 //! Who may come in from another computer, end to end: the keys and their roles.
 
 mod common;
+#[path = "common/log.rs"]
+mod log;
 
 use common::{deps_for, insert_ready_asset, spawn_test_server_with, TestServer, TestServerOptions};
 use playout_transcode::config::AppConfig;
 use playout_transcode::{db, server};
 use reqwest::{Method, Response};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -263,10 +264,10 @@ async fn the_token_opens_also_when_the_keys_cannot_be_read() {
 async fn keys_are_made_and_taken_back_whole_when_the_client_leaves() {
     let s = with_token().await;
     let addr = s.addr;
-    let send = |request: String| async move {
+    let send = |request: String, stays: Duration| async move {
         let mut wire = tokio::net::TcpStream::connect(addr).await.unwrap();
         wire.write_all(request.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_micros(300)).await;
+        tokio::time::sleep(stays).await;
     };
     let head = format!("Host: 127.0.0.1:{}\r\nX-Api-Token: {TOKEN}\r\nX-Confirm-Destructive: yes\r\n", s.port);
     let body = json!({ "name": "a", "role": "read" }).to_string();
@@ -287,15 +288,26 @@ async fn keys_are_made_and_taken_back_whole_when_the_client_leaves() {
             assert!(started.elapsed() < LONG, "{memory} and {rows}");
         }
     };
-    for _ in 0..20 {
-        send(make.clone()).await;
+    // How long it takes to get as far as the keys is for the computer to say:
+    // each round stays longer, until one did.
+    let (mut stays, mut made) = (Duration::from_micros(300), 0);
+    while made == 0 {
+        assert!(stays < LONG, "none got as far");
+        for _ in 0..20 {
+            send(make.clone(), stays).await;
+        }
+        made = same().await;
+        stays *= 2;
     }
-    let made = same().await;
-    assert!(made > 0, "none got as far");
-    for key in shown().await {
-        send(format!("DELETE /api/v2/keys/{} HTTP/1.1\r\n{head}\r\n", key["id"].as_str().unwrap())).await;
+    let (mut stays, mut left) = (Duration::from_micros(300), made);
+    while left == made {
+        assert!(stays < LONG, "none got as far");
+        for key in shown().await {
+            send(format!("DELETE /api/v2/keys/{} HTTP/1.1\r\n{head}\r\n", key["id"].as_str().unwrap()), stays).await;
+        }
+        left = same().await;
+        stays *= 2;
     }
-    assert!(same().await < made, "none got as far");
 }
 
 #[tokio::test]
@@ -497,30 +509,9 @@ fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn log() -> &'static parking_lot::Mutex<Vec<u8>> {
-    static LOG: parking_lot::Mutex<Vec<u8>> = parking_lot::Mutex::new(Vec::new());
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    struct Sink;
-    impl Write for Sink {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            LOG.lock().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    ONCE.call_once(|| {
-        // The client of these tests is in this process too, and is not ours.
-        let filter = tracing_subscriber::EnvFilter::new("trace,reqwest=off,hyper_util=off");
-        tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(|| Sink).init();
-    });
-    &LOG
-}
-
 #[tokio::test]
 async fn the_log_names_a_key_and_never_shows_it() {
-    let log = log();
+    let log = log::log();
     let s = with_token().await;
     let name = format!("n-{}", uuid::Uuid::new_v4());
     let (id, key) = new_key(&s, &name, "aether").await;

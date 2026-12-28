@@ -211,7 +211,7 @@ under `/api/v2`. No route takes a path.
 
 | Route | What |
 |---|---|
-| `POST /ingest` | `{ "filename", "size_bytes", "content_type"?, "folder"?, "source"?, "sha256"? }` → 201 `{ "upload_id", "offset": 0, "size_bytes", "state": "receiving", "expires_at" }`. 400 `bad_filename`, `empty_file`; 413 `too_large` (`max_bytes`); 415 `extension_not_accepted`; 422 `bad_content_type`, `bad_folder`, `bad_source`, `bad_sha256`; 429 `too_many_uploads`: four others moved in the last 10 minutes; 503 `watch_folder_unavailable`; 507 `not_enough_space` (`needed_bytes`, `free_bytes`) |
+| `POST /ingest` | `{ "filename", "size_bytes", "content_type"?, "folder"?, "source"?, "sha256"? }` → 201 `{ "upload_id", "offset": 0, "size_bytes", "state": "receiving", "expires_at", "expires_in_secs" }`. 400 `bad_filename`, `empty_file`; 413 `too_large` (`max_bytes`); 415 `extension_not_accepted`; 422 `bad_content_type`, `bad_folder`, `bad_source`, `bad_sha256`; 429 `too_many_uploads`: four others moved in the last 10 minutes; 503 `watch_folder_unavailable`; 507 `not_enough_space` (`needed_bytes`, `free_bytes`) |
 | `PUT /ingest/{upload_id}?offset=N` | The body is the bytes from N on, as many as the client likes, streamed. 200 `{ "offset", "size_bytes", "state" }`: `receiving` while bytes are missing, `accepted` when the file is whole, has a picture, and is in the watch folder. 400 `more_than_announced` (none of that body is kept), `connection_lost`; 408 `nothing_sent` after 30 s of silence; 409 `offset_mismatch` (`offset` is the right one), `upload_busy` (`state`), `already_accepted`, `name_taken`; 422 `not_media`, `checksum_mismatch` (the upload is gone); 429 `too_many_uploads`, at most 4 send at once; 503 `check_unavailable`, `watch_folder_unavailable` and 500 `database_error`: try again later; 507 `not_enough_space` (what arrived stays); 404 `upload_not_found` |
 | `GET /ingest/{upload_id}` | `{ "offset", "size_bytes", "state", "job_id"?, "asset_uuid"? }`. 404 `upload_not_found`; 503 `watch_folder_unavailable`: the folder does not answer, which says nothing about the upload |
 | `DELETE /ingest/{upload_id}` | 200, and what arrived is gone. 409 `already_accepted`: cancel the job instead; 409 `upload_busy` while a `PUT` is open or the file is being checked: try again; 404 and 503 as for `GET` |
@@ -283,11 +283,11 @@ A `<video>` cannot send the token, and the token must not be in an address. So i
 
 | Route | What |
 |---|---|
-| `POST /api/v2/assets/{uuid}/play` | With the token, as every change. 201 `{ "url": "/api/v2/play/<ticket>", "expires_at" }`. 404; 409 `file_missing`: there is no file, or it is not inside the target folder |
+| `POST /api/v2/assets/{uuid}/play` | With the token, as every change. 201 `{ "url": "/api/v2/play/<ticket>", "expires_at", "expires_in_secs" }`. 404; 409 `file_missing`: there is no file, or it is not inside the target folder |
 | `GET`, `HEAD /api/v2/play/<ticket>` | Without the token. 200, or 206 for one range (`a-b`, `a-`, `-n`); several ranges get the whole file; 416. 404 `ticket_not_found`: unknown, expired, or the asset is purged. 429 `too_many_failed_attempts` after 30 wrong tickets from one address in a minute, which the right one passes and which has nothing to do with wrong tokens. 503 `too_many_players`. The last two with `Retry-After` |
 
 - A ticket is for one asset and for reading. It ends 10 minutes after its last use and at most 4 hours after it was
-  given; `expires_at` is the first of these if it is never used. It also ends with a restart of the service, which is
+  given; `expires_at` is the first of these if it is never used, and `expires_in_secs` the same for a client whose clock is another. It also ends with a restart of the service, which is
   also when another `api_token` begins to hold, and when 32 newer or more recently used ones exist. The page then asks for a new one.
 - An open response that nobody reads, as of a `<video>` that is paused, ends with its ticket too.
 - An asset in the recycle bin plays. A file that plays can be renamed, binned and purged. When the last asset of a
@@ -532,6 +532,58 @@ POST /api/v2/tls/new-certificate   with X-Confirm-Destructive: yes → 200, the 
   service can open it. It is in no backup: on a new disk the clients pair again. After a change of that account it is
   `certificate_unreadable` until the installer has run once more, which gives the new account its right to the file. The
   fingerprint stays the same.
+
+## 6o. Pairing (4.0.0, additive)
+
+How an Aether gets its key (§6m, role `aether`) without anybody copying it. The page shows a code, somebody types it
+into Aether, and nothing secret is ever sent.
+
+```
+POST   /api/v2/pairing   (admin) → 201 { "code": "XXXX-XXXX-XXXX", "expires_in_secs": 300, "port", "fingerprint": string|null }
+GET    /api/v2/pairing   (admin) → { "open": bool, "expires_in_secs", "last": null|"paired"|"expired"|"too_many_attempts"|"cancelled", "key_id": string|null }
+DELETE /api/v2/pairing   (admin) → 200 { "success": true }
+POST   /api/v2/pair      (no key) { "proof": "<64 hex digits>", "name" } → 201 { "key", "key_id", "role": "aether", "registry_id", "fingerprint": string|null }
+```
+
+- **The code** holds for 5 minutes, which only the service counts, and for one pairing. A new one ends the one before,
+  and so does a restart. Its letters are `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, five bits each, the highest first. The last
+  eight are the secret `S`, 5 bytes. The first four are the check: the first 20 bits of
+  `HMAC-SHA256(S, "aether-pair-check-v1" 00 F)`. `00` is one zero byte, and `F` the 32 bytes of the fingerprint (§6n).
+- **What a client does**, in this order:
+  1. It opens a TLS connection, keeps the fingerprint of the certificate it sees, and sends nothing.
+  2. It computes the check with that. If it differs from the first four letters, this is not the service that showed
+     the code: stop.
+  3. It sends `proof` = `HMAC-SHA256(S, "aether-pair-proof-v1" 00 F)` over that same certificate, with `X-Aether-Client`.
+     Never the code or a part of it.
+  4. From then on it accepts only the fingerprint it saw. If the one in the answer is another, stop, and forget the key.
+- **On the same computer**, over the plain port at a loopback address, `F` is 32 zero bytes and there is no check. Never
+  as a way out when TLS fails: over TLS such a proof is refused.
+- 403 `code_not_accepted`: wrong, over, used, or there is none. 403 `tls_required`: over the plain port from another
+  computer. 403 `client_header_required`. 422 `bad_name`. 409 `too_many_keys`, also from `POST /pairing`; the code holds
+  on. 429 `too_many_attempts`: 5 wrong ones came from this address (in IPv6, this /64). After 20 from everywhere the
+  code is over. This count has nothing to do with wrong tokens.
+- `pair` is accepted under any `Host` over the encrypted port.
+- `open: false` with `last: null` means that there was no code since the start, or that its key is being made just now.
+  A `DELETE` in that moment ends the code, but not a key that is made: then `last` is `paired`.
+- When the answer is lost on the way, a key that was never used stays in the list. Take it back and pair again.
+- To test a client: `S` = `0123456789`, all bytes of `F` = `ab`: code `TGPG-04HM-ASW9`, proof
+  `011579a8a879636ddff97afa9903a79631bcedb11889726a241a3fa818740638`. All bytes of `F` zero: code `WX1T-04HM-ASW9`, proof
+  `b5398ce8bae0b77746d340c47361949f7af47e4197abc5634bda004eee60fd98`.
+
+## 6p. The same folder from another computer (4.0.0, additive)
+
+`GET /api/v2/media-root` tells which marker the folder has. A copy of the folder has the same one. This tells the two
+apart, by whatever path the other computer sees the folder:
+
+`POST /api/v2/media-root/check` (`aether`) → 200 `{ "file", "content", "expires_in_secs": 60 }`
+
+- The service writes `file` into the target folder, with `content` in it, and removes it after a minute. Who reads the same
+  through its own path is at the same folder. Reading is all it takes.
+- Not found does not always mean another folder: a share can show a new file late. It means "not confirmed", and is
+  worth another try.
+- 503 `target_folder_unavailable`: the folder is not there, is not this registry's, or cannot be written. 429
+  `too_many_checks`: four are being written now, or 32 lie there. A minute later there is room,
+  unless the four hang on a share that does not answer: then it lasts until Windows gives up on that share.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

@@ -201,12 +201,25 @@ writes to the whole LAN.
 |---|---|
 | `GET /api/health` | Your 5 s liveness poll must work before configuration |
 | `GET /api/v2/health` | same |
+| `POST /api/v2/pair` | It gives the key: the code that somebody typed opens it |
 
 ### Or a key of its own (4.0.0)
 
 `X-Api-Token` also takes a key (`ak_…`) that an operator made for this one Aether, with the role `aether`. It does all
 that this document describes. Nothing changes in the client. It can be taken back alone, and then every call gets the
 401 of a wrong token. `GET /api/v2/session` says which role a key has. See `V2-0-CONTRACT.md` §6m.
+
+### From another computer: pairing (4.0.0)
+
+The operator opens the encrypted port (`V2-0-CONTRACT.md` §6n), the page shows a code, and somebody types it into Aether.
+Aether then has a key of its own, and knows the service by the fingerprint of its certificate. The steps, and numbers
+to test them with, are in §6o. Three things matter most:
+
+- Compare the fingerprint of the connection, not a name, an address or a date.
+- Send nothing before the first four letters of the code fit that fingerprint, and never send the code.
+- Whether Aether sees the media folder of this service is a question of its own: `POST /api/v2/media-root/check`, §6p.
+
+Without any of this Aether works on the same computer as before.
 
 ### Refusals that are not about the token
 

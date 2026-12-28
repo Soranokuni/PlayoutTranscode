@@ -187,6 +187,8 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `GET` / `PUT /api/v2/notifications`: What the service tells the operator, and where. `POST /api/v2/notifications/test` sends a test message.
 - `GET` / `PUT /api/v2/tls`: The encrypted port. `POST /api/v2/tls/new-certificate` makes another certificate.
 - `GET` / `POST /api/v2/keys`, `DELETE /api/v2/keys/{id}`: Keys with a role. `GET /api/v2/session`: whose request this is.
+- `POST` / `GET` / `DELETE /api/v2/pairing`, `POST /api/v2/pair`: A code that gives an Aether its key.
+- `POST /api/v2/media-root/check`: Whether another computer sees this very folder.
 - `GET /api/diagnostics`: Export diagnostic package for troubleshooting.
 - `GET /api/v2/media-root`: This registry's identity and media root (`registry_id`, `target_folder`, `host`, `layout`, `marker_file`, `claimed`), so PlayOut can check that the folder it and CasparCG see carries this registry's `.playouttranscode-registry.json` marker. Token-protected.
 - `GET /api/db/overview`: Embedded database viewer and table row counts.

@@ -269,7 +269,7 @@ pub fn gen_api_token() -> String {
     out
 }
 
-fn os_random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn os_random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     #[cfg(windows)]
     {

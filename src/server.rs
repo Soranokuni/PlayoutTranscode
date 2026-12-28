@@ -51,6 +51,8 @@ pub struct ServerState {
     pub(crate) keys: crate::keys::Keys,
     auth: Arc<Auth>,
     pub(crate) tls: Arc<crate::tls::Door>,
+    pub(crate) pairing: Arc<crate::pairing::Pairing>,
+    pub(crate) folder_checks: Arc<crate::folder_check::FolderChecks>,
     pub(crate) data_dir: Arc<std::path::PathBuf>,
 }
 
@@ -218,6 +220,8 @@ fn build(port: u16, bind_address: &str, deps: ServerDeps) -> (ServerState, Route
         keys,
         auth,
         tls: Arc::default(),
+        pairing: Arc::default(),
+        folder_checks: Arc::default(),
         data_dir: Arc::new(data_dir),
     };
     if state.auth.token.is_empty() {
@@ -353,10 +357,18 @@ pub(crate) fn router_for(state: &ServerState, port: u16, bind_address: &str) -> 
         .route("/session", get(crate::keys::get_session))
         .route("/tls", get(crate::tls::get_tls).put(crate::tls::put_tls))
         .route("/tls/new-certificate", post(crate::tls::post_new_certificate))
+        .route(
+            "/pairing",
+            get(crate::pairing::get_pairing)
+                .post(crate::pairing::post_pairing)
+                .delete(crate::pairing::delete_pairing),
+        )
+        .route("/pair", post(crate::pairing::post_pair))
         .route("/in-use", get(crate::in_use::get_in_use).put(crate::in_use::put_in_use))
         .route("/in-use/check", post(crate::in_use::post_check))
         .route("/metrics", get(get_metrics_v2))
         .route("/media-root", get(get_media_root_v2))
+        .route("/media-root/check", post(crate::folder_check::post_check))
         .route("/host-hint", get(get_host_hint).put(put_host_hint))
         .route("/host-hint/release", post(post_release_host_hint))
         .route("/previews/start", post(post_start_previews))
@@ -1158,6 +1170,11 @@ fn is_auth_exempt(path: &str) -> bool {
     matches!(path, "/api/health" | "/api/v2/health")
 }
 
+/// Opened by the code that a person typed, which `pairing.rs` checks.
+fn is_pair(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && path == "/api/v2/pair"
+}
+
 /// Opened by the ticket in its path, which `play.rs` checks.
 fn is_player(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
@@ -1342,7 +1359,7 @@ async fn require_token(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    if !path.starts_with("/api/") || is_auth_exempt(path) || is_player(req.method(), path) {
+    if !path.starts_with("/api/") || is_auth_exempt(path) || is_player(req.method(), path) || is_pair(req.method(), path) {
         return next.run(req).await;
     }
 
@@ -1492,6 +1509,10 @@ fn build_cors(origins: &[String]) -> CorsLayer {
 /// Header our own browser client puts on every request.
 const CLIENT_HEADER: &str = "x-aether-client";
 
+pub(crate) fn is_named_client(headers: &axum::http::HeaderMap) -> bool {
+    headers.get(CLIENT_HEADER).is_some_and(|v| !v.as_bytes().trim_ascii().is_empty())
+}
+
 /// Refuse a change that a browser sent on behalf of some other page (PLAN §4.3).
 ///
 /// With no token set, any page the operator has open could POST to loopback: a
@@ -1511,9 +1532,7 @@ async fn require_client_header(
     let read_only = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let from_browser =
         headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site");
-    let named = headers
-        .get(CLIENT_HEADER)
-        .is_some_and(|v| !v.as_bytes().trim_ascii().is_empty());
+    let named = is_named_client(headers);
     if read_only || !from_browser || named {
         return next.run(req).await;
     }
@@ -1697,8 +1716,10 @@ async fn host_guard(
     let mut accepted = host.is_empty() || rules.accepts(&host);
     // A page of somebody else has no key. So over the encrypted port one that
     // holds is enough, by whatever name a domain has for this computer.
+    // Whoever pairs has none yet, and has to show the header that such a page
+    // cannot send.
     if !accepted && req.extensions().get::<crate::tls::Encrypted>().is_some() {
-        accepted = auth.holds(shown_by(&req)).await;
+        accepted = is_pair(req.method(), req.uri().path()) || auth.holds(shown_by(&req)).await;
     }
     if !accepted {
         tracing::warn!(
@@ -3406,6 +3427,7 @@ async fn post_ingest(
     let body = serde_json::json!({
         "upload_id": id, "offset": at.offset, "size_bytes": at.size_bytes,
         "state": at.state, "expires_at": expires.to_rfc3339(),
+        "expires_in_secs": crate::upload::ABANDONED_AFTER.as_secs(),
     });
     Ok((StatusCode::CREATED, Json(body)).into_response())
 }
