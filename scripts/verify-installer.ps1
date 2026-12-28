@@ -316,12 +316,17 @@ try {
     Case "while an encode is running"
     $began = Get-Date
     New-Film "long" 120 "1920x1080"
-    $encoding = { Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" }
-    [void](Wait-For "the encode" $encoding)
-    $id = (Get-Svc).ProcessId
+    $job = { $all = Invoke-RestMethod "$api/api/jobs" -UseBasicParsing; $all | Where-Object { $_.input_path -like "*\long.mp4" } }
+    # One FFmpeg measures before the one that encodes, and in between there is none. So it is the
+    # long one that counts, and it must be the same process afterwards: one that was started again is not.
+    $encoder = { (Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" | Where-Object { $_.CommandLine -match "libx264" }).ProcessId }
+    [void](Wait-For "the encode" { $j = & $job; $j.phase -eq "encoding" -and $j.current_frame -gt 0 -and (& $encoder) })
+    $try = { $j = & $job; "$($j.id) $($j.state) $($j.phase), attempt $($j.attempt)" }
+    $id = (Get-Svc).ProcessId; $was = & $try; $process = & $encoder
     Is "exit code" (Install-Setup -Now) 10
     Is "the service was left alone" (Get-Svc).ProcessId $id
-    Is "the encode was running all the time" ([bool](& $encoding)) $true
+    Is "the encode was running all the time" (& $encoder) $process
+    Is "and its job is the same" (& $try) $was
     Is "exit code with /YES" (Install-Setup "/YES" -Now) 0
     # The service of now has its own: it encodes again, and makes the previews after that.
     $left = { @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" | Where-Object { $_.ParentProcessId -ne (Get-Svc).ProcessId }).Count }
