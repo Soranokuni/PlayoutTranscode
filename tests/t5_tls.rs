@@ -351,6 +351,57 @@ async fn a_port_that_is_taken_harms_nothing_and_is_tried_again() {
     assert_eq!(ask(([127, 0, 0, 1], port).into(), "GET", "/api/health", &[], "").await.0, 200);
 }
 
+/// It is tried again every 30 s, for as long as it takes.
+#[tokio::test]
+async fn what_is_wrong_is_in_the_log_once_and_not_at_every_try() {
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(line);
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    // With only the one below, a test on another thread that comes to a line first
+    // decides for all of them that nobody reads it.
+    let nobody = tracing_subscriber::fmt().with_writer(std::io::sink).finish();
+    let _ = tracing::subscriber::set_global_default(nobody);
+    // Of this thread, which is the one that the service has here.
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let _here = tracing::subscriber::set_default(subscriber);
+    let lines = || {
+        let all = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        all.lines().filter(|l| l.contains("ERROR")).map(String::from).collect::<Vec<_>>()
+    };
+
+    let s = with_token().await;
+    // Something that cannot be read as a file.
+    std::fs::create_dir_all(identity(&s)).unwrap();
+    let body = json!({ "enabled": true, "port": free_port().await, "bind_address": "127.0.0.1" });
+    let (_, is) = plain(&s, Method::PUT, "/api/v2/tls", Some(body)).await;
+    assert_eq!(is["error"], "certificate_unreadable");
+    for _ in 0..3 {
+        later(Duration::from_secs(31)).await;
+        assert_eq!(state(&s).await.0, "failed");
+    }
+    assert_eq!(lines().len(), 1, "{:#?}", lines());
+    assert!(lines()[0].contains("certificate_unreadable: "), "and why: {:?}", lines());
+
+    // It was tried in the meantime, so now it opens by itself.
+    std::fs::remove_dir(identity(&s)).unwrap();
+    later(Duration::from_secs(31)).await;
+    let started = std::time::Instant::now();
+    while state(&s).await.0 != "on" {
+        assert!(started.elapsed() < LONG);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn an_address_that_is_not_here_yet_is_said_so() {
     let s = with_token().await;
