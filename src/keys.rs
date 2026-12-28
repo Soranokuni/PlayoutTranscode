@@ -65,6 +65,9 @@ const ROUTES: &[(&str, &str, Role)] = {
         ("GET", "/session", Read),
         ("GET PUT", "/tls", Admin),
         ("POST", "/tls/new-certificate", Admin),
+        ("GET POST DELETE", "/pairing", Admin),
+        // Asks for no key: the code that a person typed is one.
+        ("POST", "/pair", Read),
         ("GET", "/events", Read),
         // Folders and settings. The token and the passwords are not in it.
         ("GET", "/config", Read),
@@ -76,6 +79,7 @@ const ROUTES: &[(&str, &str, Role)] = {
         ("GET", "/overview", Read),
         ("GET", "/watchfolder", Read),
         ("GET", "/media-root", Read),
+        ("POST", "/media-root/check", Aether),
         ("GET", "/service/status", Read),
         ("POST", "/service/start", Admin),
         ("POST", "/service/stop", Admin),
@@ -323,6 +327,11 @@ impl Keys {
             });
         }
         Ok(Some(key))
+    }
+
+    pub async fn is_full(&self, pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+        self.load(pool).await?;
+        Ok(self.0.all.read().len() >= MAX_KEYS)
     }
 
     /// Make a key. The second value is the key itself, which is nowhere else.

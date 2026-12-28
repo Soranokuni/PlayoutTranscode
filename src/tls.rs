@@ -206,6 +206,10 @@ impl Door {
         let _ = tokio::time::timeout(Duration::from_secs(10), is.wait_for(|(n, _)| *n >= order)).await;
     }
 
+    pub fn is_open(&self) -> bool {
+        self.is.borrow().1 == Now::On
+    }
+
     /// The service closes.
     pub fn close(&self) {
         self.closing.send_replace(true);
@@ -546,7 +550,7 @@ pub(crate) async fn put_tls(
         let detail = AuditDetail::new("/api/v2/tls", format!("before={} after={}", json!(old), json!(wanted)));
         // When nothing is different this says "try again now", and what is open
         // stays as it is.
-        let again = wanted != old || state.tls.is.borrow().1 != Now::On;
+        let again = wanted != old || !state.tls.is_open();
         // Another change may have asked for the same, and not be done yet.
         let order = match again {
             true => state.tls.order(&state, wanted),

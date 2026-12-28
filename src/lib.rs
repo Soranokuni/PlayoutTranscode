@@ -43,6 +43,8 @@ pub mod server;
 pub mod service_handle;
 pub mod subtitles;
 pub mod tls;
+pub mod pairing;
+pub mod folder_check;
 pub mod upload;
 pub mod watcher;
 

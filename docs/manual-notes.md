@@ -137,6 +137,9 @@ written from this list.
   and closes without a restart, so nothing that is being encoded stops. Windows may ask once whether to let it through
   the firewall. A browser warns about the certificate the first time, because no company has signed it: compare the
   fingerprint with the one on the page.
+- **Pairing.** A code of twelve letters gives an Aether its key. It holds for five minutes and for one Aether; for the
+  next one, make another. If Aether says that this is not the service that showed the code, stop: something between the
+  two computers answers in its place, or the code is of another service.
 - **After restoring an old copy of the database**, open the list of keys. A key that was taken back after that copy was
   made works again, and has to be taken back once more. If the copy is from before the encrypted port was first opened,
   the port says `certificate_changed`: make a new certificate, and pair again.

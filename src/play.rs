@@ -345,6 +345,8 @@ pub(crate) async fn post_play(
     let body = serde_json::json!({
         "url": format!("{ROUTE}{ticket}"),
         "expires_at": (chrono::Utc::now() + IDLE).to_rfc3339(),
+        // The clocks of two computers differ.
+        "expires_in_secs": IDLE.as_secs(),
     });
     (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
