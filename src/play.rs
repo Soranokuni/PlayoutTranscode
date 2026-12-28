@@ -11,6 +11,7 @@
 
 use crate::air_guard::{AirGuard, Mode};
 use crate::db;
+use crate::keys::{Caller, Key};
 use crate::previews::Reading;
 use crate::server::{AssetId, FailedAttempts, ServerState};
 use axum::body::{Body, Bytes};
@@ -68,6 +69,8 @@ struct Ticket {
     asset: String,
     /// Hash of the API token it was given under. Another token ends it.
     token: Hash,
+    /// The key it was given under, if it was one. Without it, no ticket.
+    key: Option<Arc<Key>>,
     created: Instant,
     /// Moves with every piece that is sent, for the expiry.
     used: Instant,
@@ -87,6 +90,9 @@ impl Ticket {
 
     /// How long it still lasts if nobody uses it.
     fn left(&self, now: Instant) -> Duration {
+        if self.key.as_ref().is_some_and(|key| key.is_over()) {
+            return Duration::ZERO;
+        }
         let idle = self.idle.saturating_sub(now.saturating_duration_since(self.used));
         idle.min(LONGEST.saturating_sub(now.saturating_duration_since(self.created)))
     }
@@ -115,7 +121,7 @@ struct Stream {
 struct Tickets(Mutex<HashMap<Hash, Ticket>>);
 
 impl Tickets {
-    fn issue(&self, asset: String, token: &str, now: Instant) -> String {
+    fn issue(&self, asset: String, token: &str, key: Option<Arc<Key>>, now: Instant) -> String {
         let value = crate::config::gen_api_token();
         let mut all = self.0.lock();
         all.retain(|_, t| !t.expired(now));
@@ -123,7 +129,7 @@ impl Tickets {
             let Some(oldest) = all.iter().min_by_key(|(_, t)| t.used).map(|(k, _)| *k) else { break };
             all.remove(&oldest);
         }
-        let ticket = Ticket { asset, token: hash(token), created: now, used: now, asked: now, idle: IDLE, open: Vec::new() };
+        let ticket = Ticket { asset, token: hash(token), key, created: now, used: now, asked: now, idle: IDLE, open: Vec::new() };
         all.insert(hash(&value), ticket);
         value
     }
@@ -232,6 +238,12 @@ impl Default for Players {
 }
 
 impl Players {
+    /// End what plays under a key that was taken back.
+    pub(crate) fn end_what_is_over(&self) {
+        let now = Instant::now();
+        self.tickets.0.lock().retain(|_, t| !t.expired(now));
+    }
+
     /// Run a call to the disk off the runtime. `None` if it panicked.
     async fn off_runtime<T: Send + 'static>(&self, call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         let permit = self.file_calls.clone().acquire_owned().await.ok()?;
@@ -311,7 +323,11 @@ fn wanted(headers: &HeaderMap, size: u64) -> Wanted {
     }
 }
 
-pub(crate) async fn post_play(State(state): State<ServerState>, AssetId(uuid): AssetId) -> Response {
+pub(crate) async fn post_play(
+    State(state): State<ServerState>,
+    Extension(caller): Extension<Caller>,
+    AssetId(uuid): AssetId,
+) -> Response {
     let asset = match db::find_by_uuid_raw(&state.pool, &uuid).await {
         Ok(Some(a)) => a,
         Ok(None) => {
@@ -325,7 +341,7 @@ pub(crate) async fn post_play(State(state): State<ServerState>, AssetId(uuid): A
     }
     // The one `require_token` asks for, not one that was saved for the next start.
     let token = &state.running.server.api_token;
-    let ticket = state.players.tickets.issue(uuid, token, Instant::now());
+    let ticket = state.players.tickets.issue(uuid, token, caller.key, Instant::now());
     let body = serde_json::json!({
         "url": format!("{ROUTE}{ticket}"),
         "expires_at": (chrono::Utc::now() + IDLE).to_rfc3339(),
@@ -523,7 +539,7 @@ mod tests {
     fn a_ticket_ends_when_idle_when_old_and_with_the_token() {
         let (all, t0) = (Tickets::default(), Instant::now());
         let issue = || {
-            let value = all.issue("a".into(), "token", t0);
+            let value = all.issue("a".into(), "token", None, t0);
             assert_eq!(value.len(), 43, "256 bits");
             hash(&value)
         };
@@ -549,9 +565,9 @@ mod tests {
     #[test]
     fn the_least_recently_used_makes_room() {
         let (all, t0) = (Tickets::default(), Instant::now());
-        let tickets: Vec<Hash> = (0..32).map(|n| hash(&all.issue(n.to_string(), "", t0 + n * S))).collect();
+        let tickets: Vec<Hash> = (0..32).map(|n| hash(&all.issue(n.to_string(), "", None, t0 + n * S))).collect();
         assert!(all.asset(&tickets[0], "", t0 + 40 * S).is_some());
-        all.issue("new".into(), "", t0 + 41 * S);
+        all.issue("new".into(), "", None, t0 + 41 * S);
         assert!(all.asset(&tickets[1], "", t0 + 42 * S).is_none());
         assert!(all.asset(&tickets[0], "", t0 + 42 * S).is_some());
         assert_eq!(all.0.lock().len(), 32);
@@ -560,7 +576,7 @@ mod tests {
     #[test]
     fn four_play_three_responses_each_and_on_air_the_two_asked_for_last() {
         let (all, t0) = (Tickets::default(), Instant::now());
-        let t: Vec<Hash> = (0..5).map(|n| hash(&all.issue(n.to_string(), "", t0 + n * S))).collect();
+        let t: Vec<Hash> = (0..5).map(|n| hash(&all.issue(n.to_string(), "", None, t0 + n * S))).collect();
         let mut first: Vec<_> = t[..4].iter().map(|t| all.open(t, false, t0 + 9 * S).unwrap()).collect();
         assert!(all.open(&t[4], false, t0 + 9 * S).is_none());
         let more: Vec<_> = (0..3).map(|_| all.open(&t[0], false, t0 + 9 * S).unwrap()).collect();
@@ -598,7 +614,7 @@ mod tests {
         std::fs::write(&path, vec![7; 8 * CHUNK]).unwrap();
         let players = Arc::new(Players::default());
         let play = || {
-            let ticket = hash(&players.tickets.issue("a".into(), "", Instant::now()));
+            let ticket = hash(&players.tickets.issue("a".into(), "", None, Instant::now()));
             players.tickets.0.lock().get_mut(&ticket).unwrap().idle = IDLE;
             let stream = players.tickets.open(&ticket, false, Instant::now()).unwrap();
             let open = Open { players: players.clone(), ticket, stream };

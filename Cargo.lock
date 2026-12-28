@@ -1462,6 +1462,7 @@ dependencies = [
  "chrono",
  "clap",
  "fnv",
+ "http-body",
  "lettre",
  "notify",
  "parking_lot",

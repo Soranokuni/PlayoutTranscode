@@ -255,6 +255,10 @@ The data directory may not be used as the watch or target folder.
 > Generate a token with `PlayoutTranscode gen-token` (as administrator, for the
 > service that is installed); it is required on every
 > `/api/**` call except `GET /api/health` and `GET /api/v2/health`.
+>
+> The token opens everything. For one more program or person, give a key with a
+> role instead (`read`, `aether` or `admin`), which can be taken back alone:
+> `docs/V2-0-CONTRACT.md`, section 6m.
 
 ```toml
 # Every section and key below is real: `tests/config_docs.rs` parses this block

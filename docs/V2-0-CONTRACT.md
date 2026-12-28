@@ -460,6 +460,40 @@ GET  /api/v2/recycle-bin/replaced         → { "hours": 24, "kept": [{ "uuid", 
   that, the next start writes them.
 - The replaced source is not ingested again by itself (`source_replaced`).
 
+## 6m. Keys with a role (4.0.0, additive)
+
+`server.api_token` opens everything, as before. A key is one more way in, for one program or one person: it does what
+its role allows, and is taken back without touching the others. It goes where the token goes: `X-Api-Token`,
+`Authorization: Bearer`, and `?token=` on the two event streams. Without keys nothing is different.
+
+```
+GET    /api/v2/keys       → { "keys": [ { "id", "name", "role", "made_by": "page"|"pairing", "created_at", "last_used_at": string|null } ] }
+POST   /api/v2/keys       { "name", "role": "admin"|"aether"|"read" } → 201 { "id", "name", "role", "key" }
+DELETE /api/v2/keys/{id}  with X-Confirm-Destructive: yes → 200 { "success": true }
+GET    /api/v2/session    → { "role", "key_id": string|null, "name": string|null, "https": bool }
+```
+
+- `key` is `ak_` and 43 more characters. This answer is the only place that ever has it: the database has its SHA-256.
+- 422 `bad_name` (1 to 64 characters, no control characters), `bad_role`; 409 `too_many_keys` (32); 409 `token_needed`: no
+  `api_token` is set, and then there are no keys with the role `admin`; 404 `key_not_found`.
+- **Roles.** `read`: what only reads, `assets/batch`, `in-use/check` and `play` included. `aether`: that, and all that
+  Aether does with assets, folders, the recycle bin, colours, uploads, replacements, `host-hint` and `in-use`, and
+  `diagnostics`. `admin`: also settings, notifications, keys, logs, `/db/*`, the queue and the jobs, start and stop.
+  The list by route is `ROUTES` in `src/keys.rs`. A route that is not in it is for `admin`.
+- 403 `{ "error": "role_not_allowed", "role", "needs" }`: the key is good and may not do this. Asking for another key
+  does not help, one with the role `needs` does. A path that does not exist answers a key as it answers the token.
+- **Taken back** holds from the next request on, which gets 401. Open events and a player break off, and so does an
+  upload, which another key can go on with from its `offset`. A change that had begun is done to its end.
+- A key goes on working when the `api_token` changes, so that a new token does not cut off every Aether. Whoever changes
+  the token because somebody else had it has to look through the keys too.
+- A key that does not hold gets 401 also where no `api_token` is set. There a request with no key, or with some other
+  text for a token, stays open on the PC itself as before.
+- 503 `database_unavailable`: the keys could not be read. The token is not looked up there and goes on working.
+- `last_used_at` is written at most every 10 minutes. `session` tells a client who it is: `admin` with the token or
+  where none is needed. `https` is whether this request came encrypted.
+- The audit log has `key="<name>"` for each change made with one.
+- An older version does not know the keys, leaves them where they are, and lets only the token in.
+
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 
 Wire format is a JSON envelope string broadcast on a tokio broadcast channel (`src/jobs.rs:167-170`), re-emitted as an SSE `event`/`data` pair:

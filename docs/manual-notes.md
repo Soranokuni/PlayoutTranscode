@@ -130,5 +130,8 @@ written from this list.
 - Problems within the same minute go in one message. Low space is said once, and again only after there was clearly
   more. If the whole service dies, that is said when it is back, and
   once in an hour if it keeps dying. A channel that is switched on is told what is wrong at that time.
+- **Keys.** Besides the one API key that opens everything, each Aether, page or program can have its own, with a role:
+  only looking, what Aether needs, or everything. One that is taken back stops working at once, also in the middle of
+  an upload or a film, and the others do not notice. Going back to an older version, only the old API key works.
 - The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
   changes they have to be typed again, and so has the password after a change of server, port, security or user.

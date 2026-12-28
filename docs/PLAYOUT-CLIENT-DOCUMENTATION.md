@@ -202,10 +202,17 @@ writes to the whole LAN.
 | `GET /api/health` | Your 5 s liveness poll must work before configuration |
 | `GET /api/v2/health` | same |
 
+### Or a key of its own (4.0.0)
+
+`X-Api-Token` also takes a key (`ak_…`) that an operator made for this one Aether, with the role `aether`. It does all
+that this document describes. Nothing changes in the client. It can be taken back alone, and then every call gets the
+401 of a wrong token. `GET /api/v2/session` says which role a key has. See `V2-0-CONTRACT.md` §6m.
+
 ### Refusals that are not about the token
 
 | Status | `error` | Meaning | What the operator does |
 |---|---|---|---|
+| 403 | `role_not_allowed` | The key is good, but its role (`role`) does not allow this; `needs` is the one that does. | Give Aether a key with the role `aether` |
 | 403 | `client_header_required` | A browser sent a change without `X-Aether-Client`. Only requests that carry `Origin` or `Sec-Fetch-Site` are asked, so a native client never sees this. | Reload the web UI |
 | 421 | `misdirected_request` | The service does not answer to the host name in the URL. `message` says how to fix it. | Use the IP address, or add the name to `server.allowed_hosts` |
 | 429 | `too_many_failed_attempts` | More than 30 wrong tokens from this address in a minute. `Retry-After` says how long it lasts. The right token is accepted at any time, so do not wait before trying a corrected one. | Correct the token |
