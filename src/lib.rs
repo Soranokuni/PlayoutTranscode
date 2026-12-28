@@ -27,6 +27,7 @@ pub mod in_use;
 pub mod ingest_start;
 pub mod instance_lock;
 pub mod jobs;
+pub mod keys;
 pub mod logging;
 pub mod media_root;
 pub mod notify;

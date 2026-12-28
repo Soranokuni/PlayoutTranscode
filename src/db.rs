@@ -1103,6 +1103,21 @@ async fn init_schema(pool: SqlitePool) -> Result<SqlitePool, sqlx::Error> {
     .execute(&pool)
     .await?;
 
+    // Keys with a role (`keys.rs`). Only the hash of each.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS api_keys (
+            id           TEXT PRIMARY KEY NOT NULL,
+            name         TEXT NOT NULL,
+            role         TEXT NOT NULL,
+            key_hash     TEXT NOT NULL UNIQUE,
+            made_by      TEXT NOT NULL,
+            created_at   TEXT NOT NULL,
+            last_used_at TEXT
+        )",
+    )
+    .execute(&pool)
+    .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS transcode_jobs (
             id TEXT PRIMARY KEY NOT NULL,
@@ -2017,6 +2032,48 @@ pub async fn meta_set(pool: &SqlitePool, key: &str, value: &str) -> Result<(), s
     .bind(value)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct KeyRow {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub key_hash: String,
+    pub made_by: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+pub async fn list_keys(pool: &SqlitePool) -> Result<Vec<KeyRow>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name, role, key_hash, made_by, created_at, last_used_at FROM api_keys")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn insert_key(pool: &SqlitePool, key: &KeyRow) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO api_keys (id, name, role, key_hash, made_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(&key.id)
+    .bind(&key.name)
+    .bind(&key.role)
+    .bind(&key.key_hash)
+    .bind(&key.made_by)
+    .bind(&key.created_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_key_used(pool: &SqlitePool, id: &str, at: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1").bind(id).bind(at).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn delete_key(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM api_keys WHERE id = ?1").bind(id).execute(pool).await?;
     Ok(())
 }
 

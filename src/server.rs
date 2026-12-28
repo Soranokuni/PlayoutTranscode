@@ -48,6 +48,7 @@ pub struct ServerState {
     pub(crate) overview: Arc<crate::overview::Overview>,
     pub(crate) in_use: Arc<crate::in_use::InUse>,
     pub(crate) players: Arc<crate::play::Players>,
+    pub(crate) keys: crate::keys::Keys,
 }
 
 /// Everything `build_router` and `run_server` need, so the argument list stays
@@ -154,6 +155,13 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
             logging: cfg.logging.clone(),
         })
     };
+    let keys = crate::keys::Keys::default();
+    let auth = Arc::new(Auth {
+        token: running.server.api_token.clone(),
+        failed: FailedAttempts::default(),
+        keys: keys.clone(),
+        pool: pool.clone(),
+    });
     let state = ServerState {
         jobs: jobs.clone(),
         ingest: IngestStarter {
@@ -182,6 +190,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         overview: Arc::default(),
         in_use: Arc::default(),
         players: Arc::default(),
+        keys,
     };
 
     let api = Router::new()
@@ -297,6 +306,9 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/overview", get(crate::overview::get_overview))
         .route("/notifications", get(crate::notify::api::get).put(crate::notify::api::put))
         .route("/notifications/test", post(crate::notify::api::post_test))
+        .route("/keys", get(crate::keys::get_keys).post(crate::keys::post_key))
+        .route("/keys/{id}", delete(crate::keys::delete_key))
+        .route("/session", get(crate::keys::get_session))
         .route("/in-use", get(crate::in_use::get_in_use).put(crate::in_use::put_in_use))
         .route("/in-use/check", post(crate::in_use::post_check))
         .route("/metrics", get(get_metrics_v2))
@@ -318,12 +330,10 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/db/backup", post(post_db_backup));
 
     let allowed_origins = allowed_origin_list(port, &running.server.allowed_origins);
-    let api_token = Arc::new(running.server.api_token.clone());
     let hosts = Arc::new(HostRules::new(port, bind_address, &running.server.allowed_hosts));
     let cors = build_cors(&allowed_origins);
-    let failed_attempts = Arc::new(FailedAttempts::default());
 
-    if api_token.is_empty() {
+    if running.server.api_token.is_empty() {
         tracing::info!("API token not set; loopback-only mode");
     } else {
         tracing::info!("API token required on /api/** (health endpoints exempt)");
@@ -362,7 +372,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .layer(axum::middleware::from_fn(audit_changes))
         .layer(axum::middleware::from_fn(require_confirmation))
         .layer(axum::middleware::from_fn(move |req, next| {
-            require_token(api_token.clone(), failed_attempts.clone(), req, next)
+            require_token(auth.clone(), req, next)
         }))
         .layer(axum::middleware::from_fn(require_client_header))
         .layer(cors)
@@ -790,6 +800,7 @@ fn is_destructive(method: &axum::http::Method, path: &str) -> bool {
             p == "/folders/purge"
                 || p == "/recycle-bin/purge"
                 || (p.starts_with("/assets/") && p.ends_with("/purge"))
+                || p.starts_with("/keys/")
         }
         axum::http::Method::POST => {
             matches!(
@@ -867,6 +878,8 @@ const AUDIT_FIELDS: &[&str] = &[
     "source",
     "before",
     "after",
+    "name",
+    "role",
 ];
 
 /// Longest value the audit log shows. The names are user text.
@@ -1041,6 +1054,8 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
         .map(|(k, v)| format!("{k}={}", v.chars().take(AUDIT_VALUE_CHARS).collect::<String>()))
         .collect();
 
+    detail.extend(key_of(&req));
+
     // JSON bodies only: they are small and capped, and a future upload must not
     // be held in memory for the sake of a log line.
     let req = if is_json_body(req.headers()) {
@@ -1083,6 +1098,12 @@ async fn audit_changes(req: axum::extract::Request, next: axum::middleware::Next
     }
     record.status = Some(response.status().as_u16());
     response
+}
+
+/// For the audit line, when a key was used and not the API token.
+fn key_of(req: &axum::extract::Request) -> Option<String> {
+    let caller = req.extensions().get::<crate::keys::Caller>()?;
+    Some(audit_pair("key", &caller.key.as_ref()?.name.as_str().into()))
 }
 
 /// Paths that stay reachable without a token.
@@ -1224,21 +1245,45 @@ fn peer_addr(req: &axum::extract::Request) -> Option<std::net::SocketAddr> {
         .map(|ci| ci.0)
 }
 
-/// Require `server.api_token` on every `/api/**` request except the health
-/// endpoints.
+/// What opens `/api/**`: the token this run started with, and the keys.
+struct Auth {
+    token: String,
+    failed: FailedAttempts,
+    keys: crate::keys::Keys,
+    pool: Arc<SqlitePool>,
+}
+
+impl Auth {
+    /// `None` for somebody who may not come in.
+    async fn caller(&self, shown: Option<&str>) -> Result<Option<crate::keys::Caller>, sqlx::Error> {
+        use crate::keys::{Caller, PREFIX};
+        // Before the keys, so that it opens the door whatever the database does.
+        if !self.token.is_empty() && shown.is_some_and(|t| crate::config::tokens_match(&self.token, t)) {
+            return Ok(Some(Caller::ADMIN));
+        }
+        match shown {
+            // Also where no token is set: a key that was taken back says so. An
+            // old token there is let through, as it always was.
+            Some(key) if key.starts_with(PREFIX) => {
+                let key = self.keys.find(&self.pool, key).await?;
+                Ok(key.and_then(|key| Some(Caller { role: key.role?, key: Some(key) })))
+            }
+            _ => Ok(self.token.is_empty().then_some(Caller::ADMIN)),
+        }
+    }
+}
+
+/// Require `server.api_token`, or a key whose role is enough, on every
+/// `/api/**` request except the health endpoints.
 ///
 /// Without this, any LAN host (and, before T0-2, any web page the operator had
 /// open) could drive every mutating route with no credentials at all — config
 /// takeover, library purge, service stop (F-02).
 async fn require_token(
-    expected: Arc<String>,
-    failed_attempts: Arc<FailedAttempts>,
+    auth: Arc<Auth>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if expected.is_empty() {
-        return next.run(req).await;
-    }
     let path = req.uri().path();
     if !path.starts_with("/api/") || is_auth_exempt(path) || is_player(req.method(), path) {
         return next.run(req).await;
@@ -1246,16 +1291,23 @@ async fn require_token(
 
     let query = req.uri().query().filter(|_| is_event_stream(path));
     let provided = presented_token(req.headers(), query);
-    let ok = provided
-        .as_deref()
-        .map(|t| crate::config::tokens_match(&expected, t))
-        .unwrap_or(false);
-    if !ok {
+    let caller = match auth.caller(provided.as_deref()).await {
+        Ok(caller) => caller,
+        Err(e) => {
+            tracing::error!("could not read the API keys: {}", e);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "database_unavailable" })),
+            )
+                .into_response();
+        }
+    };
+    let Some(caller) = caller else {
         // A request without a token guesses nothing: it is a tab from before
         // the token was set, and it needs the 401 to know what to ask for.
         let over_limit = provided
             .and(peer_addr(&req))
-            .and_then(|peer| Some((peer, failed_attempts.record(peer.ip(), std::time::Instant::now())?)));
+            .and_then(|peer| Some((peer, auth.failed.record(peer.ip(), std::time::Instant::now())?)));
         if let Some((peer, (wait, first))) = over_limit {
             // Once per window: the point is to stop the flood, not to log it.
             if first {
@@ -1275,14 +1327,59 @@ async fn require_token(
         }
         // Never log the presented value.
         tracing::warn!("rejected unauthenticated request to {}", crate::play::loggable_path(path));
+        return unauthorized();
+    };
+    run_as(caller, req, next).await
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::CONTENT_TYPE, "application/json")],
+        br#"{"error":"unauthorized"}"#.to_vec(),
+    )
+        .into_response()
+}
+
+/// The request of somebody who may come in: only what the role allows, and not
+/// for longer than the key lasts.
+async fn run_as(
+    caller: crate::keys::Caller,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use crate::keys::{needed, UntilTakenBack};
+    let Some(key) = caller.key.clone() else {
+        req.extensions_mut().insert(caller);
+        return next.run(req).await;
+    };
+    // No route, no harm: the fallback says that there is nothing here, which is
+    // how a client learns what an older service does not have.
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    if let Some(needs) = route.map(|r| needed(req.method(), r.as_str())).filter(|needs| caller.role < *needs) {
+        tracing::warn!("the key {:?} may not {} {}", key.name, req.method(), req.uri().path());
         return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CONTENT_TYPE, "application/json")],
-            br#"{"error":"unauthorized"}"#.to_vec(),
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "role_not_allowed", "role": caller.role.as_str(), "needs": needs.as_str(),
+            })),
         )
             .into_response();
     }
-    next.run(req).await
+    req.extensions_mut().insert(caller);
+    let (parts, body) = req.into_parts();
+    let (body, broke_off) = UntilTakenBack::watched(body, &key);
+    let answer = next.run(axum::extract::Request::from_parts(parts, body)).await;
+    if broke_off.load(std::sync::atomic::Ordering::Relaxed) {
+        // Whoever read it saw only that it ended early.
+        return unauthorized();
+    }
+    // An answer of a known length is there already. One without is a stream.
+    use axum::body::HttpBody;
+    if answer.body().size_hint().exact().is_some() {
+        return answer;
+    }
+    answer.map(|body| UntilTakenBack::wrap(body, &key))
 }
 
 /// Browser origins permitted by CORS.
@@ -3263,6 +3360,7 @@ async fn put_ingest(
     let remote = peer_addr(&req).map_or_else(|| "unknown".to_string(), |a| a.to_string());
     let client = req.headers().get(CLIENT_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
     let client: String = client.chars().take(40).collect();
+    let key = key_of(&req).map_or_else(String::new, |key| format!(" {key}"));
     let (uploads, rules) = (state.service_handle.uploads.clone(), state.upload_rules());
     let look = |file: &std::path::Path| crate::upload::look_inside(file);
     let done = uploads.put(rules, id.clone(), q.offset, req.into_body(), look, (*state.pool).clone()).await;
@@ -3274,7 +3372,7 @@ async fn put_ingest(
     };
     tracing::info!(
         target: "audit", op = "PUT", path = %format!("/api/v2/ingest/{id}"), remote_addr = %remote,
-        status, client = %client, detail, "change"
+        status, client = %client, detail = %format!("{detail}{key}"), "change"
     );
     done.map(|at| Json(at).into_response())
 }
