@@ -582,7 +582,8 @@ apart, by whatever path the other computer sees the folder:
 - Not found does not always mean another folder: a share can show a new file late. It means "not confirmed", and is
   worth another try.
 - 503 `target_folder_unavailable`: the folder is not there, is not this registry's, or cannot be written. 429
-  `too_many_checks`: four are being written now, or 32 lie there. A minute later there is room.
+  `too_many_checks`: four are being written now, or 32 lie there. A minute later there is room,
+  unless the four hang on a share that does not answer: then it lasts until Windows gives up on that share.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

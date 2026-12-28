@@ -3,8 +3,10 @@
 mod common;
 #[path = "common/encrypted.rs"]
 mod encrypted;
+#[path = "common/log.rs"]
+mod log;
 
-use common::{spawn_test_server_with, TestServer, TestServerOptions};
+use common::{deps_for, spawn_test_server_with, TestServer, TestServerOptions};
 use encrypted::{ask, connect};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -163,6 +165,65 @@ async fn two_at_once_get_one_key() {
     assert_eq!(admin(&s, Method::GET, "/api/v2/keys", json!({})).await.1["keys"].as_array().unwrap().len(), 1);
 }
 
+/// Asks the router itself, which believes that `from` is on the other end.
+async fn asked_from(router: &axum::Router, port: u16, from: &str, path: &str, body: Value) -> (u16, Value) {
+    use tower::ServiceExt;
+    let peer: SocketAddr = from.parse().unwrap();
+    let request = axum::http::Request::post(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header(CLIENT.0, CLIENT.1)
+        .extension(axum::extract::ConnectInfo(peer));
+    // Who pairs has no token yet.
+    let request = if path == "/api/v2/pair" { request } else { request.header("X-Api-Token", TOKEN) };
+    let answer = router.clone().oneshot(request.body(axum::body::Body::from(body.to_string())).unwrap()).await.unwrap();
+    let status = answer.status().as_u16();
+    let body = axum::body::to_bytes(answer.into_body(), 100_000).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn no_key_goes_to_another_computer_in_the_open() {
+    let s = server().await;
+    let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps_for(&s, |c| c.server.api_token = TOKEN.into()));
+    let ask = async |from: &str, path: &str, body: Value| asked_from(&router, s.port, from, path, body).await;
+    let (status, shown) = ask("127.0.0.1:5000", "/api/v2/pairing", json!({})).await;
+    assert_eq!(status, 201, "{shown}");
+    let right = json!({ "proof": typed(shown["code"].as_str().unwrap()).proof(&[0; 32]), "name": "a" });
+    // More often than anybody may guess: it was no try, and the code still holds.
+    for from in ["192.0.2.7:5000", "[2001:db8::7]:5000", "[::ffff:192.0.2.7]:5000"].into_iter().cycle().take(24) {
+        let (status, no) = ask(from, "/api/v2/pair", right.clone()).await;
+        assert_eq!((status, &no["error"]), (403, &json!("tls_required")), "{from}");
+    }
+    let (status, got) = ask("127.0.0.1:5000", "/api/v2/pair", right).await;
+    assert_eq!((status, &got["role"]), (201, &json!("aether")), "{got}");
+}
+
+#[tokio::test]
+async fn the_log_has_neither_the_code_nor_the_proof_nor_the_key() {
+    let log = log::log();
+    let s = server().await;
+    let (code, _) = code(&s).await;
+    let (proof, name) = (typed(&code).proof(&[0; 32]), format!("n-{}", uuid::Uuid::new_v4()));
+    let wrong = "5".repeat(64);
+    assert_eq!(plain_pair(&s, &wrong, &name).await.0, 403);
+    let (status, got) = plain_pair(&s, &proof, &name).await;
+    assert_eq!(status, 201, "{got}");
+    let id = playout_transcode::db::registry_id(&s.pool).await.unwrap();
+    playout_transcode::media_root::claim(&s.target_dir, &id).unwrap();
+    let (status, check) = admin(&s, Method::POST, "/api/v2/media-root/check", json!({})).await;
+    assert_eq!(status, 200, "{check}");
+
+    let text = String::from_utf8_lossy(&log.lock()).into_owned();
+    let of = |what: &str| text.lines().filter(|l| l.contains(what)).collect::<Vec<_>>();
+    assert_eq!(of(&format!("is paired, with the key {name:?}")).len(), 1, "{:#?}", of(&name));
+    assert_eq!(of(&format!("key_id={}", got["key_id"].as_str().unwrap())).len(), 1, "who came in is on record");
+    let undashed = code.replace('-', "");
+    for secret in [&code, &undashed, &proof, &wrong, got["key"].as_str().unwrap(), check["content"].as_str().unwrap()] {
+        assert!(of(secret).is_empty(), "{:#?}", of(secret));
+    }
+}
+
 async fn four_at_once(s: &TestServer, proof: &str) -> [u16; 4] {
     let (a, b, c, d) = tokio::join!(plain_pair(s, proof, "a"), plain_pair(s, proof, "b"), plain_pair(s, proof, "c"), plain_pair(s, proof, "d"));
     [a.0, b.0, c.0, d.0]
@@ -205,6 +266,34 @@ async fn a_code_is_made_only_by_an_admin_and_where_a_key_fits() {
     assert_eq!(r.status(), 403);
     let (status, no) = admin(&s, Method::POST, "/api/v2/pairing", json!({})).await;
     assert_eq!((status, &no["error"]), (409, &json!("too_many_keys")));
+}
+
+/// Four that wait for a share are all that can hang on it. The next one hears at
+/// once that there is no room, and none of the others is harmed.
+#[test]
+fn no_more_than_four_wait_for_a_folder() {
+    // One thread for files, and it is taken, as by a share that does not answer.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().max_blocking_threads(1).build().unwrap();
+    runtime.block_on(async {
+        let s = server().await;
+        let id = playout_transcode::db::registry_id(&s.pool).await.unwrap();
+        playout_transcode::media_root::claim(&s.target_dir, &id).unwrap();
+        let router = playout_transcode::server::build_router(s.port, "127.0.0.1", deps_for(&s, |c| c.server.api_token = TOKEN.into()));
+        let (answers, wait) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || wait.recv());
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let (router, port) = (router.clone(), s.port);
+            all.spawn(async move { asked_from(&router, port, "127.0.0.1:5000", "/api/v2/media-root/check", json!({})).await });
+        }
+        let (status, no) = all.join_next().await.unwrap().unwrap();
+        assert_eq!((status, &no["error"]), (429, &json!("too_many_checks")));
+        answers.send(()).unwrap();
+        while let Some(one) = all.join_next().await {
+            let (status, body) = one.unwrap();
+            assert_eq!(status, 200, "{body}");
+        }
+    });
 }
 
 #[tokio::test]
