@@ -563,6 +563,8 @@ POST   /api/v2/pair      (no key) { "proof": "<64 hex digits>", "name" } → 201
   on. 429 `too_many_attempts`: 5 wrong ones came from this address (in IPv6, this /64). After 20 from everywhere the
   code is over. This count has nothing to do with wrong tokens.
 - `pair` is accepted under any `Host` over the encrypted port.
+- `open: false` with `last: null` means that there was no code since the start, or that its key is being made just now.
+  A `DELETE` in that moment ends the code, but not a key that is made: then `last` is `paired`.
 - When the answer is lost on the way, a key that was never used stays in the list. Take it back and pair again.
 - To test a client: `S` = `0123456789`, all bytes of `F` = `ab`: code `TGPG-04HM-ASW9`, proof
   `011579a8a879636ddff97afa9903a79631bcedb11889726a241a3fa818740638`. All bytes of `F` zero: code `WX1T-04HM-ASW9`, proof
@@ -580,7 +582,7 @@ apart, by whatever path the other computer sees the folder:
 - Not found does not always mean another folder: a share can show a new file late. It means "not confirmed", and is
   worth another try.
 - 503 `target_folder_unavailable`: the folder is not there, is not this registry's, or cannot be written. 429
-  `too_many_checks`: four are under way.
+  `too_many_checks`: four are being written now, or 32 lie there. A minute later there is room.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

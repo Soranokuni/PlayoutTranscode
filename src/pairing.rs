@@ -165,9 +165,11 @@ impl Pairing {
     fn cancel(&self, now: Instant) {
         let mut inner = self.0.lock();
         inner.current(now);
-        // `None` also while the key of one who had the code is being made. It
-        // was in time, and `paired` says so.
-        if inner.open.is_some() {
+        // There is no code either while the key of one who had it is being made.
+        // If that works it was in time, and `paired` says so. If not, `put_back`
+        // sees that nobody wants the code any more.
+        let being_made = inner.number > 0 && inner.last.is_none();
+        if inner.open.is_some() || being_made {
             inner.end("cancelled");
         }
     }
@@ -371,6 +373,29 @@ mod tests {
         assert_eq!(no("10.0.0.9", "x"), No::NotAccepted, "the twentieth");
         assert_eq!(no("10.0.0.10", &proof), No::NotAccepted);
         assert_eq!(pairing.0.lock().last, Some("too_many_attempts"));
+    }
+
+    #[test]
+    fn a_code_that_was_cancelled_while_its_key_is_made_does_not_come_back() {
+        let now = Instant::now();
+        let last = |pairing: &Pairing| pairing.0.lock().last;
+        let (pairing, proof) = started(now);
+        let (number, code) = pairing.take(ip("10.0.0.1"), &CERTIFICATE, &proof, now).unwrap();
+        pairing.cancel(now);
+        pairing.put_back(number, code);
+        assert!(pairing.take(ip("10.0.0.1"), &CERTIFICATE, &proof, now).is_err());
+        assert_eq!(last(&pairing), Some("cancelled"));
+
+        // The key was made: whoever sees the page has to know.
+        let (pairing, proof) = started(now);
+        let (number, _) = pairing.take(ip("10.0.0.1"), &CERTIFICATE, &proof, now).unwrap();
+        pairing.cancel(now);
+        pairing.paired(number, "new");
+        assert_eq!((last(&pairing), pairing.0.lock().key_id.clone()), (Some("paired"), Some("new".into())));
+
+        let none = Pairing::default();
+        none.cancel(now);
+        assert_eq!(last(&none), None, "there was nothing to cancel");
     }
 
     #[test]

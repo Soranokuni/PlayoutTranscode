@@ -221,16 +221,21 @@ async fn a_folder_is_known_by_what_is_in_it_for_a_minute() {
     std::fs::write(&mine, "x").unwrap();
 
     let mut files = Vec::new();
-    for _ in 0..4 {
-        let (status, body) = check().await;
-        assert_eq!((status, &body["expires_in_secs"]), (200, &json!(60)), "{body}");
-        let file = s.target_dir.join(body["file"].as_str().unwrap());
-        assert_eq!(body["content"], json!(std::fs::read_to_string(&file).unwrap()));
-        files.push(file);
+    // Four at the same time, and again at once: that is somebody who corrects a path.
+    for round in 0..8 {
+        let (a, b, c, d) = tokio::join!(check(), check(), check(), check());
+        for (status, body) in [a, b, c, d] {
+            assert_eq!((status, &body["expires_in_secs"]), (200, &json!(60)), "{body}");
+            let file = s.target_dir.join(body["file"].as_str().unwrap());
+            let there = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("another check took it, in round {round}: {e}"));
+            assert_eq!(body["content"], json!(there));
+            files.push(file);
+        }
     }
     assert!(!old.exists() && mine.exists());
     assert!(files.iter().all(|f| f.exists()), "one check does not end another");
-    assert_eq!(check().await.0, 429);
+    let (status, no) = check().await;
+    assert_eq!((status, &no["error"]), (429, &json!("too_many_checks")));
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
