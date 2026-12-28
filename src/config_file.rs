@@ -58,7 +58,8 @@ pub fn save_tls(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result
     // What the service has in the place of a section that it cannot read is not
     // what the file says, so there all of it is written.
     let mut before = current.clone();
-    if fs::read_to_string(path).is_ok_and(|text| Tls::is_broken_in(&text)) {
+    let broken = |text: String| Tls::is_broken_in(&text) || Tls::is_broken_in(&hide_notifications(&text).0);
+    if fs::read_to_string(path).is_ok_and(broken) {
         let Tls { enabled, port, .. } = patched.tls;
         before.tls = Tls { enabled: !enabled, port: !port, bind_address: String::new() };
     }

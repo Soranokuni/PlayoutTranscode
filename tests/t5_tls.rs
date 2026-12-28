@@ -247,13 +247,14 @@ async fn changes_at_the_same_time_leave_one_truth() {
     let set = |enabled: bool| json!({ "enabled": enabled, "port": port, "bind_address": "127.0.0.1" });
     for round in 0..80 {
         let other = json!({ "ingestion": { "max_attempts": 3 + round % 2 } });
-        let (a, b, c, d) = tokio::join!(
+        let (a, b, c, d, e) = tokio::join!(
             plain(&s, Method::PUT, "/api/v2/tls", Some(set(true))),
             plain(&s, Method::PUT, "/api/config", Some(other)),
             plain(&s, Method::PUT, "/api/v2/tls", Some(set(false))),
             plain(&s, Method::PUT, "/api/v2/tls", Some(set(round % 3 == 0))),
+            plain(&s, Method::POST, "/api/v2/tls/new-certificate", None),
         );
-        assert_eq!([a.0, b.0, c.0, d.0], [200; 4], "{a:?} {b:?} {c:?} {d:?}");
+        assert_eq!([a.0, b.0, c.0, d.0, e.0], [200; 5], "{a:?} {b:?} {c:?} {d:?} {e:?}");
         let (_, is) = plain(&s, Method::GET, "/api/v2/tls", None).await;
         let file: toml::Table = toml::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
         let written = file.get("tls").and_then(|t| t.get("enabled")).and_then(|e| e.as_bool()).unwrap_or(false);
@@ -305,13 +306,16 @@ async fn it_never_takes_the_number_of_the_plain_port() {
 
 #[tokio::test]
 async fn a_section_that_cannot_be_read_is_put_right_with_any_values() {
-    for broken in ["enabled = true\nport = 99999", "enabled = 'yes'\nbind_address = 7 # why"] {
+    for broken in ["enabled = true\nport = 99999", "enabled = 'yes'\nbind_address = 7 # why", "port = 0\n[notifications]\nx = "] {
         let s = with_token().await;
         std::fs::write(&s.config_path, format!("version = 1\n[paths]\nwatch_folder = ''\ntarget_folder = ''\n[tls]\n{broken}\n")).unwrap();
         // The values that the service has in the place of what it cannot read.
         let (status, is) = plain(&s, Method::PUT, "/api/v2/tls", Some(json!({ "enabled": false }))).await;
         assert_eq!((status, &is["state"]), (200, &json!("off")), "{is}");
-        let file: toml::Table = toml::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
+        let text = std::fs::read_to_string(&s.config_path).unwrap();
+        // What is wrong in another section stays as it is.
+        assert_eq!(text.contains("x = "), broken.contains("x = "));
+        let file: toml::Table = toml::from_str(text.split("[notifications]").next().unwrap()).unwrap();
         assert_eq!(json!(file["tls"]), json!({ "enabled": false, "port": 4354, "bind_address": "*" }));
     }
 }

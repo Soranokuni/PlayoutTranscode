@@ -138,6 +138,7 @@ written from this list.
   the firewall. A browser warns about the certificate the first time, because no company has signed it: compare the
   fingerprint with the one on the page.
 - **After restoring an old copy of the database**, open the list of keys. A key that was taken back after that copy was
-  made works again, and has to be taken back once more.
+  made works again, and has to be taken back once more. If the copy is from before the encrypted port was first opened,
+  the port says `certificate_changed`: make a new certificate, and pair again.
 - The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
   changes they have to be typed again, and so has the password after a change of server, port, security or user.

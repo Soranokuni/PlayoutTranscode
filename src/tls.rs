@@ -547,11 +547,13 @@ pub(crate) async fn put_tls(
         // When nothing is different this says "try again now", and what is open
         // stays as it is.
         let again = wanted != old || state.tls.is.borrow().1 != Now::On;
-        let order = again.then(|| state.tls.order(&state, wanted));
+        // Another change may have asked for the same, and not be done yet.
+        let order = match again {
+            true => state.tls.order(&state, wanted),
+            false => state.tls.wanted.borrow().0,
+        };
         drop(held);
-        if let Some(order) = order {
-            state.tls.carried_out(order).await;
-        }
+        state.tls.carried_out(order).await;
         (Extension(detail), shown(&state).await).into_response()
     });
     work.await.unwrap_or_else(|_| refused(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "internal" })))
