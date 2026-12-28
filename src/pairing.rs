@@ -72,7 +72,7 @@ impl Secret {
 
 fn from_hex(hex: &str) -> Option<Fingerprint> {
     let digits: Vec<u8> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
-    let bytes: Vec<u8> = digits.chunks_exact(2).map(|d| d[0] << 4 | d[1]).collect();
+    let bytes: Vec<u8> = digits.as_chunks::<2>().0.iter().map(|[high, low]| high << 4 | low).collect();
     (digits.len() == 64).then(|| bytes.try_into().ok()).flatten()
 }
 
