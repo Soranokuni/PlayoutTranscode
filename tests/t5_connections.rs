@@ -264,10 +264,10 @@ async fn the_token_opens_also_when_the_keys_cannot_be_read() {
 async fn keys_are_made_and_taken_back_whole_when_the_client_leaves() {
     let s = with_token().await;
     let addr = s.addr;
-    let send = |request: String| async move {
+    let send = |request: String, stays: Duration| async move {
         let mut wire = tokio::net::TcpStream::connect(addr).await.unwrap();
         wire.write_all(request.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_micros(300)).await;
+        tokio::time::sleep(stays).await;
     };
     let head = format!("Host: 127.0.0.1:{}\r\nX-Api-Token: {TOKEN}\r\nX-Confirm-Destructive: yes\r\n", s.port);
     let body = json!({ "name": "a", "role": "read" }).to_string();
@@ -288,15 +288,26 @@ async fn keys_are_made_and_taken_back_whole_when_the_client_leaves() {
             assert!(started.elapsed() < LONG, "{memory} and {rows}");
         }
     };
-    for _ in 0..20 {
-        send(make.clone()).await;
+    // How long it takes to get as far as the keys is for the computer to say:
+    // each round stays longer, until one did.
+    let (mut stays, mut made) = (Duration::from_micros(300), 0);
+    while made == 0 {
+        assert!(stays < LONG, "none got as far");
+        for _ in 0..20 {
+            send(make.clone(), stays).await;
+        }
+        made = same().await;
+        stays *= 2;
     }
-    let made = same().await;
-    assert!(made > 0, "none got as far");
-    for key in shown().await {
-        send(format!("DELETE /api/v2/keys/{} HTTP/1.1\r\n{head}\r\n", key["id"].as_str().unwrap())).await;
+    let (mut stays, mut left) = (Duration::from_micros(300), made);
+    while left == made {
+        assert!(stays < LONG, "none got as far");
+        for key in shown().await {
+            send(format!("DELETE /api/v2/keys/{} HTTP/1.1\r\n{head}\r\n", key["id"].as_str().unwrap()), stays).await;
+        }
+        left = same().await;
+        stays *= 2;
     }
-    assert!(same().await < made, "none got as far");
 }
 
 #[tokio::test]
