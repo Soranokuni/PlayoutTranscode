@@ -674,6 +674,7 @@ function Remove-Data {
         # The last of each: what SQLite had open beside it when the service was cut off.
         "backups" = "media_assets-*.db", ".media_assets-*.tmp", ".media_assets-*.tmp-*", "pre-migration-*.db", ".pre-migration-*.tmp", ".pre-migration-*.tmp-*"
         "logs" = "*.log", "*.????-??-??"
+        "tls" = "identity.pem", "identity.tmp"
         "previews" = "*.thumb.jpg", "*.film.jpg", "*.wave.json", "*.tmp"
         "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "*.exe.old", "ffmpeg-temp.zip"
     }

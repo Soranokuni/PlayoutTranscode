@@ -1045,6 +1045,9 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     #[serde(default)]
     pub notifications: crate::notify::Notifications,
+    /// The encrypted port. `PUT /api/v2/tls` changes it, and nothing else does.
+    #[serde(default)]
+    pub tls: crate::tls::Tls,
     /// Last, because TOML wants a list of tables after everything else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_folders: Vec<InputFolder>,
@@ -1199,6 +1202,7 @@ impl Default for AppConfig {
             retry_policy_v2: None,
             toolchain_policy: None,
             notifications: Default::default(),
+            tls: Default::default(),
             input_folders: Vec::new(),
             other_names: Default::default(),
             air_guard: AirGuardConfig::default(),
@@ -1368,6 +1372,7 @@ impl AppConfig {
                 "notifications",
                 &["low_space_gb", "language", "event_log", "events", "email", "webhook"],
             ),
+            ("tls", &["enabled", "port", "bind_address"]),
             ("notifications.events", &["job_failed", "low_space", "stopped", "job_done"]),
             (
                 "notifications.email",

@@ -185,6 +185,8 @@ PlayoutTranscode exposes a RESTful API and SSE stream on port `4353`:
 - `GET /api/config`: Read current runtime configuration.
 - `PUT /api/config`: Change settings. Writes only the keys that change to `config.toml`, after a backup; see [Changing settings](#changing-settings).
 - `GET` / `PUT /api/v2/notifications`: What the service tells the operator, and where. `POST /api/v2/notifications/test` sends a test message.
+- `GET` / `PUT /api/v2/tls`: The encrypted port. `POST /api/v2/tls/new-certificate` makes another certificate.
+- `GET` / `POST /api/v2/keys`, `DELETE /api/v2/keys/{id}`: Keys with a role. `GET /api/v2/session`: whose request this is.
 - `GET /api/diagnostics`: Export diagnostic package for troubleshooting.
 - `GET /api/v2/media-root`: This registry's identity and media root (`registry_id`, `target_folder`, `host`, `layout`, `marker_file`, `claimed`), so PlayOut can check that the folder it and CasparCG see carries this registry's `.playouttranscode-registry.json` marker. Token-protected.
 - `GET /api/db/overview`: Embedded database viewer and table row counts.
@@ -302,6 +304,18 @@ allowed_hosts = []
 # Generate with `PlayoutTranscode gen-token`. Empty = loopback-only, no auth.
 # A non-loopback bind_address requires this to be set.
 api_token = ""
+
+[tls]
+# An encrypted port next to the one above, for an Aether or a browser on another
+# computer. Off, it costs nothing. It opens and closes at once with
+# PUT /api/v2/tls; what is changed here by hand holds after a restart. The
+# certificate is made the first time, in <data_dir>/tls: other computers know
+# this one by its fingerprint, so an address or name that changes does not matter.
+enabled = false
+port = 4354
+# "*" = every address, IPv4 and IPv6, also one that this computer gets later.
+# Any address but a loopback one requires server.api_token.
+bind_address = "*"
 
 [encoding]
 # x264 preset. "medium" is the measured default (see Broadcast Encoding Profiles).

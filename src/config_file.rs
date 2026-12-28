@@ -44,6 +44,25 @@ pub enum SaveError {
 /// Write what differs between two settings to `path`, and return what the file
 /// says then, with what somebody else changed in it meanwhile.
 pub fn save(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result<AppConfig, SaveError> {
+    save_if(path, current, patched, |result| result.validate().map_err(without_server_values))
+}
+
+/// Only `[tls]`. Not the rest is judged: a computer may be paired before its
+/// folders are chosen.
+pub fn save_tls(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result<(), SaveError> {
+    let same = |result: &AppConfig| match result.tls == patched.tls {
+        true => Ok(()),
+        false => Err("what was changed by hand in [tls] does not go with this".into()),
+    };
+    save_if(path, current, patched, same).map(|_| ())
+}
+
+fn save_if(
+    path: &Path,
+    current: &AppConfig,
+    patched: &AppConfig,
+    good: impl FnOnce(&AppConfig) -> Result<(), String>,
+) -> Result<AppConfig, SaveError> {
     let old = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -65,7 +84,7 @@ pub fn save(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result<App
     };
     let new = hidden.iter().fold(rewrite(&text, patched, changes)?, |t, (mark, block)| t.replacen(mark, block, 1));
     let result = read(&new)?;
-    result.validate().map_err(|e| SaveError::Changed(without_server_values(e)))?;
+    good(&result).map_err(SaveError::Changed)?;
     if new != old {
         write(path, &old, &new)?;
     }
@@ -667,6 +686,90 @@ fn copy_rights(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A file that only the system, the administrators and the account of this
+/// process can open, in the place of the one there is.
+///
+/// Not with the rights of its folder: the settings beside it may be open to
+/// people who edit them, and this is a private key.
+pub fn write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = create_closed(&tmp)?;
+    let written = close_to_others(&tmp).and_then(|()| file.write_all(bytes)).and_then(|()| file.sync_all());
+    drop(file);
+    written.and_then(|()| fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// `create_closed` has already done it.
+#[cfg(not(windows))]
+fn close_to_others(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn close_to_others(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+    // P: nothing is inherited. SY is the system, BA the administrators.
+    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", own_account()?);
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated text, and a place for the pointer that Windows
+    // allocates, which is freed below.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        let done = match SetFileSecurityW(wide(path).as_ptr(), what, descriptor) {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        LocalFree(descriptor.cast());
+        done
+    }
+}
+
+/// The SID of the account this process runs as, as text.
+#[cfg(windows)]
+fn own_account() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // Room for the longest SID, aligned for the pointer in front of it.
+    let mut user = [0u64; 32];
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the size given is that of the buffer; the SID that `user` points
+    // to is in the buffer; Windows allocates the text, which is freed here.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0;
+        let read = GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), size_of_val(&user) as u32, &mut length);
+        let failed = io::Error::last_os_error();
+        CloseHandle(token);
+        if read == 0 {
+            return Err(failed);
+        }
+        if ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let length = (0..).take_while(|n| *text.add(*n) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
 #[cfg(windows)]
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -947,6 +1050,26 @@ audio_policy = { mode = 'ebu_r128', x.y = 1, true_peak_dbtp = -2.0 } # loud
     fn icacls(path: &Path, with: &[&str]) {
         let out = std::process::Command::new("icacls").arg(path).args(with).output().unwrap();
         assert!(out.status.success(), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_is_open_to_nobody_else_whatever_its_folder_is() {
+        let dir = std::env::temp_dir().join(format!("pt-secret-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        icacls(&dir, &["/grant", "*S-1-5-32-545:(OI)(CI)F"]);
+        let path = dir.join("identity.pem");
+        for text in ["one", "two"] {
+            write_secret(&path, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            let out = std::process::Command::new("icacls").arg(&path).output().unwrap();
+            let out = String::from_utf8_lossy(&out.stdout).into_owned();
+            // The system, the administrators and whoever runs this.
+            assert_eq!(out.matches(":(F)").count(), 3, "{out}");
+            assert_eq!(out.matches(":(").count(), 3, "nothing from the folder: {out}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The installer closes only the file where the folder is not ours, and

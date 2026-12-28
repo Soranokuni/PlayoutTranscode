@@ -684,8 +684,8 @@ try {
     $Language = "en"; $ForgetLimit = 3; $fake = $null; $app = $keep
 
     Case "again over the same data, and removed with it"
-    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews" | Out-Null
-    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json") { Set-Content -LiteralPath $f "x" }
+    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews", "$data\tls" | Out-Null
+    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json", "$data\tls\identity.pem", "$data\tls\identity.tmp") { Set-Content -LiteralPath $f "x" }
     $log = [IO.File]::ReadAllText("$data\logs\installer.log")
     function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
     Is "exit code" (Run "Install" (New-Version "h")) 0

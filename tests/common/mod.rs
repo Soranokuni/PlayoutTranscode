@@ -197,6 +197,7 @@ pub async fn spawn_test_server_with(opts: TestServerOptions) -> TestServer {
         web_ui_dir: web_ui_dir.clone(),
         pool: pool.clone(),
         config_path: config_path.clone(),
+        data_dir: data_dir.clone(),
     };
 
     // `port` here is the port the service is actually reachable on, which is
@@ -265,6 +266,7 @@ pub fn deps_for(s: &TestServer, config: impl FnOnce(&mut AppConfig)) -> ServerDe
         web_ui_dir: s.web_ui_dir.clone(),
         pool: s.pool.clone(),
         config_path: s.config_path.clone(),
+        data_dir: s.root.join("data"),
     }
 }
 

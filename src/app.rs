@@ -320,6 +320,7 @@ pub async fn run_service(
                 web_ui_dir,
                 pool: server_pool,
                 config_path: server_config_path,
+                data_dir: paths::data_dir(),
             },
             async move { server_shutdown.wait().await },
         )
