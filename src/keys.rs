@@ -463,6 +463,11 @@ pub(crate) async fn post_key(State(state): State<ServerState>, Json(new): Json<N
     let Some(role) = Role::parse(&new.role) else {
         return refused(StatusCode::UNPROCESSABLE_ENTITY, "bad_role");
     };
+    // Who asks for no token gives nobody a key that opens everything also
+    // afterwards, when there is one and the network can reach the service.
+    if role == Role::Admin && state.running.server.api_token.is_empty() {
+        return refused(StatusCode::CONFLICT, "token_needed");
+    }
     match state.keys.create(state.pool.clone(), name, role, "page").await {
         Ok((key, value)) => {
             let body = serde_json::json!({ "id": key.id, "name": key.name, "role": role.as_str(), "key": value });

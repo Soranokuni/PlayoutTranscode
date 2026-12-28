@@ -1357,7 +1357,8 @@ async fn run_as(
     // how a client learns what an older service does not have.
     let route = req.extensions().get::<axum::extract::MatchedPath>();
     if let Some(needs) = route.map(|r| needed(req.method(), r.as_str())).filter(|needs| caller.role < *needs) {
-        tracing::warn!("the key {:?} may not {} {}", key.name, req.method(), req.uri().path());
+        let path = crate::play::loggable_path(req.uri().path());
+        tracing::warn!("the key {:?} may not {} {}", key.name, req.method(), path);
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({

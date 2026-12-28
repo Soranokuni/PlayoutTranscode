@@ -238,6 +238,67 @@ async fn without_a_token_a_key_counts_and_everything_else_stays_open() {
 }
 
 #[tokio::test]
+async fn without_a_token_nobody_makes_a_key_that_opens_everything_later() {
+    let s = server(|_| {}).await;
+    let r = call(&s, Method::POST, "/api/v2/keys", "", Some(json!({ "name": "a", "role": "admin" }))).await;
+    assert_eq!((r.status().as_u16(), json_of(r).await), (409, json!({ "error": "token_needed" })));
+    assert!(db::list_keys(&s.pool).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_token_opens_also_when_the_keys_cannot_be_read() {
+    let s = with_token().await;
+    let r = |sql: &'static str| sqlx::query(sql).execute(&*s.pool);
+    r("ALTER TABLE api_keys RENAME TO away").await.unwrap();
+    let key = format!("ak_{}", "x".repeat(43));
+    let answer = call(&s, Method::GET, "/api/assets", &key, None).await;
+    assert_eq!((answer.status().as_u16(), json_of(answer).await), (503, json!({ "error": "database_unavailable" })));
+    assert_eq!(status(&s, Method::GET, "/api/assets", TOKEN).await, 200);
+    r("ALTER TABLE away RENAME TO api_keys").await.unwrap();
+    assert_eq!(status(&s, Method::GET, "/api/assets", &key).await, 401, "it reads them as soon as it can");
+}
+
+/// The service and its database say the same, also when nobody waits.
+#[tokio::test]
+async fn keys_are_made_and_taken_back_whole_when_the_client_leaves() {
+    let s = with_token().await;
+    let addr = s.addr;
+    let send = |request: String| async move {
+        let mut wire = tokio::net::TcpStream::connect(addr).await.unwrap();
+        wire.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_micros(300)).await;
+    };
+    let head = format!("Host: 127.0.0.1:{}\r\nX-Api-Token: {TOKEN}\r\nX-Confirm-Destructive: yes\r\n", s.port);
+    let body = json!({ "name": "a", "role": "read" }).to_string();
+    let make = format!(
+        "POST /api/v2/keys HTTP/1.1\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let shown = || async { json_of(call(&s, Method::GET, "/api/v2/keys", TOKEN, None).await).await["keys"].as_array().unwrap().clone() };
+    let same = || async {
+        // Until nothing moves any more.
+        let started = std::time::Instant::now();
+        loop {
+            let (memory, rows) = (shown().await.len(), db::list_keys(&s.pool).await.unwrap().len());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if memory == rows && shown().await.len() == memory {
+                return memory;
+            }
+            assert!(started.elapsed() < LONG, "{memory} and {rows}");
+        }
+    };
+    for _ in 0..20 {
+        send(make.clone()).await;
+    }
+    let made = same().await;
+    assert!(made > 0, "none got as far");
+    for key in shown().await {
+        send(format!("DELETE /api/v2/keys/{} HTTP/1.1\r\n{head}\r\n", key["id"].as_str().unwrap())).await;
+    }
+    assert!(same().await < made, "none got as far");
+}
+
+#[tokio::test]
 async fn wrong_keys_are_counted_and_the_right_one_still_opens() {
     let s = with_token().await;
     let (_, key) = new_key(&s, "a", "read").await;
@@ -467,6 +528,7 @@ async fn the_log_names_a_key_and_never_shows_it() {
     let body = json!({ "display_name": "B" });
     assert_eq!(call(&s, Method::PUT, &format!("/api/assets/{u}/rename"), &key, Some(body)).await.status(), 200);
     assert_eq!(status(&s, Method::GET, "/api/logs", &key).await, 403);
+    assert_eq!(status(&s, Method::POST, "/api/v2/play/its-ticket", &key).await, 403);
     assert_eq!(status(&s, Method::GET, &format!("/api/v2/events?token={key}x"), "").await, 401);
     drop(s.get(&format!("/api/v2/events?token={key}")).await);
     revoke(&s, &id).await;
@@ -482,6 +544,7 @@ async fn the_log_names_a_key_and_never_shows_it() {
     ] {
         assert_eq!(of(&line).len(), 1, "{line}: {:#?}", of(&name));
     }
+    assert!(of("its-ticket").is_empty(), "{:#?}", of("its-ticket"));
     assert!(of(&key).is_empty(), "{:#?}", of(&key));
     assert!(of(&sha256_hex(&key)).is_empty(), "{:#?}", of(&sha256_hex(&key)));
 }

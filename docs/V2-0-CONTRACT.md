@@ -474,7 +474,8 @@ GET    /api/v2/session    → { "role", "key_id": string|null, "name": string|nu
 ```
 
 - `key` is `ak_` and 43 more characters. This answer is the only place that ever has it: the database has its SHA-256.
-- 422 `bad_name` (1 to 64 characters, no control characters), `bad_role`; 409 `too_many_keys` (32); 404 `key_not_found`.
+- 422 `bad_name` (1 to 64 characters, no control characters), `bad_role`; 409 `too_many_keys` (32); 409 `token_needed`: no
+  `api_token` is set, and then there are no keys with the role `admin`; 404 `key_not_found`.
 - **Roles.** `read`: what only reads, `assets/batch`, `in-use/check` and `play` included. `aether`: that, and all that
   Aether does with assets, folders, the recycle bin, colours, uploads, replacements, `host-hint` and `in-use`, and
   `diagnostics`. `admin`: also settings, notifications, keys, logs, `/db/*`, the queue and the jobs, start and stop.
@@ -483,6 +484,8 @@ GET    /api/v2/session    → { "role", "key_id": string|null, "name": string|nu
   does not help, one with the role `needs` does. A path that does not exist answers a key as it answers the token.
 - **Taken back** holds from the next request on, which gets 401. Open events and a player break off, and so does an
   upload, which another key can go on with from its `offset`. A change that had begun is done to its end.
+- A key goes on working when the `api_token` changes, so that a new token does not cut off every Aether. Whoever changes
+  the token because somebody else had it has to look through the keys too.
 - A key that does not hold gets 401 also where no `api_token` is set. There a request with no key, or with some other
   text for a token, stays open on the PC itself as before.
 - 503 `database_unavailable`: the keys could not be read. The token is not looked up there and goes on working.
