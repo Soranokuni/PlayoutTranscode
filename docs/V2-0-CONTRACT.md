@@ -529,7 +529,9 @@ POST /api/v2/tls/new-certificate   with X-Confirm-Destructive: yes → 200, the 
   `allowed_hosts`.
 - A handshake has 10 s, and there are at most 32 at once and 8 from one address (in IPv6 one /64).
 - `<data_dir>/tls/identity.pem` holds the private key. Only the system, the administrators and the account of the
-  service can open it. It is in no backup: on a new disk the clients pair again.
+  service can open it. It is in no backup: on a new disk the clients pair again. After a change of that account it is
+  `certificate_unreadable` until the installer has run once more, which gives the new account its right to the file. The
+  fingerprint stays the same.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

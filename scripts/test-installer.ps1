@@ -582,6 +582,23 @@ try {
     Is "the folder itself" (Get-Rights $else).GetSecurityDescriptorSddlForm("Access") $rights
     Is "the service there" (Test-Mine "$else\config.toml") $true
     Is "the log warns" ([IO.File]::ReadAllText($LogFile) -match "is open again") $true
+    # The key of the encrypted port, as the account that the service had before has closed it.
+    function Set-Key($dir) {
+        New-Item -ItemType Directory $dir -Force | Out-Null; [IO.File]::WriteAllText("$dir\identity.pem", "x")
+        & icacls.exe "$dir\identity.pem" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-19:F" | Out-Null
+    }
+    foreach ($dir in $own, $else) {
+        New-Settings $dir; Set-Key "$dir\tls"
+        Is "the key is closed to the account of now" (Test-Mine "$dir\tls\identity.pem") $false
+        Close-Settings
+        Is "the service has its key, in $(Split-Path $dir -Leaf)" "$(Test-Mine "$dir\tls\identity.pem") $(Test-Open "$dir\tls\identity.pem")" "True False"
+        Remove-Item -LiteralPath "$dir\tls" -Recurse
+    }
+    Set-Key "$root\of somebody"; & cmd.exe /c mklink /J "$own\tls" "$root\of somebody" | Out-Null
+    New-Settings $own; Close-Settings
+    Is "not through a link" (Test-Mine "$root\of somebody\identity.pem") $false
+    [IO.Directory]::Delete("$own\tls")
+    & icacls.exe "$root\of somebody\identity.pem" /reset | Out-Null      # or it cannot be deleted
     # An account that Windows does not know, and no folder at all.
     $keepMe = $me; $me = "nobody-of-this-pc\at all"
     New-Settings (Join-Path $env:ProgramData "PlayoutTranscode"); Close-Settings
