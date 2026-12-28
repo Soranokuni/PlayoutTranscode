@@ -376,6 +376,12 @@ function Close-Settings($answer) {
             $why = if ($media) { $media.Why } else { "$folder is not a folder of the service alone" }
             if ($files) { Log "Only the settings were closed now, and not $folder with everything in it: $why. A config.toml that somebody puts there from a copy is open again, until this runs again." }
         }
+        # The key of the encrypted port lets in nobody but the account that made it. After a change of the account
+        # every Aether would have to pair again. Not through a link: what it stands for is not ours.
+        $tls = Join-Path $data.FullName "tls"; $key = Join-Path $tls "identity.pem"
+        try {
+            if ((Test-Any $key) -and -not ($tls, $key | Where-Object { (Get-Item -LiteralPath $_ -Force).Attributes -band $link })) { Add-Owners $key $service "None"; Close-One $key -ByItself }
+        } catch { Log "The service may not be able to read $($key): $($_.Exception.Message)" }
         # Media that came after an earlier upgrade had closed it, by hand. Not for a "perhaps": a NAS that is off
         # would open the database to everybody.
         if ($media) {
@@ -674,6 +680,7 @@ function Remove-Data {
         # The last of each: what SQLite had open beside it when the service was cut off.
         "backups" = "media_assets-*.db", ".media_assets-*.tmp", ".media_assets-*.tmp-*", "pre-migration-*.db", ".pre-migration-*.tmp", ".pre-migration-*.tmp-*"
         "logs" = "*.log", "*.????-??-??"
+        "tls" = "identity.pem", "identity.tmp"
         "previews" = "*.thumb.jpg", "*.film.jpg", "*.wave.json", "*.tmp"
         "bin" = "ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "*.exe.old", "ffmpeg-temp.zip"
     }

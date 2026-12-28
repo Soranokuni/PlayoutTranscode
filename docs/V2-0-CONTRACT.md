@@ -492,7 +492,46 @@ GET    /api/v2/session    → { "role", "key_id": string|null, "name": string|nu
 - `last_used_at` is written at most every 10 minutes. `session` tells a client who it is: `admin` with the token or
   where none is needed. `https` is whether this request came encrypted.
 - The audit log has `key="<name>"` for each change made with one.
+- A backup of the database has the keys of its day. One that was taken back after it holds again when that backup is
+  restored, and one that was made after it is gone. So look through the list after every restore.
 - An older version does not know the keys, leaves them where they are, and lets only the token in.
+
+## 6n. The encrypted port (4.0.0, additive)
+
+A second port with TLS 1.3, for an Aether or a page on another computer, while the plain one stays on this computer.
+Off by default, and then there is no port, no certificate and no timer. Both ports are the same service.
+
+```
+GET  /api/v2/tls  → { "enabled", "port", "bind_address", "state": "off"|"on"|"failed", "error": string|null,
+                      "fingerprint": string|null, "names": [string], "addresses": [string],
+                      "http": { "port", "bind_address", "on_network": bool } }
+PUT  /api/v2/tls  { "enabled"?, "port"?, "bind_address"?, "confirm_lockout"? } → 200, the body of GET
+POST /api/v2/tls/new-certificate   with X-Confirm-Destructive: yes → 200, the body of GET
+```
+
+- `PUT` holds at once, without a restart, and answers when the port is open, closed or has failed. The same settings
+  again mean "try now" when it is not open. It changes only `[tls]` in `config.toml`, as in §6i, with the same `409`
+  and `500` refusals; `PUT /api/config` never touches the section. 422 `bad_port`, `bad_address`. 409 `{ "error":
+  "confirm_needed", "lockout": ["tls"] }` when the change comes through the encrypted port itself: send it again with
+  `"confirm_lockout": true`. What is open on the old port has 5 s to end.
+- `bind_address` is `*` for every address, IPv4 and IPv6, also those the computer gets later, or one address.
+- `error`, with `state` `failed`: `port_taken` (also when it is the number of the plain port), `address_not_here`, `token_needed` (it would be open to the network
+  without an `api_token`), `certificate_missing`, `certificate_unreadable`, `certificate_changed`. The rest of the
+  service goes on, and it is tried again every 30 s.
+- **The certificate** is self-signed, ECDSA P-256, and is made when the port opens for the first time. `fingerprint` is
+  the SHA-256 of the whole certificate (DER), 64 lower-case hex digits. A client compares that, and has the signature
+  of the handshake checked; it does not look at names or dates, which say nothing here. No address or name of the
+  computer is in it, so none that changes makes a new one necessary. When the file is lost or is another, nothing new is made by
+  itself, and one that the service did not make is not taken: that is what `new-certificate` is for, after which every client has to be told the new fingerprint.
+- `names` and `addresses` are how this computer can be found now, to pick one from. They are not kept.
+- The checks of the plain port hold here too: the token or a key, `X-Aether-Client` for a browser, the `Host` name. With one
+  difference: a request with a token or key that holds is accepted under any `Host`, so a DNS alias needs no
+  `allowed_hosts`.
+- A handshake has 10 s, and there are at most 32 at once and 8 from one address (in IPv6 one /64).
+- `<data_dir>/tls/identity.pem` holds the private key. Only the system, the administrators and the account of the
+  service can open it. It is in no backup: on a new disk the clients pair again. After a change of that account it is
+  `certificate_unreadable` until the installer has run once more, which gives the new account its right to the file. The
+  fingerprint stays the same.
 
 ## 7. SSE event stream (`GET /api/events`, `src/server.rs:412-424`)
 

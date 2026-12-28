@@ -63,6 +63,8 @@ const ROUTES: &[(&str, &str, Role)] = {
     &[
         ("GET", "/health", Read),
         ("GET", "/session", Read),
+        ("GET PUT", "/tls", Admin),
+        ("POST", "/tls/new-certificate", Admin),
         ("GET", "/events", Read),
         // Folders and settings. The token and the passwords are not in it.
         ("GET", "/config", Read),
@@ -491,13 +493,16 @@ pub(crate) async fn delete_key(State(state): State<ServerState>, Path(id): Path<
 }
 
 /// `GET /api/v2/session`: what the one who asks may do.
-pub(crate) async fn get_session(Extension(caller): Extension<Caller>) -> Json<serde_json::Value> {
+pub(crate) async fn get_session(
+    Extension(caller): Extension<Caller>,
+    encrypted: Option<Extension<crate::tls::Encrypted>>,
+) -> Json<serde_json::Value> {
     let key = caller.key.as_ref();
     Json(serde_json::json!({
         "role": caller.role.as_str(),
         "key_id": key.map(|k| &k.id),
         "name": key.map(|k| &k.name),
-        "https": false,
+        "https": encrypted.is_some(),
     }))
 }
 

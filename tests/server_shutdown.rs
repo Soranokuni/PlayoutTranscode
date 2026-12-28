@@ -6,6 +6,9 @@
 //! without a real Service Control Manager, which is what
 //! `scripts/verify-service.ps1` is for.
 
+#[path = "common/encrypted.rs"]
+mod encrypted;
+
 use playout_transcode::app::ShutdownToken;
 use playout_transcode::bootstrap::ToolchainStatus;
 use playout_transcode::config::AppConfig;
@@ -76,6 +79,7 @@ async fn fixture(tag: &str) -> (TempTree, ServerDeps) {
         web_ui_dir: web_ui,
         pool,
         config_path: root.join("config.toml"),
+        data_dir: root.clone(),
     };
 
     (TempTree(root), deps)
@@ -122,6 +126,39 @@ async fn the_server_drains_when_the_shutdown_token_fires() {
     // The listener is gone: the port can be bound again.
     let rebind = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await;
     assert!(rebind.is_ok(), "the port was still held after shutdown");
+}
+
+/// With an open stream on the encrypted port, which would never end by itself.
+#[tokio::test]
+async fn the_encrypted_port_closes_with_the_service() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_tree, deps) = fixture("encrypted").await;
+    let (port, encrypted_port) = (free_port().await, free_port().await);
+    {
+        let mut config = deps.config.lock();
+        (config.tls.enabled, config.tls.port, config.tls.bind_address) = (true, encrypted_port, "127.0.0.1".into());
+    }
+    let shutdown = ShutdownToken::new();
+    let token = shutdown.clone();
+    let server = tokio::spawn(async move {
+        server::run_server_with_shutdown(port, "127.0.0.1", deps, async move { token.wait().await }).await
+    });
+    let at = ([127, 0, 0, 1], encrypted_port).into();
+    let started = std::time::Instant::now();
+    let mut events = loop {
+        match encrypted::connect(at, None).await {
+            Ok((stream, _)) => break stream,
+            Err(e) => assert!(started.elapsed() < Duration::from_secs(20), "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    events.write_all(format!("GET /api/events HTTP/1.1\r\nHost: {at}\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(events.read(&mut [0; 1024]).await.unwrap() > 0);
+
+    shutdown.trigger();
+    let result = tokio::time::timeout(Duration::from_secs(12), server).await.expect("it does not end").unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(tokio::net::TcpStream::connect(at).await.is_err(), "the port is closed");
 }
 
 #[tokio::test]

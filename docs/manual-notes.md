@@ -133,5 +133,15 @@ written from this list.
 - **Keys.** Besides the one API key that opens everything, each Aether, page or program can have its own, with a role:
   only looking, what Aether needs, or everything. One that is taken back stops working at once, also in the middle of
   an upload or a film, and the others do not notice. Going back to an older version, only the old API key works.
+- **Another computer.** The service can have a second, encrypted port for an Aether or a browser on another PC. It opens
+  and closes without a restart, so nothing that is being encoded stops. **The port has to be opened by hand** in the
+  Windows Firewall of this PC, as an inbound rule for TCP 4354, or the number it was given: a service has no screen to
+  ask on, and the installer makes no rule. A browser warns about the certificate the first time, because no company has signed it: compare the
+  fingerprint with the one on the page.
+- **After the service gets another account**, for example for a NAS, run the installer once more. It gives the new
+  account the settings and the key of the encrypted port. No new certificate and no new pairing is needed.
+- **After restoring an old copy of the database**, open the list of keys. A key that was taken back after that copy was
+  made works again, and has to be taken back once more. If the copy is from before the encrypted port was first opened,
+  the port says `certificate_changed`: make a new certificate, and pair again.
 - The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
   changes they have to be typed again, and so has the password after a change of server, port, security or user.

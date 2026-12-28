@@ -49,6 +49,9 @@ pub struct ServerState {
     pub(crate) in_use: Arc<crate::in_use::InUse>,
     pub(crate) players: Arc<crate::play::Players>,
     pub(crate) keys: crate::keys::Keys,
+    auth: Arc<Auth>,
+    pub(crate) tls: Arc<crate::tls::Door>,
+    pub(crate) data_dir: Arc<std::path::PathBuf>,
 }
 
 /// Everything `build_router` and `run_server` need, so the argument list stays
@@ -65,6 +68,8 @@ pub struct ServerDeps {
     /// The file the config was loaded from, which `--config` may have put
     /// anywhere. Changes made through the API are saved back to it.
     pub config_path: std::path::PathBuf,
+    /// Where the certificate of the encrypted port is.
+    pub data_dir: std::path::PathBuf,
 }
 
 pub async fn run_server(port: u16, bind_address: &str, deps: ServerDeps) -> Result<(), String> {
@@ -94,7 +99,14 @@ pub async fn run_server_with_shutdown(
 
     tracing::info!("PlayoutTranscode web UI listening on http://{}", addr);
 
-    let app = build_router(port, bind_address, deps);
+    let tls = deps.config.lock().tls.clone();
+    let (state, app) = build(port, bind_address, deps);
+    if tls.enabled {
+        let state = state.clone();
+        // Not waited for: this port must not open later because of the other.
+        tokio::spawn(async move { state.tls.clone().set(&state, tls).await });
+    }
+    let door = state.tls;
     // `into_make_service_with_connect_info` so the peer address reaches the
     // handlers. Without it the `ConnectInfo` extractor the T1-5 audit
     // middleware uses is never populated and every destructive operation was
@@ -103,9 +115,17 @@ pub async fn run_server_with_shutdown(
     // Ctrl-C used to drop the process with in-flight DB writes and the SQLite
     // pool mid-write (F-30). Stop accepting, let open requests finish.
     axum::serve(listener, service)
-        .with_graceful_shutdown(shutdown_signal(shutdown))
+        .with_graceful_shutdown({
+            let door = door.clone();
+            async move {
+                shutdown_signal(shutdown).await;
+                door.close();
+            }
+        })
         .await
-        .map_err(|e| format!("Server error: {}", e))
+        .map_err(|e| format!("Server error: {}", e))?;
+    door.closed().await;
+    Ok(())
 }
 
 async fn shutdown_signal(external: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -136,6 +156,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// the `Host` guard compare against, so a test serving on an ephemeral port
 /// must pass that same port here.
 pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
+    build(port, bind_address, deps).1
+}
+
+fn build(port: u16, bind_address: &str, deps: ServerDeps) -> (ServerState, Router) {
     let ServerDeps {
         jobs,
         config,
@@ -144,6 +168,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         web_ui_dir,
         pool,
         config_path,
+        data_dir,
     } = deps;
     let state_toolchain = Arc::new(toolchain_status);
     let running = {
@@ -191,7 +216,24 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         in_use: Arc::default(),
         players: Arc::default(),
         keys,
+        auth,
+        tls: Arc::default(),
+        data_dir: Arc::new(data_dir),
     };
+    if state.auth.token.is_empty() {
+        tracing::info!("API token not set; loopback-only mode");
+    } else {
+        tracing::info!("API token required on /api/** (health endpoints exempt)");
+    }
+    let app = router_for(&state, port, bind_address);
+    (state, app)
+}
+
+/// The application behind one port. All of them have the same state, and each
+/// its own idea of what a request may call this computer.
+pub(crate) fn router_for(state: &ServerState, port: u16, bind_address: &str) -> Router {
+    let state = state.clone();
+    let (running, auth) = (state.running.clone(), state.auth.clone());
 
     let api = Router::new()
         .route("/health", get(health))
@@ -309,6 +351,8 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .route("/keys", get(crate::keys::get_keys).post(crate::keys::post_key))
         .route("/keys/{id}", delete(crate::keys::delete_key))
         .route("/session", get(crate::keys::get_session))
+        .route("/tls", get(crate::tls::get_tls).put(crate::tls::put_tls))
+        .route("/tls/new-certificate", post(crate::tls::post_new_certificate))
         .route("/in-use", get(crate::in_use::get_in_use).put(crate::in_use::put_in_use))
         .route("/in-use/check", post(crate::in_use::post_check))
         .route("/metrics", get(get_metrics_v2))
@@ -332,12 +376,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
     let allowed_origins = allowed_origin_list(port, &running.server.allowed_origins);
     let hosts = Arc::new(HostRules::new(port, bind_address, &running.server.allowed_hosts));
     let cors = build_cors(&allowed_origins);
-
-    if running.server.api_token.is_empty() {
-        tracing::info!("API token not set; loopback-only mode");
-    } else {
-        tracing::info!("API token required on /api/** (health endpoints exempt)");
-    }
+    let guard_auth = auth.clone();
 
     // `/api/events` is a long-lived SSE stream, so it is mounted here rather
     // than inside the nested routers, to sit outside the request timeout — a 30 s cap would cut every client's stream.
@@ -349,7 +388,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
     // for a client that went silent.
     let pieces = Router::new().route("/api/v2/ingest/{uuid}", put(put_ingest));
 
-    let announce_jobs = jobs.clone();
+    let announce_jobs = state.jobs.clone();
     let timed = Router::new()
         .nest("/api/v2", api_v2)
         .nest("/api", api)
@@ -377,7 +416,7 @@ pub fn build_router(port: u16, bind_address: &str, deps: ServerDeps) -> Router {
         .layer(axum::middleware::from_fn(require_client_header))
         .layer(cors)
         .layer(axum::middleware::from_fn(move |req, next| {
-            host_guard(hosts.clone(), req, next)
+            host_guard(hosts.clone(), guard_auth.clone(), req, next)
         }))
         .layer(axum::middleware::from_fn(limit_body))
         .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
@@ -809,6 +848,7 @@ fn is_destructive(method: &axum::http::Method, path: &str) -> bool {
                     | "/folders/trash"
                     | "/jobs/retry-failed"
                     | "/service/stop"
+                    | "/tls/new-certificate"
             )
         }
         axum::http::Method::PUT => matches!(p, "/config" | "/notifications" | "/folders/trash"),
@@ -880,6 +920,9 @@ const AUDIT_FIELDS: &[&str] = &[
     "after",
     "name",
     "role",
+    "enabled",
+    "port",
+    "bind_address",
 ];
 
 /// Longest value the audit log shows. The names are user text.
@@ -1159,6 +1202,10 @@ fn presented_token(headers: &header::HeaderMap, query: Option<&str>) -> Option<S
     None
 }
 
+fn shown_by(req: &axum::extract::Request) -> Option<String> {
+    presented_token(req.headers(), req.uri().query().filter(|_| is_event_stream(req.uri().path())))
+}
+
 /// Minimal percent-decoding for the `token=` query parameter. The token
 /// alphabet is URL-safe base64, so this only has to cope with a client that
 /// encoded it anyway.
@@ -1201,6 +1248,14 @@ pub(crate) struct FailedAttempts {
     seen: Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
 }
 
+/// What one host has for itself: an address, or in IPv6 a whole /64.
+pub(crate) fn one_host(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => std::net::Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+        v4 => v4,
+    }
+}
+
 impl FailedAttempts {
     /// Count one wrong token. `Some(wait)` when the address is over the limit,
     /// with the time until its window ends, and whether this one crossed it.
@@ -1209,13 +1264,7 @@ impl FailedAttempts {
         ip: std::net::IpAddr,
         now: std::time::Instant,
     ) -> Option<(std::time::Duration, bool)> {
-        let ip = match ip.to_canonical() {
-            // One host owns a whole /64, so count that and not the address.
-            std::net::IpAddr::V6(v6) => {
-                std::net::Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into()
-            }
-            v4 => v4,
-        };
+        let ip = one_host(ip);
         let fresh = |start: std::time::Instant| now.duration_since(start) < FAILED_ATTEMPT_WINDOW;
         let mut seen = self.seen.lock();
         if !seen.contains_key(&ip) && seen.len() >= MAX_TRACKED_ADDRESSES {
@@ -1271,6 +1320,14 @@ impl Auth {
             _ => Ok(self.token.is_empty().then_some(Caller::ADMIN)),
         }
     }
+
+    /// Whether the request brings a token or a key that holds. Not whether it
+    /// may come in: without a token everybody on this computer may.
+    async fn holds(&self, shown: Option<String>) -> bool {
+        let Some(shown) = shown else { return false };
+        let caller = self.caller(Some(&shown)).await;
+        caller.is_ok_and(|c| c.is_some_and(|c| c.key.is_some() || !self.token.is_empty()))
+    }
 }
 
 /// Require `server.api_token`, or a key whose role is enough, on every
@@ -1289,8 +1346,7 @@ async fn require_token(
         return next.run(req).await;
     }
 
-    let query = req.uri().query().filter(|_| is_event_stream(path));
-    let provided = presented_token(req.headers(), query);
+    let provided = shown_by(&req);
     let caller = match auth.caller(provided.as_deref()).await {
         Ok(caller) => caller,
         Err(e) => {
@@ -1627,6 +1683,7 @@ pub fn own_host_names() -> Vec<String> {
 /// network, which is easier to reach that way, did not.
 async fn host_guard(
     rules: Arc<HostRules>,
+    auth: Arc<Auth>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -1637,7 +1694,13 @@ async fn host_guard(
         .get(header::HOST)
         .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
         .unwrap_or_default();
-    if !host.is_empty() && !rules.accepts(&host) {
+    let mut accepted = host.is_empty() || rules.accepts(&host);
+    // A page of somebody else has no key. So over the encrypted port one that
+    // holds is enough, by whatever name a domain has for this computer.
+    if !accepted && req.extensions().get::<crate::tls::Encrypted>().is_some() {
+        accepted = auth.holds(shown_by(&req)).await;
+    }
+    if !accepted {
         tracing::warn!(
             "rejected a request for host {:?}; add the name to server.allowed_hosts if it is yours",
             host
@@ -2785,8 +2848,8 @@ fn config_changes(old: &AppConfig, new: &AppConfig) -> String {
 /// What this process was started with. `[server]` and `[logging]` are read once:
 /// a change that is saved holds from the next start, all of it together.
 pub(crate) struct Running {
-    port: u16,
-    bind_address: String,
+    pub(crate) port: u16,
+    pub(crate) bind_address: String,
     pub(crate) server: crate::config::ServerConfig,
     logging: crate::config::LoggingConfig,
 }
@@ -3085,13 +3148,15 @@ fn change_config(state: &ServerState, config_path: &std::path::Path, body: Confi
         return refused(StatusCode::CONFLICT, serde_json::json!({"error": "confirm_needed", "lockout": lockout}));
     }
 
-    let saved = match crate::config_file::save(config_path, &current, &patched) {
+    let mut saved = match crate::config_file::save(config_path, &current, &patched) {
         Ok(c) => c,
         Err(e) => return save_refused(config_path, e),
     };
 
     let detail = AuditDetail::new("/api/config", config_changes(&current, &saved));
     state.service_handle.air_guard.configure(&saved.air_guard);
+    // What somebody wrote there by hand holds after a restart.
+    saved.tls = current.tls;
     *state.config.lock() = saved;
     // What was refused is no longer what is configured.
     state.service_handle.clear_start_error(StartBlock::Settings);

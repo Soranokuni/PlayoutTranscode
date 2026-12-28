@@ -582,6 +582,27 @@ try {
     Is "the folder itself" (Get-Rights $else).GetSecurityDescriptorSddlForm("Access") $rights
     Is "the service there" (Test-Mine "$else\config.toml") $true
     Is "the log warns" ([IO.File]::ReadAllText($LogFile) -match "is open again") $true
+    # The key of the encrypted port, as the account that the service had before has closed it.
+    function Set-Key($dir) {
+        New-Item -ItemType Directory $dir -Force | Out-Null; [IO.File]::WriteAllText("$dir\identity.pem", "x")
+        & icacls.exe "$dir\identity.pem" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-19:F" | Out-Null
+    }
+    foreach ($dir in $own, $else) {
+        New-Settings $dir; Set-Key "$dir\tls"
+        Is "the key is closed to the account of now" (Test-Mine "$dir\tls\identity.pem") $false
+        Close-Settings
+        Is "the service has its key, in $(Split-Path $dir -Leaf)" "$(Test-Mine "$dir\tls\identity.pem") $(Test-Open "$dir\tls\identity.pem")" "True False"
+        $first = (Get-Rights "$dir\tls\identity.pem").GetSecurityDescriptorSddlForm("Access")
+        Close-Settings
+        Is "nothing new for it the second time" (Get-Rights "$dir\tls\identity.pem").GetSecurityDescriptorSddlForm("Access") $first
+        Remove-Item -LiteralPath "$dir\tls" -Recurse
+    }
+    Set-Key "$root\of somebody"; & cmd.exe /c mklink /J "$own\tls" "$root\of somebody" | Out-Null
+    function Get-Far { "$((Get-Item -LiteralPath "$own\tls" -Force).Attributes) $((Get-Rights "$root\of somebody\identity.pem").GetSecurityDescriptorSddlForm("Access"))" }
+    New-Settings $own; $first = Get-Far; Close-Settings
+    Is "nothing changes through a link" (Get-Far) $first
+    [IO.Directory]::Delete("$own\tls")
+    & icacls.exe "$root\of somebody\identity.pem" /reset | Out-Null      # or it cannot be deleted
     # An account that Windows does not know, and no folder at all.
     $keepMe = $me; $me = "nobody-of-this-pc\at all"
     New-Settings (Join-Path $env:ProgramData "PlayoutTranscode"); Close-Settings
@@ -684,8 +705,8 @@ try {
     $Language = "en"; $ForgetLimit = 3; $fake = $null; $app = $keep
 
     Case "again over the same data, and removed with it"
-    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews" | Out-Null
-    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json") { Set-Content -LiteralPath $f "x" }
+    $films = "$data\media"; New-Item -ItemType Directory -Force $films, "$films\sidecars", "$data\previews", "$data\tls" | Out-Null
+    foreach ($f in "$films\film.mp4", "$films\sidecars\film.uuid.json", "$data\bin.txt", "$data\logs\notes.txt", "$data\film.mp4", "$data\previews\1.thumb.jpg", "$data\hardware-test.json", "$data\tls\identity.pem", "$data\tls\identity.tmp") { Set-Content -LiteralPath $f "x" }
     $log = [IO.File]::ReadAllText("$data\logs\installer.log")
     function Read-Places { & $realPlaces; if (-not $script:Svc) { $script:DataDir = $data; $script:ConfigPath = "$data\config.toml" } }
     Is "exit code" (Run "Install" (New-Version "h")) 0

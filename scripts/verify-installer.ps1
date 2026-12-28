@@ -304,24 +304,42 @@ try {
     $other = "NT AUTHORITY\NetworkService"
     & icacls.exe $data /inheritance:e | Out-Null
     & icacls.exe $media /grant "${other}:(OI)(CI)M" /T /Q | Out-Null
+    # With the encrypted port open. Its key was made by the account of before, and every Aether knows it.
+    $text = [IO.File]::ReadAllText("$data\config.toml")
+    function Get-Tls { Wait-For "the encrypted port" { $t = Invoke-RestMethod "$api/api/v2/tls" -UseBasicParsing; if ($t.state -ne "off") { "$($t.state) $($t.error) $($t.fingerprint)" } } }
+    [void](Send-Json Put "/api/v2/tls" @{ enabled = $true; port = 4354; bind_address = "127.0.0.1" })
+    $tls = Get-Tls
+    Is "the encrypted port is open" ($tls -match "^on  [0-9a-f]{64}$") $true
+    Is "an ordinary user reads" (Get-Readable "$data\tls\identity.pem") "no identity.pem"
     function Set-Account($to) { Is "Windows changes the account" (Get-Svc | Invoke-CimMethod -MethodName Change -Arguments @{ StartName = $to; StartPassword = "" }).ReturnValue 0 }
     Set-Account $other
     Is "exit code" (Install-Setup) 0
     Is "account" "$((Get-Svc).StartName) $((Get-Svc).State)" "$other Running"
+    Is "the same encrypted port" (Get-Tls) $tls
+    Is "an ordinary user reads" (Get-Readable "$data\tls\identity.pem") "no identity.pem"
     Assert-Closed
     Set-Account "NT AUTHORITY\LocalService"
     Is "exit code" (Install-Setup) 0
+    Is "and with the first account" (Get-Tls) $tls
+    [IO.File]::WriteAllText("$data\config.toml", $text)
+    Restart-Service $name
+    [void](Wait-For "the service" { Get-Assets })
     Assert-New
 
     Case "while an encode is running"
     $began = Get-Date
     New-Film "long" 120 "1920x1080"
-    $encoding = { Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" }
-    [void](Wait-For "the encode" $encoding)
-    $id = (Get-Svc).ProcessId
+    $job = { $all = Invoke-RestMethod "$api/api/jobs" -UseBasicParsing; $all | Where-Object { $_.input_path -like "*\long.mp4" } }
+    # One FFmpeg measures before the one that encodes, and in between there is none. So it is the
+    # long one that counts, and it must be the same process afterwards: one that was started again is not.
+    $encoder = { (Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe' AND ParentProcessId=$((Get-Svc).ProcessId)" | Where-Object { $_.CommandLine -match "libx264" }).ProcessId }
+    [void](Wait-For "the encode" { $j = & $job; $j.phase -eq "encoding" -and $j.current_frame -gt 0 -and (& $encoder) })
+    $try = { $j = & $job; "$($j.id) $($j.state) $($j.phase), attempt $($j.attempt)" }
+    $id = (Get-Svc).ProcessId; $was = & $try; $process = & $encoder
     Is "exit code" (Install-Setup -Now) 10
     Is "the service was left alone" (Get-Svc).ProcessId $id
-    Is "the encode was running all the time" ([bool](& $encoding)) $true
+    Is "the encode was running all the time" (& $encoder) $process
+    Is "and its job is the same" (& $try) $was
     Is "exit code with /YES" (Install-Setup "/YES" -Now) 0
     # The service of now has its own: it encodes again, and makes the previews after that.
     $left = { @(Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" | Where-Object { $_.ParentProcessId -ne (Get-Svc).ProcessId }).Count }

@@ -42,6 +42,7 @@ pub mod replace;
 pub mod server;
 pub mod service_handle;
 pub mod subtitles;
+pub mod tls;
 pub mod upload;
 pub mod watcher;
 
