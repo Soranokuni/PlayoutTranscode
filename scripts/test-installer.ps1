@@ -592,11 +592,15 @@ try {
         Is "the key is closed to the account of now" (Test-Mine "$dir\tls\identity.pem") $false
         Close-Settings
         Is "the service has its key, in $(Split-Path $dir -Leaf)" "$(Test-Mine "$dir\tls\identity.pem") $(Test-Open "$dir\tls\identity.pem")" "True False"
+        $first = (Get-Rights "$dir\tls\identity.pem").GetSecurityDescriptorSddlForm("Access")
+        Close-Settings
+        Is "nothing new for it the second time" (Get-Rights "$dir\tls\identity.pem").GetSecurityDescriptorSddlForm("Access") $first
         Remove-Item -LiteralPath "$dir\tls" -Recurse
     }
     Set-Key "$root\of somebody"; & cmd.exe /c mklink /J "$own\tls" "$root\of somebody" | Out-Null
-    New-Settings $own; Close-Settings
-    Is "not through a link" (Test-Mine "$root\of somebody\identity.pem") $false
+    function Get-Far { "$((Get-Item -LiteralPath "$own\tls" -Force).Attributes) $((Get-Rights "$root\of somebody\identity.pem").GetSecurityDescriptorSddlForm("Access"))" }
+    New-Settings $own; $first = Get-Far; Close-Settings
+    Is "nothing changes through a link" (Get-Far) $first
     [IO.Directory]::Delete("$own\tls")
     & icacls.exe "$root\of somebody\identity.pem" /reset | Out-Null      # or it cannot be deleted
     # An account that Windows does not know, and no folder at all.

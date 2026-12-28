@@ -264,6 +264,20 @@ async fn changes_at_the_same_time_leave_one_truth() {
     }
 }
 
+/// The second finds nothing left to change, and still answers when it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_who_ask_for_the_same_both_hear_how_it_is_afterwards() {
+    let s = with_token().await;
+    let port = free_port().await;
+    for round in 0..40 {
+        let enabled = round % 2 == 0;
+        let set = || plain(&s, Method::PUT, "/api/v2/tls", Some(json!({ "enabled": enabled, "port": port, "bind_address": "127.0.0.1" })));
+        let (a, b) = tokio::join!(set(), set());
+        let wanted = if enabled { "on" } else { "off" };
+        assert_eq!((&a.1["state"], &b.1["state"]), (&json!(wanted), &json!(wanted)), "round {round}");
+    }
+}
+
 #[tokio::test]
 async fn a_change_is_finished_when_its_client_leaves() {
     let s = with_token().await;
