@@ -492,6 +492,8 @@ GET    /api/v2/session    → { "role", "key_id": string|null, "name": string|nu
 - `last_used_at` is written at most every 10 minutes. `session` tells a client who it is: `admin` with the token or
   where none is needed. `https` is whether this request came encrypted.
 - The audit log has `key="<name>"` for each change made with one.
+- A backup of the database has the keys of its day. One that was taken back after it holds again when that backup is
+  restored, and one that was made after it is gone. So look through the list after every restore.
 - An older version does not know the keys, leaves them where they are, and lets only the token in.
 
 ## 6n. The encrypted port (4.0.0, additive)
@@ -513,14 +515,14 @@ POST /api/v2/tls/new-certificate   with X-Confirm-Destructive: yes → 200, the 
   "confirm_needed", "lockout": ["tls"] }` when the change comes through the encrypted port itself: send it again with
   `"confirm_lockout": true`. What is open on the old port has 5 s to end.
 - `bind_address` is `*` for every address, IPv4 and IPv6, also those the computer gets later, or one address.
-- `error`, with `state` `failed`: `port_taken`, `address_not_here`, `token_needed` (it would be open to the network
+- `error`, with `state` `failed`: `port_taken` (also when it is the number of the plain port), `address_not_here`, `token_needed` (it would be open to the network
   without an `api_token`), `certificate_missing`, `certificate_unreadable`, `certificate_changed`. The rest of the
   service goes on, and it is tried again every 30 s.
 - **The certificate** is self-signed, ECDSA P-256, and is made when the port opens for the first time. `fingerprint` is
   the SHA-256 of the whole certificate (DER), 64 lower-case hex digits. A client compares that, and has the signature
   of the handshake checked; it does not look at names or dates, which say nothing here. No address or name of the
   computer is in it, so none that changes makes a new one necessary. When the file is lost or is another, nothing new is made by
-  itself: that is what `new-certificate` is for, after which every client has to be told the new fingerprint.
+  itself, and one that the service did not make is not taken: that is what `new-certificate` is for, after which every client has to be told the new fingerprint.
 - `names` and `addresses` are how this computer can be found now, to pick one from. They are not kept.
 - The checks of the plain port hold here too: the token or a key, `X-Aether-Client` for a browser, the `Host` name. With one
   difference: a request with a token or key that holds is accepted under any `Host`, so a DNS alias needs no

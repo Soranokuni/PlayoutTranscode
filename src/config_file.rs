@@ -7,6 +7,7 @@
 
 use crate::config::AppConfig;
 use crate::notify::{Notifications, Settings};
+use crate::tls::Tls;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -54,7 +55,14 @@ pub fn save_tls(path: &Path, current: &AppConfig, patched: &AppConfig) -> Result
         true => Ok(()),
         false => Err("what was changed by hand in [tls] does not go with this".into()),
     };
-    save_if(path, current, patched, same).map(|_| ())
+    // What the service has in the place of a section that it cannot read is not
+    // what the file says, so there all of it is written.
+    let mut before = current.clone();
+    if fs::read_to_string(path).is_ok_and(|text| Tls::is_broken_in(&text)) {
+        let Tls { enabled, port, .. } = patched.tls;
+        before.tls = Tls { enabled: !enabled, port: !port, bind_address: String::new() };
+    }
+    save_if(path, &before, patched, same).map(|_| ())
 }
 
 fn save_if(

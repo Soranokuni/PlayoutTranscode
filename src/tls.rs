@@ -60,6 +60,15 @@ impl Default for Tls {
 impl<'de> Deserialize<'de> for Tls {
     /// A mistake in the section closes this port, and not the service.
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::read(toml::Value::deserialize(d)?).unwrap_or_else(|why| {
+            tracing::warn!("[tls] in config.toml cannot be read, so the encrypted port stays closed: {}", why.trim());
+            Self::default()
+        }))
+    }
+}
+
+impl Tls {
+    fn read(section: toml::Value) -> Result<Self, String> {
         #[derive(Deserialize)]
         #[serde(default)]
         struct Read {
@@ -73,16 +82,19 @@ impl<'de> Deserialize<'de> for Tls {
                 Self { enabled, port, bind_address }
             }
         }
-        let read = toml::Value::deserialize(d)?.try_into::<Read>().map_err(|e| e.message().to_string());
-        let read = read.map(|Read { enabled, port, bind_address }| Self { enabled, port, bind_address });
-        Ok(read.and_then(|tls| tls.check().map(|()| tls).map_err(String::from)).unwrap_or_else(|why| {
-            tracing::warn!("[tls] in config.toml cannot be read, so the encrypted port stays closed: {}", why.trim());
-            Self::default()
-        }))
+        let read = section.try_into::<Read>().map_err(|e| e.message().to_string())?;
+        let tls = Self { enabled: read.enabled, port: read.port, bind_address: read.bind_address };
+        tls.check()?;
+        Ok(tls)
     }
-}
 
-impl Tls {
+    /// Whether the section in this `config.toml` is one that the service took
+    /// for closed because it cannot be read.
+    pub(crate) fn is_broken_in(text: &str) -> bool {
+        let section = toml::from_str::<toml::Table>(text).ok().and_then(|mut all| all.remove("tls"));
+        section.is_some_and(|section| Self::read(section).is_err())
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         if self.port == 0 {
             return Err("bad_port");
@@ -126,6 +138,24 @@ impl Trouble {
     }
 }
 
+/// With what the log has to say more than the code does.
+pub struct Failure {
+    pub what: Trouble,
+    detail: String,
+}
+
+impl Failure {
+    pub fn new(what: Trouble, detail: impl std::fmt::Display) -> Self {
+        Self { what, detail: format!(": {detail}") }
+    }
+}
+
+impl From<Trouble> for Failure {
+    fn from(what: Trouble) -> Self {
+        Self { what, detail: String::new() }
+    }
+}
+
 /// On a request that came encrypted.
 #[derive(Clone, Copy)]
 pub struct Encrypted;
@@ -153,6 +183,12 @@ pub struct Door {
 impl Door {
     /// Open, move or close, and wait until that is done or has failed.
     pub async fn set(&self, state: &ServerState, tls: Tls) {
+        self.carried_out(self.order(state, tls)).await;
+    }
+
+    /// Without waiting. Who changes the settings does this before it lets go of
+    /// them, or two changes could arrive here the other way round.
+    fn order(&self, state: &ServerState, tls: Tls) -> u64 {
         let mut order = 0;
         self.wanted.send_modify(|(n, wanted)| {
             *n += 1;
@@ -162,6 +198,10 @@ impl Door {
         if !self.started.swap(true, Ordering::AcqRel) {
             tokio::spawn(keep(state.clone()));
         }
+        order
+    }
+
+    async fn carried_out(&self, order: u64) {
         let mut is = self.is.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(10), is.wait_for(|(n, _)| *n >= order)).await;
     }
@@ -190,6 +230,7 @@ async fn keep(state: ServerState) {
         if let Some(old) = serving.take() {
             drop(old.stop().await);
         }
+        let mut detail = String::new();
         let now = match tls.enabled {
             false => Now::Off,
             true => match open(&state, &tls).await {
@@ -198,22 +239,26 @@ async fn keep(state: ServerState) {
                     serving = Some(Serving::start(listeners, acceptor, app));
                     Now::On
                 }
-                Err(why) => Now::Failed(why),
+                Err(why) => {
+                    detail = why.detail;
+                    Now::Failed(why.what)
+                }
             },
         };
         // Once, and not at every try.
-        if told != Some((now, tls.clone())) {
+        if told.as_ref() != Some(&(now, tls.clone(), detail.clone())) {
             match now {
                 Now::Off => tracing::info!("The encrypted port is closed"),
                 Now::On => tracing::info!("Listening encrypted on {}, port {}", tls.bind_address, tls.port),
                 Now::Failed(why) => tracing::error!(
-                    "The encrypted port {} on {} is not open ({}). The rest of the service works",
+                    "The encrypted port {} on {} is not open ({}{}). The rest of the service works",
                     tls.port,
                     tls.bind_address,
-                    why.code()
+                    why.code(),
+                    detail
                 ),
             }
-            told = Some((now, tls));
+            told = Some((now, tls, detail));
         }
         door.is.send_replace((order, now));
         tokio::select! {
@@ -230,9 +275,14 @@ async fn keep(state: ServerState) {
     door.is.send_replace((CLOSED, Now::Off));
 }
 
-async fn open(state: &ServerState, tls: &Tls) -> Result<(Vec<TcpListener>, TlsAcceptor), Trouble> {
+async fn open(state: &ServerState, tls: &Tls) -> Result<(Vec<TcpListener>, TlsAcceptor), Failure> {
     // The token of this run, which is the one that is asked for.
     check_exposed_bind(tls.plain_address(), &state.running.server.api_token).map_err(|_| Trouble::TokenNeeded)?;
+    // On another address Windows would let both have it, and the one that is
+    // named more exactly gets what was meant for the other.
+    if tls.port == state.running.port {
+        return Err(Failure::new(Trouble::PortTaken, "the plain port has this number"));
+    }
     let listeners = listen(tls).await?;
     let _one = state.tls.identity.lock().await;
     let identity = identity::open(&state.pool, &state.data_dir).await?;
@@ -479,22 +529,28 @@ pub(crate) async fn put_tls(
         let mut patched = current.clone();
         patched.tls = wanted.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            crate::config_file::save_tls(&path, &current, &patched).err().map(|e| save_refused(&path, e))
+            let refused = crate::config_file::save_tls(&path, &current, &patched).err().map(|e| save_refused(&path, e));
+            (path, refused)
         });
-        match saved.await {
-            Ok(None) => {}
-            Ok(Some(refused)) => return refused,
+        // Held until the memory and the port know it too, or the next change
+        // starts from what was before this one.
+        let held = match saved.await {
+            Ok((path, None)) => path,
+            Ok((_, Some(refused))) => return refused,
             Err(e) => {
                 tracing::error!("Changing the encrypted port failed: {}", e);
                 return refused(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "config_save_failed" }));
             }
-        }
+        };
         state.config.lock().tls = wanted.clone();
         let detail = AuditDetail::new("/api/v2/tls", format!("before={} after={}", json!(old), json!(wanted)));
         // When nothing is different this says "try again now", and what is open
         // stays as it is.
-        if wanted != old || state.tls.is.borrow().1 != Now::On {
-            state.tls.set(&state, wanted).await;
+        let again = wanted != old || state.tls.is.borrow().1 != Now::On;
+        let order = again.then(|| state.tls.order(&state, wanted));
+        drop(held);
+        if let Some(order) = order {
+            state.tls.carried_out(order).await;
         }
         (Extension(detail), shown(&state).await).into_response()
     });
@@ -509,11 +565,16 @@ pub(crate) async fn post_new_certificate(State(state): State<ServerState>) -> Re
             identity::make(&state.pool, &state.data_dir).await
         };
         if let Err(why) = made {
-            return refused(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": why.code() }));
+            tracing::error!("There is no new certificate for the encrypted port ({}{})", why.what.code(), why.detail);
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": why.what.code() }));
         }
+        // Not while somebody closes the port, or this would open it again.
+        let held = state.config_file.clone().lock_owned().await;
         let tls = state.config.lock().tls.clone();
-        if tls.enabled {
-            state.tls.set(&state, tls).await;
+        let order = tls.enabled.then(|| state.tls.order(&state, tls));
+        drop(held);
+        if let Some(order) = order {
+            state.tls.carried_out(order).await;
         }
         shown(&state).await
     });

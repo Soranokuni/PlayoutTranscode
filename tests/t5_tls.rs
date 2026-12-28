@@ -233,6 +233,101 @@ async fn only_its_own_lines_change_in_the_settings_and_other_settings_leave_it_a
     assert_eq!(ask(at, "GET", "/api/health", &[], "").await.0, 200);
 }
 
+/// Whoever is last, the file, the answer and the port say the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_at_the_same_time_leave_one_truth() {
+    let s = with_token().await;
+    let text = format!(
+        "version = 1\n[paths]\nwatch_folder = '{}'\ntarget_folder = '{}'\n[server]\napi_token = '{TOKEN}'\n",
+        s.watch_dir.display(),
+        s.target_dir.display()
+    );
+    std::fs::write(&s.config_path, text).unwrap();
+    let port = free_port().await;
+    let set = |enabled: bool| json!({ "enabled": enabled, "port": port, "bind_address": "127.0.0.1" });
+    for round in 0..80 {
+        let other = json!({ "ingestion": { "max_attempts": 3 + round % 2 } });
+        let (a, b, c, d) = tokio::join!(
+            plain(&s, Method::PUT, "/api/v2/tls", Some(set(true))),
+            plain(&s, Method::PUT, "/api/config", Some(other)),
+            plain(&s, Method::PUT, "/api/v2/tls", Some(set(false))),
+            plain(&s, Method::PUT, "/api/v2/tls", Some(set(round % 3 == 0))),
+        );
+        assert_eq!([a.0, b.0, c.0, d.0], [200; 4], "{a:?} {b:?} {c:?} {d:?}");
+        let (_, is) = plain(&s, Method::GET, "/api/v2/tls", None).await;
+        let file: toml::Table = toml::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
+        let written = file.get("tls").and_then(|t| t.get("enabled")).and_then(|e| e.as_bool()).unwrap_or(false);
+        // To try to connect to a closed port takes Windows two seconds.
+        let open = TcpListener::bind(("127.0.0.1", port)).await.is_err();
+        assert_eq!((is["enabled"] == true, is["state"] == "on", open), (written, written, written), "round {round}: {is}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_finished_when_its_client_leaves() {
+    let s = with_token().await;
+    let port = free_port().await;
+    let body = json!({ "enabled": true, "port": port, "bind_address": "127.0.0.1" }).to_string();
+    let mut wire = TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+    let head = format!(
+        "PUT /api/v2/tls HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Api-Token: {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        s.port,
+        body.len()
+    );
+    wire.write_all(head.as_bytes()).await.unwrap();
+    let started = std::time::Instant::now();
+    // As soon as something of it has happened.
+    while !s.config_path.exists() {
+        assert!(started.elapsed() < LONG);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(wire);
+    while state(&s).await.0 != "on" {
+        assert!(started.elapsed() < LONG);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(plain(&s, Method::GET, "/api/v2/tls", None).await.1["enabled"], true);
+}
+
+/// Windows lets one address have a port that somebody has on every address, and
+/// gives it what was meant for the other.
+#[tokio::test]
+async fn it_never_takes_the_number_of_the_plain_port() {
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        return eprintln!("no IPv6 here");
+    }
+    let s = with_token().await;
+    let body = json!({ "enabled": true, "port": s.port, "bind_address": "::1" });
+    let (status, is) = plain(&s, Method::PUT, "/api/v2/tls", Some(body)).await;
+    assert_eq!((status, &is["state"], &is["error"]), (200, &json!("failed"), &json!("port_taken")));
+    assert_eq!(s.get("/api/health").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_section_that_cannot_be_read_is_put_right_with_any_values() {
+    for broken in ["enabled = true\nport = 99999", "enabled = 'yes'\nbind_address = 7 # why"] {
+        let s = with_token().await;
+        std::fs::write(&s.config_path, format!("version = 1\n[paths]\nwatch_folder = ''\ntarget_folder = ''\n[tls]\n{broken}\n")).unwrap();
+        // The values that the service has in the place of what it cannot read.
+        let (status, is) = plain(&s, Method::PUT, "/api/v2/tls", Some(json!({ "enabled": false }))).await;
+        assert_eq!((status, &is["state"]), (200, &json!("off")), "{is}");
+        let file: toml::Table = toml::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
+        assert_eq!(json!(file["tls"]), json!({ "enabled": false, "port": 4354, "bind_address": "*" }));
+    }
+}
+
+#[tokio::test]
+async fn wrong_tokens_are_counted_there_too() {
+    let s = with_token().await;
+    let (at, _) = opened(&s).await;
+    let mut last = 0;
+    for _ in 0..31 {
+        last = ask(at, "GET", "/api/assets", &[("X-Api-Token", "wrong")], "").await.0;
+    }
+    assert_eq!(last, 429, "with the address of who asks");
+    assert_eq!(ask(at, "GET", "/api/assets", &[WITH_TOKEN], "").await.0, 200);
+}
+
 #[tokio::test]
 async fn a_port_that_is_taken_harms_nothing_and_is_tried_again() {
     let s = with_token().await;
@@ -340,6 +435,7 @@ async fn the_certificate_stays_the_same_until_somebody_asks_for_another() {
     let again = tls_of(restarted(&s, free_port().await).await).await;
     assert_eq!((&again["state"], &again["fingerprint"]), (&json!("on"), &first), "after a restart");
 
+    let (_open, _) = connect(at, None).await.unwrap();
     let path = "/api/v2/tls/new-certificate";
     let r = s.client().post(s.url(path)).header("X-Api-Token", TOKEN).send().await.unwrap();
     assert_eq!(r.status(), 428);
@@ -381,6 +477,43 @@ async fn a_certificate_that_is_gone_or_another_is_never_replaced_silently() {
     let (status, now) = plain(&s, Method::POST, "/api/v2/tls/new-certificate", None).await;
     assert_eq!((status, &now["state"]), (200, &json!("on")), "the way out");
     assert_ne!(now["fingerprint"], is["fingerprint"]);
+}
+
+/// Somebody who can write into the data folder would have its private key.
+#[tokio::test]
+async fn a_certificate_that_the_service_did_not_make_is_not_taken() {
+    let (theirs, fingerprint) = {
+        let t = with_token().await;
+        let (_, is) = opened(&t).await;
+        (std::fs::read(identity(&t)).unwrap(), is["fingerprint"].as_str().unwrap().to_string())
+    };
+    let s = with_token().await;
+    std::fs::create_dir_all(identity(&s).parent().unwrap()).unwrap();
+    std::fs::write(identity(&s), &theirs).unwrap();
+    let body = json!({ "enabled": true, "port": free_port().await, "bind_address": "127.0.0.1" });
+    let (_, is) = plain(&s, Method::PUT, "/api/v2/tls", Some(body)).await;
+    assert_eq!((&is["state"], &is["error"], &is["fingerprint"]), (&json!("failed"), &json!("certificate_changed"), &Value::Null));
+    assert_eq!(std::fs::read(identity(&s)).unwrap(), theirs);
+
+    // The service stopped while it made one: that one is its own.
+    playout_transcode::db::meta_set(&s.pool, "tls_next_fingerprint", &fingerprint).await.unwrap();
+    let is = tls_of(restarted(&s, free_port().await).await).await;
+    assert_eq!((&is["state"], &is["fingerprint"]), (&json!("on"), &json!(fingerprint)));
+
+    // A new one that cannot be written does not make an old one good.
+    std::fs::write(identity(&s), one_of_another_service().await).unwrap();
+    let blocked = s.root.join("data").join("tls").join("identity.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert_eq!(plain(&s, Method::POST, "/api/v2/tls/new-certificate", None).await.0, 500);
+    assert_eq!(tls_of(restarted(&s, free_port().await).await).await["error"], "certificate_changed");
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(plain(&s, Method::POST, "/api/v2/tls/new-certificate", None).await.0, 200);
+}
+
+async fn one_of_another_service() -> Vec<u8> {
+    let t = with_token().await;
+    opened(&t).await;
+    std::fs::read(identity(&t)).unwrap()
 }
 
 #[tokio::test]

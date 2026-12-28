@@ -1,7 +1,7 @@
 //! The certificate of this service: made once, and the same for as long as its
 //! folder lives, because whoever paired with it knows it by its fingerprint.
 
-use super::Trouble;
+use super::{Failure, Trouble};
 use crate::db;
 use rcgen::{date_time_ymd, CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::pem::PemObject;
@@ -16,6 +16,9 @@ use std::sync::Arc;
 /// `registry_meta` key of the fingerprint, which is no secret. It tells a file
 /// that was lost or exchanged from one that was never made.
 const META: &str = "tls_fingerprint";
+/// Of the one that is being made. If the service stops before it is done, the
+/// file is known by this.
+const NEXT: &str = "tls_next_fingerprint";
 
 pub struct Identity {
     pub config: Arc<ServerConfig>,
@@ -32,8 +35,8 @@ pub fn fingerprint(der: &[u8]) -> String {
 }
 
 /// The one there is, or a first one. Never silently another one.
-pub async fn open(pool: &SqlitePool, data: &Path) -> Result<Identity, Trouble> {
-    let known = known(pool).await.map_err(no_registry)?;
+pub async fn open(pool: &SqlitePool, data: &Path) -> Result<Identity, Failure> {
+    let known = known(pool).await.map_err(unreadable)?;
     let path = file_in(data);
     let read = off_runtime(move || match std::fs::read(path) {
         Ok(pem) => Ok(Some(pem)),
@@ -42,52 +45,44 @@ pub async fn open(pool: &SqlitePool, data: &Path) -> Result<Identity, Trouble> {
     });
     let pem = match read.await {
         Ok(Some(pem)) => pem,
-        Ok(None) if known.is_some() => return Err(Trouble::CertificateMissing),
+        Ok(None) if known.is_some() => return Err(Trouble::CertificateMissing.into()),
         Ok(None) => return make(pool, data).await,
-        Err(e) => {
-            tracing::error!("cannot read the certificate of the encrypted port: {}", e);
-            return Err(Trouble::CertificateUnreadable);
-        }
+        Err(e) => return Err(unreadable(e)),
     };
     let identity = parse(&pem).ok_or(Trouble::CertificateUnreadable)?;
-    match known {
-        Some(known) if known != identity.fingerprint => Err(Trouble::CertificateChanged),
-        Some(_) => Ok(identity),
-        None => {
-            db::meta_set(pool, META, &identity.fingerprint).await.map_err(no_registry)?;
-            Ok(identity)
-        }
+    if known.as_ref() == Some(&identity.fingerprint) {
+        return Ok(identity);
     }
+    let next = db::meta_get(pool, NEXT).await.map_err(unreadable)?;
+    if next.as_ref() != Some(&identity.fingerprint) {
+        // Not made here, so somebody else may have its private key.
+        return Err(Trouble::CertificateChanged.into());
+    }
+    db::meta_set(pool, META, &identity.fingerprint).await.map_err(unreadable)?;
+    Ok(identity)
 }
 
 /// A new one in the place of whatever is there.
-pub async fn make(pool: &SqlitePool, data: &Path) -> Result<Identity, Trouble> {
-    let pem = generate().map_err(|e| {
-        tracing::error!("cannot make a certificate: {}", e);
-        Trouble::CertificateUnreadable
-    })?;
+pub async fn make(pool: &SqlitePool, data: &Path) -> Result<Identity, Failure> {
+    let pem = generate().map_err(unreadable)?;
     let identity = parse(pem.as_bytes()).ok_or(Trouble::CertificateUnreadable)?;
-    // Forgotten first: a stop between the two steps then leaves a file that is
-    // taken as it is, and not one that looks exchanged.
-    db::meta_set(pool, META, "").await.map_err(no_registry)?;
+    // Before the file, so that a stop between any two steps leaves the old one or
+    // the new one, and both are known.
+    db::meta_set(pool, NEXT, &identity.fingerprint).await.map_err(unreadable)?;
     let path = file_in(data);
     off_runtime(move || {
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         crate::config_file::write_secret(&path, pem.as_bytes())
     })
     .await
-    .map_err(|e| {
-        tracing::error!("cannot write the certificate of the encrypted port: {}", e);
-        Trouble::CertificateUnreadable
-    })?;
-    db::meta_set(pool, META, &identity.fingerprint).await.map_err(no_registry)?;
+    .map_err(unreadable)?;
+    db::meta_set(pool, META, &identity.fingerprint).await.map_err(unreadable)?;
     tracing::info!("made a certificate for the encrypted port, fingerprint {}", identity.fingerprint);
     Ok(identity)
 }
 
-fn no_registry(e: sqlx::Error) -> Trouble {
-    tracing::error!("DB error on the certificate: {}", e);
-    Trouble::CertificateUnreadable
+fn unreadable(why: impl std::fmt::Display) -> Failure {
+    Failure::new(Trouble::CertificateUnreadable, why)
 }
 
 async fn off_runtime<T: Send + 'static>(call: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
@@ -127,5 +122,5 @@ fn parse(pem: &[u8]) -> Option<Identity> {
 
 /// The fingerprint, also while the port is closed.
 pub async fn known(pool: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
-    Ok(db::meta_get(pool, META).await?.filter(|f| !f.is_empty()))
+    db::meta_get(pool, META).await
 }

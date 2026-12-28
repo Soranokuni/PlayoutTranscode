@@ -137,5 +137,7 @@ written from this list.
   and closes without a restart, so nothing that is being encoded stops. Windows may ask once whether to let it through
   the firewall. A browser warns about the certificate the first time, because no company has signed it: compare the
   fingerprint with the one on the page.
+- **After restoring an old copy of the database**, open the list of keys. A key that was taken back after that copy was
+  made works again, and has to be taken back once more.
 - The passwords are in the Credential Manager of the account the service runs as, not in a file. When that account
   changes they have to be typed again, and so has the password after a change of server, port, security or user.
